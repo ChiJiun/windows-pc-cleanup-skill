@@ -1,57 +1,97 @@
-﻿# 唯讀：找大型檔案與各磁碟根目錄的資料夾大小。不跟隨 junction，避免重複計算。
-# 掃整顆磁碟可能要 10 分鐘以上，建議在背景執行。
+﻿# 唯讀：找大型檔案，並列出各磁碟根目錄（含系統磁碟）、使用者資料夾、AppData\Local、Windows 資料夾底下各子資料夾的大小。
+# 每個根目錄只走訪一次，同時算出大型檔案與資料夾大小。不跟隨 junction／符號連結，避免重複計算或計到別的磁碟。
+# 掃整顆磁碟仍可能要數分鐘，建議在背景執行。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
     [string[]]$Roots,
     [int]$MinSizeMB = 500,
     [int]$Top = 40,
-    [string[]]$ExcludePattern = @('\\AppData\\Local\\Temp\\', '\\\$Recycle\.Bin\\', '\\System Volume Information\\'),
+    # 只影響「大型檔案」清單：符合的路徑不列出（資料夾大小仍會計入）
+    [string[]]$ExcludePattern = @('\\AppData\\Local\\Temp\\'),
     [ValidateSet('zh-TW', 'en')][string]$Lang
 )
 . "$PSScriptRoot\common.ps1"
 $SessionDir = Get-PccSessionDir $SessionDir
+$t0 = Get-Date
 
-if (-not $Roots) {
-    $Roots = @($env:USERPROFILE) + @(Get-PccDriveSnapshot | Where-Object { $_.Drive -ne $env:SystemDrive } | ForEach-Object { "$($_.Drive)\" })
-}
+# 預設掃描所有本機固定磁碟的根目錄（包含系統磁碟；使用者資料夾在系統磁碟底下，不需要另外掃）
+if (-not $Roots) { $Roots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\" }) }
+
+# 展開 junction 後去掉重複或被其他根目錄包含的項目，避免同一個位置算兩次
+$norm = { param($p) $p.TrimEnd('\').ToLowerInvariant() }
+$resolved = @(foreach ($r in $Roots) {
+    $real = Resolve-PccRealPath $r
+    if ($real) { [pscustomobject]@{ Root = $r; Real = $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) } }
+})
+$walkRoots = @(foreach ($x in $resolved) {
+    $k = & $norm $x.Real
+    $inside = $resolved | Where-Object { $o = & $norm $_.Real; $o -ne $k -and $k.StartsWith($o + '\') }
+    if (-not $inside) { $x }
+}) | Sort-Object { & $norm $_.Real } -Unique
+
+# 拆出子資料夾大小的上層：每個根目錄、使用者資料夾、AppData\Local、Windows 資料夾
+$breakdown = @($walkRoots | ForEach-Object { $_.Real }) + @($env:USERPROFILE, $env:LOCALAPPDATA, $env:SystemRoot) | Where-Object { $_ } | Select-Object -Unique
+# 完全不進入的位置：資源回收筒（另由 scan-cleanup-targets 統計）、系統還原資料（一般權限讀不到，用 scan-system-items 查）
+$skip = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\`$Recycle.Bin"; "$($_.Drive)\System Volume Information" })
+# 系統管理的檔案：不能直接刪，報告中要另外標示（處理方式見 scan-system-items）
+$systemFiles = 'pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'memory.dmp'
+
 $min = [int64]$MinSizeMB * 1MB
-$exclude = ($ExcludePattern -join '|')
+$exclude = if ($ExcludePattern) { ($ExcludePattern | Where-Object { $_ }) -join '|' } else { '' }
 $big = New-Object System.Collections.Generic.List[object]
-
-foreach ($root in $Roots) {
-    $real = Resolve-PccRealPath $root
-    if (-not $real) { continue }
-    $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
-    $stack.Push((New-Object System.IO.DirectoryInfo $real))
-    while ($stack.Count -gt 0) {
-        $dir = $stack.Pop()
-        try { $entries = $dir.GetFileSystemInfos() } catch { continue }
-        foreach ($e in $entries) {
-            if ($e -is [System.IO.DirectoryInfo]) {
-                if (-not (Test-PccReparsePoint $e) -and ($e.FullName + '\') -notmatch $exclude) { $stack.Push($e) }
-                continue
-            }
-            if ($e.Length -ge $min -and $e.FullName -notmatch $exclude) {
-                $big.Add([pscustomobject]@{ Path = $e.FullName; Bytes = [int64]$e.Length; LastWrite = $e.LastWriteTime.ToString('yyyy-MM-dd') })
-            }
-        }
+$folders = New-Object System.Collections.Generic.List[object]
+$totals = New-Object System.Collections.Generic.List[object]
+foreach ($w in $walkRoots) {
+    $r = Invoke-PccWalk -Root $w.Real -MinBigBytes $min -Breakdown $breakdown -Skip $skip
+    foreach ($f in $r.BigFiles) {
+        if ($exclude -and $f.Path -match $exclude) { continue }
+        $leaf = [System.IO.Path]::GetFileName($f.Path).ToLowerInvariant()
+        $big.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; LastWrite = $f.LastWrite.ToString('yyyy-MM-dd'); SystemFile = ($systemFiles -contains $leaf) })
     }
+    foreach ($b in $r.Buckets) { $folders.Add([pscustomobject]@{ Parent = $b.Parent; Path = $b.Path; LooseFiles = $b.LooseFiles; Bytes = [int64]$b.Bytes; Files = [int64]$b.Files }) }
+    $totals.Add([pscustomobject]@{
+        Root = $w.Real; Bytes = [int64]$r.Bytes; Files = [int64]$r.Files; Dirs = [int64]$r.Dirs
+        UnreadableDirs = $r.Errors; SkippedLinks = $r.SkippedLinks
+        CloudOnlyBytes = [int64]$r.CloudOnlyBytes; CloudOnlyFiles = [int64]$r.CloudOnlyFiles
+        Seconds = [math]::Round($r.Seconds, 1); UnreadableSamples = @($r.DeniedSamples)
+    })
 }
 
-$folders = foreach ($root in ($Roots | Where-Object { $_ -match '^[A-Za-z]:\\$' })) {
-    Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\$|^System Volume Information$' -and -not (Test-PccReparsePoint $_) } | ForEach-Object {
-        [pscustomobject]@{ Path = $_.FullName; Bytes = (Get-PccDirStats $_.FullName).Bytes }
-    }
-}
-
+$rootSet = @($walkRoots | ForEach-Object { & $norm $_.Real })
+$isRootChild = { param($x) $rootSet -contains (& $norm $x.Parent) }
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
-    roots = $Roots; minSizeMB = $MinSizeMB
+    roots = @($walkRoots | ForEach-Object { $_.Real }); minSizeMB = $MinSizeMB
+    isAdmin = (Test-PccIsAdmin)
+    durationSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
     largeFiles = @($big | Sort-Object Bytes -Descending | Select-Object -First $Top)
-    rootFolders = @($folders | Sort-Object Bytes -Descending)
+    # 各根目錄底下的子資料夾（沿用舊欄位名稱；LooseFiles = true 表示直接放在根目錄的檔案合計，例如 pagefile.sys）
+    rootFolders = @($folders | Where-Object { & $isRootChild $_ } | Sort-Object Bytes -Descending)
+    # 使用者資料夾、AppData\Local、Windows 資料夾底下的子資料夾
+    folderBreakdown = @($folders | Where-Object { -not (& $isRootChild $_) } | Sort-Object Parent, @{ e = 'Bytes'; Descending = $true })
+    rootTotals = $totals.ToArray()
+    notes = @(
+        (Msg '一般權限讀不到的資料夾（UnreadableDirs）不計入大小，數字是下限；以系統管理員執行才會完整。' 'Folders unreadable with normal rights (UnreadableDirs) are not counted, so sizes are lower bounds; run as administrator for complete numbers.'),
+        (Msg 'Windows 資料夾（特別是 WinSxS）有大量硬連結，同一份資料會被算多次，大小會高估；實際用量見 scan-system-items 的元件存放區。' 'The Windows folder (especially WinSxS) has many hard links, so the same data is counted more than once and the size is overstated; see the component store in scan-system-items for the real figure.'),
+        (Msg '只存在雲端（OneDrive 等「僅線上」）的檔案不占本機空間，不計入大小（CloudOnlyBytes）。' 'Cloud-only files (OneDrive "online-only" and similar) take no local space and are not counted (CloudOnlyBytes).'),
+        (Msg '資源回收筒與 System Volume Information 不走訪：前者見 scan-cleanup-targets，後者（系統還原點）見 scan-system-items。' 'The Recycle Bin and System Volume Information are not walked: see scan-cleanup-targets for the former and scan-system-items (restore points) for the latter.')
+    )
 }
 Save-PccJson $result (Join-Path $SessionDir 'large-items.json')
 
+$sysMark = Msg '（系統檔，不能直接刪）' ' (system file, do not delete directly)'
 Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):"
-$result.largeFiles | ForEach-Object { "  {0,10}  {1}  {2}" -f (Format-PccSize $_.Bytes), $_.LastWrite, $_.Path }
-if ($result.rootFolders) { Msg '磁碟根目錄資料夾大小:' 'Top-level folder sizes:'; $result.rootFolders | Select-Object -First 25 | ForEach-Object { "  {0,10}  {1}" -f (Format-PccSize $_.Bytes), $_.Path } }
+$result.largeFiles | ForEach-Object { "  {0,10}  {1}  {2}{3}" -f (Format-PccSize $_.Bytes), $_.LastWrite, $_.Path, $(if ($_.SystemFile) { $sysMark } else { '' }) }
+$looseLabel = Msg '（直接放在這裡的檔案）' '(files directly in this folder)'
+if ($result.rootFolders) {
+    Msg '根目錄資料夾大小:' 'Top-level folder sizes:'
+    $result.rootFolders | Select-Object -First 30 | ForEach-Object { "  {0,10}  {1}{2}" -f (Format-PccSize $_.Bytes), $_.Path, $(if ($_.LooseFiles) { " $looseLabel" } else { '' }) }
+}
+foreach ($g in ($result.folderBreakdown | Group-Object Parent)) {
+    Msg "$($g.Name) 底下最大的資料夾:" "Largest folders under $($g.Name):"
+    $g.Group | Select-Object -First 10 | ForEach-Object { "  {0,10}  {1}{2}" -f (Format-PccSize $_.Bytes), $_.Path, $(if ($_.LooseFiles) { " $looseLabel" } else { '' }) }
+}
+foreach ($t in $result.rootTotals) {
+    Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
+}
+Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"

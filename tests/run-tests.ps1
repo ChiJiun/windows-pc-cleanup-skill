@@ -187,6 +187,116 @@ try {
     $uo2 = Run 'organize-undo.ps1' @('-Log', $undoLog, '-Apply'); $uCode2 = $LASTEXITCODE
     Assert ($uo2 -match '略過 1 筆' -and $uCode2 -eq 1) '找不到要還原的檔案時結束代碼也是 1'
 
+    Write-Host '== 掃描腳本維持唯讀 =='
+    $readOnly = 'scan-overview.ps1', 'scan-cleanup-targets.ps1', 'scan-large-items.ps1', 'scan-system-items.ps1', 'scan-installed-apps.ps1', 'scan-startup.ps1', 'health-check.ps1'
+    $danger = '\b(Remove-Item|Move-Item|Rename-Item|Clear-Content|Clear-RecycleBin|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Set-Service|Stop-Service|Stop-Process|Disable-ScheduledTask|Set-ScheduledTask|Uninstall-Package|Delete-DeliveryOptimizationCache)\b|powercfg\s+/(h|change|setactive|delete)|fsutil\s+behavior\s+set|vssadmin\s+delete|StartComponentCleanup\s*$|\.Delete\(|\bmsiexec\b'
+    foreach ($n in $readOnly) {
+        $code = @(Get-Content -LiteralPath (Join-Path $scripts $n) -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
+        $hits = @($code | Where-Object { $_ -match $danger })
+        Assert ($hits.Count -eq 0) "$n 沒有刪除、搬移或改設定的指令（$($hits -join ' | ')）"
+    }
+
+    Write-Host '== 快速走訪器（單次走訪：大小、大型檔案、子資料夾拆分、舊檔） =='
+    $wroot = Join-Path $work 'walk'
+    New-Item -ItemType Directory -Path (Join-Path $wroot 'a\deep'), (Join-Path $wroot 'b'), (Join-Path $wroot 'skipme') | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $wroot 'a\deep\big.bin'), (New-Object byte[] (2MB)))
+    [IO.File]::WriteAllBytes((Join-Path $wroot 'a\small.txt'), (New-Object byte[] 300))
+    [IO.File]::WriteAllBytes((Join-Path $wroot 'b\old.txt'), (New-Object byte[] 700))
+    [IO.File]::WriteAllBytes((Join-Path $wroot 'loose.txt'), (New-Object byte[] 50))
+    [IO.File]::WriteAllBytes((Join-Path $wroot 'skipme\x.bin'), (New-Object byte[] 999))
+    (Get-Item (Join-Path $wroot 'b\old.txt')).LastWriteTime = (Get-Date).AddDays(-30)
+    New-Item -ItemType Junction -Path (Join-Path $wroot 'link') -Target $real | Out-Null
+    try {
+        $w1 = Invoke-PccWalk -Root $wroot -MinBigBytes 1MB -Breakdown @($wroot) -Skip @(Join-Path $wroot 'skipme') -Threads 1 -OlderThan (Get-Date).AddDays(-7)
+        $w8 = Invoke-PccWalk -Root $wroot -MinBigBytes 1MB -Breakdown @($wroot) -Skip @(Join-Path $wroot 'skipme') -Threads 8
+        $expect = 2MB + 300 + 700 + 50
+        Assert ($w1.Bytes -eq $expect -and $w8.Bytes -eq $expect) "單執行緒與多執行緒結果相同（$($w1.Bytes)／$($w8.Bytes)，預期 $expect）"
+        Assert ($w1.SkippedLinks -eq 1) '不跟隨 junction'
+        Assert ($w1.BigFiles.Count -eq 1 -and $w1.BigFiles[0].Path -like '*\a\deep\big.bin') '大型檔案只收集超過門檻的檔案'
+        Assert ($w1.OldBytes -eq 700 -and $w1.OldFiles -eq 1) '舊檔統計正確'
+        $bk = @{}; foreach ($b in $w8.Buckets) { $bk[(Split-Path $b.Path -Leaf) + $(if ($b.LooseFiles) { '*' } else { '' })] = $b.Bytes }
+        Assert ($bk['a'] -eq (2MB + 300) -and $bk['b'] -eq 700) "子資料夾大小含所有下層（a=$($bk['a'])、b=$($bk['b'])）"
+        Assert ($bk.ContainsKey('walk*') -and $bk['walk*'] -eq 50) '直接放在上層的檔案另外合計'
+        Assert (-not $bk.ContainsKey('skipme') -and -not $bk.ContainsKey('link')) '略過清單與 junction 不出現在拆分中'
+        $ds = Get-PccDirStats (Join-Path $wroot 'a')
+        Assert ((Invoke-PccWalk -Root (Join-Path $wroot 'a')).Bytes -eq $ds.Bytes) '與 Get-PccDirStats 的大小一致'
+        $miss = Invoke-PccWalk -Root (Join-Path $work 'no-such-dir')
+        Assert ($miss.Bytes -eq 0 -and $miss.Dirs -eq 0) '不存在的資料夾回傳 0 而不是錯誤'
+
+        Write-Host '== scan-large-items（指定根目錄） =='
+        $lsSession = Join-Path $work 'ls-session'
+        # 測試資料夾在 %TEMP% 底下，預設會被大型檔案清單排除，所以這裡換成不會命中的規則
+        $lsOut = Run 'scan-large-items.ps1' @('-SessionDir', $lsSession, '-Roots', $wroot, '-MinSizeMB', '1', '-ExcludePattern', 'pcc-no-match')
+        $ls = Read-PccJson (Join-Path $lsSession 'large-items.json')
+        Assert ($null -ne $ls) "產生 large-items.json（輸出：$($lsOut.Trim() -replace '\s+', ' ')）"
+        Assert (@($ls.largeFiles).Count -eq 1 -and -not $ls.largeFiles[0].SystemFile) '大型檔案清單正確且未誤標為系統檔'
+        $lsSession2 = Join-Path $work 'ls-session2'
+        Run 'scan-large-items.ps1' @('-SessionDir', $lsSession2, '-Roots', $wroot, '-MinSizeMB', '1') | Out-Null
+        $ls2 = Read-PccJson (Join-Path $lsSession2 'large-items.json')
+        Assert ($null -ne $ls2 -and @($ls2.largeFiles).Count -eq 0 -and $ls2.rootTotals[0].Bytes -eq $ls.rootTotals[0].Bytes) '預設排除 Temp 內的大型檔案，但資料夾大小照算'
+        $rf = @{}; foreach ($f in $ls.rootFolders) { $rf[(Split-Path $f.Path -Leaf)] = $f.Bytes }
+        Assert ($rf['a'] -eq (2MB + 300) -and $rf['skipme'] -eq 999) "根目錄資料夾大小（a=$($rf['a'])）"
+        Assert ($ls.rootTotals[0].SkippedLinks -eq 1 -and $null -ne $ls.durationSeconds) '記錄略過的連結數與耗時'
+    } finally { [IO.Directory]::Delete((Join-Path $wroot 'link'), $false) }
+    Assert (Test-Path (Join-Path $real 'big.bin')) '測試用 junction 已移除，目標完好'
+
+    Write-Host '== scan-system-items（一般權限不會失敗） =='
+    $sysSession = Join-Path $work 'sys-session'
+    $sysOut = Run 'scan-system-items.ps1' @('-SessionDir', $sysSession, '-SkipComponentStore', '-Lang', 'en')
+    $sys = Read-PccJson (Join-Path $sysSession 'system-items.json')
+    Assert ($null -ne $sys -and @($sys.items).Count -ge 10) "產生 system-items.json（$(@($sys.items).Count) 項）"
+    Assert (@($sys.items | Where-Object Risk -ne 'C').Count -eq 0) '系統層項目全部是 C 類'
+    Assert (@($sys.items | Where-Object { -not $_.Method }).Count -eq 0) '每一項都有官方清理方式'
+    Assert (@($sys.items | Where-Object { $_.Status -eq 'needs-admin' -and -not $_.AdminSteps }).Count -eq 0) '需要管理員的項目都附操作步驟'
+    if (-not (Test-PccIsAdmin)) { Assert (@($sys.needsAdmin) -contains 'winsxs' -and @($sys.needsAdmin) -contains 'shadow-storage') '非管理員時 WinSxS 與還原點標成需要管理員' }
+    Assert ($sysOut -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
+
+    Write-Host '== scan-installed-apps =='
+    $appSession = Join-Path $work 'app-session'
+    Run 'scan-installed-apps.ps1' @('-SessionDir', $appSession, '-SkipFolderSize') | Out-Null
+    $ia = Read-PccJson (Join-Path $appSession 'installed-apps.json')
+    Assert ($null -ne $ia -and $ia.count -eq @($ia.apps).Count) "產生 installed-apps.json（$($ia.count) 個程式）"
+    Assert (@($ia.apps | Where-Object { -not $_.Name -or $_.HasUninstallString -isnot [bool] }).Count -eq 0) '每個程式都有名稱與 HasUninstallString'
+    Assert (@($ia.apps | Where-Object { $_.LastUsed -and $_.LastUsed.source -notin 'UserAssist', 'Prefetch' }).Count -eq 0) '最後使用都標出來源'
+    Assert ($ia.lastUsedSources.prefetch.status -in 'ok', 'needs-admin', 'unavailable') 'Prefetch 狀態有說明'
+
+    Write-Host '== scan-cleanup-targets：自動清理只限 A 類 =='
+    $ctSession = Join-Path $work 'ct-session'
+    Run 'scan-cleanup-targets.ps1' @('-SessionDir', $ctSession, '-SkipToolQueries') | Out-Null
+    $ct = Read-PccJson (Join-Path $ctSession 'cleanup-targets.json')
+    Assert ($null -ne $ct) '產生 cleanup-targets.json'
+    Assert (@($ct.targets | Where-Object { $_.Action -ne 'manual' -and $_.Risk -ne 'A' }).Count -eq 0) '只有 A 類項目可以自動清理'
+    Assert (@($ct.targets | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '快取清單沒有 C 類項目（系統層項目在 scan-system-items）'
+    Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
+    Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
+
+    Write-Host '== health-check：效能設定 =='
+    $hcSession = Join-Path $work 'hc-session'
+    Run 'health-check.ps1' @('-SessionDir', $hcSession, '-CpuSamples', '1', '-EventDays', '1') | Out-Null
+    $hc = Read-PccJson (Join-Path $hcSession 'health.json')
+    $ids = @($hc.performanceSettings | ForEach-Object { $_.Id })
+    Assert ((@('power-plan', 'storage-sense', 'third-party-services', 'ssd-trim', 'optimize-schedule', 'background-apps') | Where-Object { $ids -notcontains $_ }).Count -eq 0) "效能設定六項都有（$($ids -join ', ')）"
+    Assert (@($hc.performanceSettings | Where-Object { -not $_.Advice -or $_.Status -notin 'ok', 'notice', 'unknown' }).Count -eq 0) '每一項都有白話建議與狀態'
+    Assert (@($hc.findings | Where-Object { $_.Severity -notin 'critical', 'warn', 'info' }).Count -eq 0) 'findings 嚴重度合法'
+
+    Write-Host '== 報告呈現新的掃描結果 =='
+    $repSession = Join-Path $work 'rep-session'; New-Item -ItemType Directory -Path $repSession | Out-Null
+    Save-PccJson ([ordered]@{ items = @([ordered]@{ Id = 'windows-old'; Name = 'Windows.old <b>'; Path = 'C:\Windows.old'; Bytes = 5GB; Status = 'ok'; Measure = 'measured'; Risk = 'C'; Method = '設定 > 系統 > 儲存空間'; Note = ''; AdminSteps = '' },
+        [ordered]@{ Id = 'winsxs'; Name = 'WinSxS'; Path = 'C:\Windows\WinSxS'; Bytes = $null; Status = 'needs-admin'; Measure = 'reported'; Risk = 'C'; Method = 'DISM'; Note = ''; AdminSteps = 'Dism.exe /Online /Cleanup-Image /AnalyzeComponentStore' }) }) (Join-Path $repSession 'system-items.json')
+    Save-PccJson ([ordered]@{ count = 1; apps = @([ordered]@{ Name = 'Fake Game'; Publisher = 'Fake Co'; Version = '1'; InstallDate = '2024-01-02'; EstimatedBytes = $null; FolderBytes = 3GB; LastUsed = [ordered]@{ date = '2025-05-05'; source = 'UserAssist'; runs = 3 }; SharesFolderWith = @(); InsideFolderOf = 'Launcher' }) }) (Join-Path $repSession 'installed-apps.json')
+    Save-PccJson ([ordered]@{ largeFiles = @([ordered]@{ Path = 'C:\pagefile.sys'; Bytes = 8GB; LastWrite = '2026-01-01'; SystemFile = $true }); rootFolders = @([ordered]@{ Parent = 'C:\'; Path = 'C:\Program Files'; LooseFiles = $false; Bytes = 20GB; Files = 10 }); rootTotals = @([ordered]@{ Root = 'C:\'; Bytes = 100GB; UnreadableDirs = 3; Seconds = 12.5 }) }) (Join-Path $repSession 'large-items.json')
+    Save-PccJson ([ordered]@{ uptimeHours = 1; findings = @(); performanceSettings = @([ordered]@{ Id = 'storage-sense'; Name = '儲存空間感知'; Value = '未開啟'; Status = 'notice'; Advice = '在設定開啟' }) }) (Join-Path $repSession 'health.json')
+    Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
+    $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
+    Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
+    Assert ($rh -match 'C:\\Program Files' -and $rh -match '讀不到的資料夾 3 個') '報告列出根目錄資料夾大小與讀不到的資料夾數'
+    Assert ($rh -match '系統檔，不能直接刪') '報告標出系統檔'
+    Assert ($rh -match 'Fake Game' -and $rh -match '重疊' -and $rh -match 'UserAssist') '報告列出已安裝程式、重疊與最後使用來源'
+    Assert ($rh -match '效能設定' -and $rh -match '在設定開啟') '報告列出效能設定與建議'
+    Run 'build-report.ps1' @('-SessionDir', $repSession, '-Lang', 'en') | Out-Null
+    $rhEn = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
+    Assert ($rhEn -match 'System items' -and $rhEn -match 'Installed programs' -and $rhEn -match 'Performance settings') '英文報告也有新章節'
+
     Write-Host '== HTML 報告 =='
     $out = Join-Path $session 'report.html'
     Run 'build-report.ps1' @('-SessionDir', $session) | Out-Null

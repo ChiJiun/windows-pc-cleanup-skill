@@ -29,7 +29,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 
 - 腳本在本檔所在資料夾底下的 `scripts/`，相容 Windows PowerShell 5.1 與 PowerShell 7。用 `powershell -ExecutionPolicy Bypass -File <腳本> ...` 執行。下面範例中的 `scripts/...` 都是相對於本 skill 資料夾；目前目錄不同時請改用完整路徑（例如 `%USERPROFILE%\.claude\skills\windows-pc-cleanup\scripts\...` 或 plugin 安裝的位置）。
 - 腳本檔是 **UTF-8 with BOM**（5.1 沒有 BOM 會把中文讀成亂碼）。修改後要保留 BOM。
-- 大多數掃描不需要系統管理員權限。需要權限的項目（Windows Update 快取、系統 Temp、`Optimize-VHD`）就列為「請使用者自己做」，並附上步驟。
+- 大多數掃描不需要系統管理員權限。需要權限的項目（Windows Update 快取、系統 Temp、`Optimize-VHD`、WinSxS 分析、系統還原點用量、Minidump、Prefetch）就列為「請使用者自己做」，並附上步驟。腳本不會嘗試提權，沒有權限也不會失敗，而是把這些值標成 `needs-admin`。
 - 常見的 PowerShell 陷阱見 [references/zh-TW/powershell-pitfalls.md](references/zh-TW/powershell-pitfalls.md)。
 
 ### 語言
@@ -59,10 +59,12 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | 腳本 | 內容 | 備註 |
 |---|---|---|
 | `scan-overview.ps1` | 硬體、磁碟、記憶體、記憶體占用前幾名 | 數秒 |
-| `scan-cleanup-targets.ps1` | 暫存、快取、資源回收筒、Docker、使用者資料夾的 junction | 會標出實際所在磁碟與「程式使用中」 |
+| `scan-cleanup-targets.ps1` | 暫存、快取（Chrome／Edge／Brave 的每個設定檔、Firefox、Teams、VS Code、Slack、Spotify、Zoom、Steam 著色器快取、套件管理器含 Cargo、Go、Maven、pnpm）、資源回收筒、Docker、使用者資料夾的 junction | 會標出實際所在磁碟與「程式使用中」。npm／pip／uv／pnpm／yarn／Go 有安裝時用它們自己的指令（例如 `npm config get cache`）查實際位置；加 `-SkipToolQueries` 可略過這些指令 |
 | `scan-startup.ps1` | 開機啟動項目（含是否已停用）、登入時執行的排程工作 | |
-| `scan-large-items.ps1` | 大型檔案、磁碟根目錄資料夾大小 | **可能超過 10 分鐘，放背景執行** |
-| `health-check.ps1` | CPU 拆解、記憶體、磁碟健康、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序 | 見第 5 步 |
+| `scan-large-items.ps1` | 大型檔案；各磁碟根目錄（**含系統磁碟**）、使用者資料夾、`AppData\Local`、Windows 資料夾底下的資料夾大小 | 每顆磁碟只用快速走訪器走一次，整顆磁碟通常數分鐘。**放背景執行。** 一般權限讀不到的資料夾記在 `rootTotals.UnreadableDirs`（大小是下限） |
+| `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
+| `scan-installed-apps.ps1` | 已安裝程式（Uninstall 登錄機碼：HKLM 64／32 位元與 HKCU）：發行者、版本、安裝日期、估計與實測大小、位置、有沒有 `UninstallString`、最後使用的線索 | 只列出，不解除安裝。約 1～2 分鐘 |
+| `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
 
 掃描期間不要對使用者說「可以清 X GB」，等全部結果出來、去掉重複計算後再說。
 
@@ -72,7 +74,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 - **A 類（低風險）**：快取與暫存，刪了會自動重建。例如超過 7 天的 Temp 檔、瀏覽器／Teams／VS Code 快取（程式要先關）、套件管理器快取（用官方指令）、當機傾印。
 - **B 類（要使用者判斷）**：舊的 conda 環境、虛擬機、模擬器、遊戲、Downloads 裡的安裝檔與重複檔、AI 工具的舊 session 暫存。對每一項提供判斷依據（最後使用時間、用途推測、設定檔內容），不要只丟一個大小。
-- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、虛擬硬碟壓縮、換電池、更新驅動。
+- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、`scan-system-items.ps1` 列出的所有項目（Windows.old、升級暫存、休眠檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）、虛擬硬碟壓縮、換電池、更新驅動。給出官方做法（例如「設定 > 系統 > 儲存空間 > 暫存檔案」、磁碟清理、`powercfg /h off` 與它的副作用），讓使用者自己做。分頁檔與交換檔只列出供參考，絕對不要建議刪除。
 
 用 `AskUserQuestion`（可多選）讓使用者勾選。使用者問「這是什麼」時，先唯讀調查再回答，不要猜。
 
@@ -84,6 +86,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 - Temp：`clean-old-files.ps1 -Path $env:TEMP -OlderThanDays 7 -ExcludeTopLevel claude -Apply`（先不加 `-Apply` 試跑）。會直接刪除、不進資源回收筒（見最高原則第 3 條的例外）。
 - 快取資料夾：`clear-folder.ps1 -Path <路徑> -ProcessNames <程式> -Apply`。同樣直接刪除。
 - 套件管理器：`conda clean --all -y`、`npm cache clean --force`、`pip cache purge`、`uv cache clean`、`pnpm store prune`、`docker builder prune -f`。執行前後各跑一次 `measure-free.ps1`，再用 `log-action.ps1` 記錄實測差值。
+- 找可以移除的軟體：`scan-installed-apps.ps1` 依大小列出程式、安裝日期與最後使用的線索。要說明線索的可靠程度：UserAssist 只記錄從開始功能表、桌面或檔案總管啟動的程式；Prefetch 需要系統管理員；資料夾修改時間只能參考。「無紀錄」不等於「沒用過」。和其他程式共用或位在其他程式資料夾裡的（Office 各元件、Steam 資料夾裡的遊戲）會標出來，避免大小重複相加。
 - 軟體：一律用官方解除安裝程式（登錄檔的 `UninstallString`），不要直接刪程式資料夾。GUI 解除安裝程式要請使用者自己點完；完成後再檢查殘留（程式資料夾、`AppData`、開始功能表捷徑、開機啟動項），殘留的清除也要記錄。
 - 虛擬機：先用 `VBoxManage showvminfo` 確認是關機狀態，再 `VBoxManage unregistervm <名稱> --delete`。這是永久刪除。
 - 資源回收筒：只有使用者明確同意「永久刪除」才清空。

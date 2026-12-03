@@ -95,6 +95,170 @@ function Get-PccDirStats {
     return $result
 }
 
+function Initialize-PccWalker {
+    # 編譯一次快速走訪器（C#，直接呼叫 FindFirstFileExW）。PowerShell 逐項處理每個檔案太慢，掃整顆磁碟要十分鐘以上。
+    # 規則與 Get-PccDirStats 一致：不跟隨 junction／符號連結（名稱代理類型的 reparse point）；
+    # 雲端資料夾（OneDrive 等非名稱代理的 reparse point）照常走訪；只在雲端、本機沒有內容的檔案另外統計，不計入大小。
+    if ('PccWalker' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
+public class PccBigFile { public string Path; public long Bytes; public DateTime LastWrite; }
+public class PccBucket { public string Parent; public string Path; public bool LooseFiles; public long Bytes; public long Files; }
+public class PccWalkResult {
+    public string Root; public long Bytes; public long Files; public long Dirs; public int Errors; public int SkippedLinks;
+    public long CloudOnlyBytes; public long CloudOnlyFiles; public long OldBytes; public long OldFiles; public double Seconds;
+    public List<string> DeniedSamples = new List<string>();
+    public List<PccBigFile> BigFiles = new List<PccBigFile>();
+    public List<PccBucket> Buckets = new List<PccBucket>();
+}
+public static class PccWalker {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData {
+        public uint Attr; public FT Created; public FT Accessed; public FT Written;
+        public uint SizeHigh; public uint SizeLow; public uint Reserved0; public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AltName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileExW(string name, int infoLevel, out FindData data, int searchOp, IntPtr filter, int flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool FindNextFileW(IntPtr h, out FindData data);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr h);
+    const uint DIR = 0x10, REPARSE = 0x400, OFFLINE = 0x1000, RECALL_ON_DATA = 0x400000, NAME_SURROGATE = 0x20000000;
+
+    static string Long(string p) {
+        if (p.StartsWith(@"\\?\")) return p;
+        if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
+        return @"\\?\" + p;
+    }
+    static string Show(string p) { return p.EndsWith(":") ? p + @"\" : p; }
+    static int[] Add(int[] a, int v) { int[] b = new int[a.Length + 1]; a.CopyTo(b, 0); b[a.Length] = v; return b; }
+    static string Trim(string p) { string t = p.TrimEnd('\\'); return t.Length == 0 ? p : t; }
+
+    // root：要走訪的資料夾。minBig：大於等於這個大小的檔案列入 BigFiles（0 表示不收集）。
+    // breakdown：要拆出「子資料夾各多大」的上層資料夾（完整路徑）。skip：完全不進入的資料夾（完整路徑）。
+    // threads：同時列舉的資料夾數。SSD 上多執行緒能明顯縮短時間；傳統硬碟可傳 1。
+    public static PccWalkResult Walk(string root, long minBig, string[] breakdown, string[] skip) {
+        return Walk(root, minBig, breakdown, skip, Math.Min(8, Environment.ProcessorCount));
+    }
+    public static PccWalkResult Walk(string root, long minBig, string[] breakdown, string[] skip, int threads) {
+        return Walk(root, minBig, breakdown, skip, threads, DateTime.MinValue);
+    }
+    // olderThan：最後修改時間早於這個時間的檔案另外計入 OldBytes／OldFiles（DateTime.MinValue 表示不統計）
+    public static PccWalkResult Walk(string root, long minBig, string[] breakdown, string[] skip, int threads, DateTime olderThan) {
+        DateTime t0 = DateTime.UtcNow;
+        PccWalkResult res = new PccWalkResult(); res.Root = root;
+        HashSet<string> bp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (breakdown != null) foreach (string b in breakdown) if (!String.IsNullOrEmpty(b)) bp.Add(Trim(b));
+        HashSet<string> sk = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (skip != null) foreach (string s in skip) if (!String.IsNullOrEmpty(s)) sk.Add(Trim(s));
+        Walker w = new Walker(res, minBig, bp, sk, olderThan == DateTime.MinValue ? long.MinValue : olderThan.ToFileTime());
+        w.Work.Push(new KeyValuePair<string, int[]>(Trim(root), new int[0]));
+        w.Pending = 1;
+        int n = Math.Max(1, Math.Min(threads, 32));
+        if (n == 1) { w.Run(); }
+        else {
+            System.Threading.Thread[] ts = new System.Threading.Thread[n];
+            for (int i = 0; i < n; i++) { ts[i] = new System.Threading.Thread(w.Run, 256 * 1024); ts[i].IsBackground = true; ts[i].Start(); }
+            for (int i = 0; i < n; i++) ts[i].Join();
+        }
+        res.Seconds = (DateTime.UtcNow - t0).TotalSeconds;
+        return res;
+    }
+
+    class Walker {
+        public readonly Stack<KeyValuePair<string, int[]>> Work = new Stack<KeyValuePair<string, int[]>>();
+        public int Pending;
+        readonly object gate = new object();
+        readonly PccWalkResult res; readonly long minBig; readonly HashSet<string> bp; readonly HashSet<string> sk; readonly long oldCut;
+        public Walker(PccWalkResult r, long m, HashSet<string> b, HashSet<string> s, long cut) { res = r; minBig = m; bp = b; sk = s; oldCut = cut; }
+
+        int NewBucket(string parent, string path, bool loose) {
+            PccBucket nb = new PccBucket(); nb.Parent = Show(parent); nb.Path = path; nb.LooseFiles = loose;
+            lock (res.Buckets) { res.Buckets.Add(nb); return res.Buckets.Count - 1; }
+        }
+        PccBucket Bucket(int i) { lock (res.Buckets) { return res.Buckets[i]; } }
+
+        public void Run() {
+            long bytes = 0, files = 0, dirs = 0, cloudB = 0, cloudF = 0, oldB = 0, oldF = 0; int errors = 0, links = 0;
+            List<KeyValuePair<string, int[]>> kids = new List<KeyValuePair<string, int[]>>();
+            while (true) {
+                KeyValuePair<string, int[]> cur;
+                lock (gate) {
+                    while (Work.Count == 0 && Pending > 0) System.Threading.Monitor.Wait(gate);
+                    if (Work.Count == 0) break;
+                    cur = Work.Pop();
+                }
+                kids.Clear();
+                string dir = cur.Key; int[] bk = cur.Value;
+                bool isParent = bp.Contains(dir);
+                long dirBytes = 0, dirFiles = 0;
+                FindData d;
+                IntPtr h = FindFirstFileExW(Long(dir + @"\*"), 1, out d, 0, IntPtr.Zero, 2);
+                if (h == new IntPtr(-1)) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != 2 && err != 18) { errors++; lock (res.DeniedSamples) { if (res.DeniedSamples.Count < 20) res.DeniedSamples.Add(Show(dir)); } }
+                } else {
+                    dirs++;
+                    try {
+                        do {
+                            string name = d.Name;
+                            if (name == "." || name == "..") continue;
+                            uint a = d.Attr;
+                            string full = dir + @"\" + name;
+                            if ((a & DIR) != 0) {
+                                if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; continue; }
+                                if (sk.Contains(full)) continue;
+                                kids.Add(new KeyValuePair<string, int[]>(full, isParent ? Add(bk, NewBucket(dir, full, false)) : bk));
+                                continue;
+                            }
+                            long len = ((long)d.SizeHigh << 32) | d.SizeLow;
+                            if ((a & (OFFLINE | RECALL_ON_DATA)) != 0) { cloudB += len; cloudF++; continue; }
+                            dirBytes += len; dirFiles++;
+                            long wt = ((long)(uint)d.Written.dwHighDateTime << 32) | (uint)d.Written.dwLowDateTime;
+                            if (wt < oldCut) { oldB += len; oldF++; }
+                            if (minBig > 0 && len >= minBig) {
+                                PccBigFile f = new PccBigFile(); f.Path = full; f.Bytes = len;
+                                f.LastWrite = DateTime.FromFileTime(wt);
+                                lock (res.BigFiles) res.BigFiles.Add(f);
+                            }
+                        } while (FindNextFileW(h, out d));
+                    } finally { FindClose(h); }
+                    bytes += dirBytes; files += dirFiles;
+                    if (isParent && dirFiles > 0) { bk = Add(bk, NewBucket(dir, Show(dir), true)); }
+                    if (dirFiles > 0) for (int i = 0; i < bk.Length; i++) {
+                        PccBucket x = Bucket(bk[i]);
+                        System.Threading.Interlocked.Add(ref x.Bytes, dirBytes); System.Threading.Interlocked.Add(ref x.Files, dirFiles);
+                    }
+                }
+                lock (gate) {
+                    foreach (KeyValuePair<string, int[]> k in kids) Work.Push(k);
+                    Pending += kids.Count - 1;
+                    if (kids.Count > 0 || Pending == 0) System.Threading.Monitor.PulseAll(gate);
+                }
+            }
+            lock (res) {
+                res.Bytes += bytes; res.Files += files; res.Dirs += dirs; res.Errors += errors; res.SkippedLinks += links;
+                res.CloudOnlyBytes += cloudB; res.CloudOnlyFiles += cloudF; res.OldBytes += oldB; res.OldFiles += oldF;
+            }
+        }
+    }
+}
+'@
+}
+
+function Invoke-PccWalk {
+    # 單次走訪：同時算出總大小、大型檔案與指定上層資料夾底下各子資料夾的大小。
+    # OlderThan：另外統計最後修改時間早於這個時間的檔案（OldBytes／OldFiles）
+    param([string]$Root, [int64]$MinBigBytes = 0, [string[]]$Breakdown = @(), [string[]]$Skip = @(), [int]$Threads = [math]::Min(8, [Environment]::ProcessorCount), [datetime]$OlderThan = [datetime]::MinValue)
+    Initialize-PccWalker
+    [PccWalker]::Walk($Root, $MinBigBytes, [string[]]@($Breakdown), [string[]]@($Skip), $Threads, $OlderThan)
+}
+
 function Get-PccDriveSnapshot {
     Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
         [pscustomobject]@{ Drive = $_.DeviceID; Label = $_.VolumeName; SizeBytes = [int64]$_.Size; FreeBytes = [int64]$_.FreeSpace }

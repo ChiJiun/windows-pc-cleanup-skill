@@ -22,6 +22,8 @@ $health = Read-PccJson (Join-Path $SessionDir 'health.json')
 $targets = Read-PccJson (Join-Path $SessionDir 'cleanup-targets.json')
 $large = Read-PccJson (Join-Path $SessionDir 'large-items.json')
 $startup = Read-PccJson (Join-Path $SessionDir 'startup.json')
+$sysItems = Read-PccJson (Join-Path $SessionDir 'system-items.json')
+$apps = Read-PccJson (Join-Path $SessionDir 'installed-apps.json')
 $actions = @(Read-PccActions $SessionDir)
 $nowDrives = @(Get-PccDriveSnapshot)
 
@@ -124,6 +126,13 @@ if ($health) {
     foreach ($d in @($health.disks)) { A ("<div class=""card""><div class=""k"">{0}</div><div class=""v"">{1}</div><div class=""s"">{2}</div></div>" -f (Enc $d.Name), (Enc $d.Health), (Enc $d.Status)) }
     if ($health.defender) { A ("<div class=""card""><div class=""k"">Defender</div><div class=""v"">{0}</div><div class=""s"">{1} {2}</div></div>" -f $(if ($health.defender.realTime) { Msg '即時保護開啟' 'Real-time protection on' } else { Msg '即時保護關閉' 'Real-time protection off' }), (Msg '病毒碼' 'Definitions'), (Enc $health.defender.signatureUpdated)) }
     A '</div>'
+    if ($health.PSObject.Properties['performanceSettings'] -and $health.performanceSettings) {
+        $stLabel = @{ ok = 'OK'; notice = (Msg '建議看一下' 'Worth a look'); unknown = (Msg '無法讀取' 'Unknown') }
+        $stClass = @{ ok = 'done'; notice = 'warn'; unknown = 'info' }
+        A ('<h3>{0}</h3><div class="tbl"><table><thead><tr><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th></tr></thead><tbody>' -f (Msg '效能設定（只檢查，未修改）' 'Performance settings (checked only, nothing changed)'), (Msg '項目' 'Item'), (Msg '目前狀態' 'Current state'), (Msg '判斷' 'Assessment'), (Msg '白話建議' 'Plain-language advice'))
+        foreach ($p in $health.performanceSettings) { A ("<tr><td>{0}</td><td>{1}</td><td><span class=""chip c-{2}"">{3}</span></td><td>{4}</td></tr>" -f (Enc $p.Name), (Enc $p.Value), $stClass["$($p.Status)"], (Enc $stLabel["$($p.Status)"]), (Enc $p.Advice)) }
+        A '</tbody></table></div>'
+    }
     if ($health.cpu -and $health.cpu.topProcesses) {
         A ('<h3>{0}</h3><div class="tbl"><table><thead><tr><th>{1}</th><th>CPU %</th><th>{2}</th></tr></thead><tbody>' -f (Msg 'CPU 使用最多的程式' 'Top CPU consumers'), (Msg '程式' 'Program'), (Msg '程序數' 'Processes'))
         foreach ($p in ($health.cpu.topProcesses | Select-Object -First 8)) { A ("<tr><td>{0}</td><td class=""num"">{1}</td><td class=""num"">{2}</td></tr>" -f (Enc $p.Name), (Enc $p.CpuPercent), (Enc $p.Instances)) }
@@ -153,16 +162,47 @@ if ($targets -and $targets.targets) {
     foreach ($t in ($targets.targets | Select-Object -First 20)) { A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td><code>{3}</code></td><td>{4}</td></tr>" -f (Enc $t.Name), (Enc $t.Risk), (Enc (Sz $t.Bytes)), (Enc $t.RealPath), (Enc $t.Method)) }
     A '</tbody></table></div>'
 }
+if ($sysItems -and $sysItems.items) {
+    $sysStatus = @{ ok = ''; partial = (Msg '下限（部分讀不到）' 'Lower bound (partly unreadable)'); 'needs-admin' = (Msg '需要管理員才能查看' 'Needs admin to view'); absent = (Msg '不存在' 'Not present'); error = (Msg '查詢失敗' 'Query failed'); skipped = (Msg '已略過' 'Skipped') }
+    A ('<h3>{0}</h3><p class="note">{1}</p><div class="tbl"><table><thead><tr><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg '系統層項目（C 類：由使用者用 Windows 內建功能處理，或需要系統管理員）' 'System items (category C: handled by the user with built-in Windows tools, or needs admin)'), (Msg '這些項目不會被自動清理。分頁檔與交換檔不能刪除，只列出供參考。' 'None of these are cleaned automatically. Page and swap files must not be deleted; they are listed for reference only.'), (Msg '項目' 'Item'), (Msg '大小' 'Size'), (Msg '狀態' 'Status'), (Msg '官方做法與注意事項' 'Official method and caveats'))
+    foreach ($i in @($sysItems.items | Where-Object { $_.Status -ne 'absent' })) {
+        $how = Enc $i.Method
+        if ($i.Note) { $how += "<div class=""note"">$(Enc $i.Note)</div>" }
+        if ($i.AdminSteps) { $how += "<div class=""note"">$(Enc $i.AdminSteps)</div>" }
+        A ("<tr><td>{0}<div><code>{1}</code></div></td><td class=""num"">{2}</td><td>{3}</td><td>{4}</td></tr>" -f (Enc $i.Name), (Enc $i.Path), $(if ($null -ne $i.Bytes) { Enc (Format-PccSize $i.Bytes) } else { '—' }), (Enc $sysStatus["$($i.Status)"]), $how)
+    }
+    A '</tbody></table></div>'
+}
+if ($large -and $large.PSObject.Properties['rootFolders'] -and $large.rootFolders) {
+    A ('<h3>{0}</h3>' -f (Msg '各磁碟根目錄的資料夾大小' 'Folder sizes at each drive root'))
+    if ($large.PSObject.Properties['rootTotals'] -and $large.rootTotals) {
+        $tot = @($large.rootTotals | ForEach-Object { Msg "$($_.Root) 共 $(Format-PccSize $_.Bytes)（$($_.Seconds) 秒；讀不到的資料夾 $($_.UnreadableDirs) 個）" "$($_.Root): $(Format-PccSize $_.Bytes) ($($_.Seconds) s; $($_.UnreadableDirs) unreadable folders)" })
+        A ('<p class="note">{0}</p>' -f (Enc (($tot -join $bar) + (Msg '。讀不到的資料夾不計入，數字是下限；Windows 資料夾含硬連結，大小會高估。' '. Unreadable folders are not counted, so these are lower bounds; the Windows folder contains hard links and is overstated.'))))
+    }
+    A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th></tr></thead><tbody>' -f (Msg '大小' 'Size'), (Msg '資料夾' 'Folder'))
+    foreach ($f in ($large.rootFolders | Select-Object -First 20)) { A ("<tr><td class=""num"">{0}</td><td><code>{1}</code>{2}</td></tr>" -f (Enc (Sz $f.Bytes)), (Enc $f.Path), $(if ($f.PSObject.Properties['LooseFiles'] -and $f.LooseFiles) { ' ' + (Msg '（直接放在根目錄的檔案）' '(files directly in the root)') } else { '' })) }
+    A '</tbody></table></div>'
+}
 if ($large -and $large.largeFiles) {
     A ('<h3>{0}</h3><div class="tbl"><table><thead><tr><th>{1}</th><th>{2}</th><th>{3}</th></tr></thead><tbody>' -f (Msg '大型檔案（前 15 個）' 'Large files (top 15)'), (Msg '大小' 'Size'), (Msg '最後修改' 'Last modified'), (Msg '路徑' 'Path'))
-    foreach ($l in ($large.largeFiles | Select-Object -First 15)) { A ("<tr><td class=""num"">{0}</td><td>{1}</td><td><code>{2}</code></td></tr>" -f (Enc (Sz $l.Bytes)), (Enc $l.LastWrite), (Enc $l.Path)) }
+    foreach ($l in ($large.largeFiles | Select-Object -First 15)) { A ("<tr><td class=""num"">{0}</td><td>{1}</td><td><code>{2}</code>{3}</td></tr>" -f (Enc (Sz $l.Bytes)), (Enc $l.LastWrite), (Enc $l.Path), $(if ($l.PSObject.Properties['SystemFile'] -and $l.SystemFile) { ' <span class="chip">' + (Msg '系統檔，不能直接刪' 'System file, do not delete') + '</span>' } else { '' })) }
+    A '</tbody></table></div>'
+}
+if ($apps -and $apps.apps) {
+    A ('<h3>{0}</h3><p class="note">{1}</p><div class="tbl"><table><thead><tr><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th><th>{6}</th></tr></thead><tbody>' -f (Msg "已安裝程式（共 $($apps.count) 個，依大小列前 20 個）" "Installed programs ($($apps.count) total, largest 20)"), (Msg '只列出，未解除安裝。「最後使用」來自 UserAssist（只記錄從開始功能表、桌面或檔案總管啟動的程式）或 Prefetch（需要系統管理員）；沒有紀錄不代表沒用過。大小標「重疊」的和其他程式共用資料夾，不能相加。' 'Listed only; nothing was uninstalled. "Last used" comes from UserAssist (only launches from Start, the desktop or File Explorer) or Prefetch (needs admin); no record does not mean never used. Sizes marked "overlaps" share a folder with another program and must not be added up.'), (Msg '名稱' 'Name'), (Msg '大小' 'Size'), (Msg '安裝日期' 'Installed'), (Msg '最後使用' 'Last used'), (Msg '發行者' 'Publisher'))
+    foreach ($a in ($apps.apps | Select-Object -First 20)) {
+        $sz = if ($null -ne $a.FolderBytes) { $a.FolderBytes } elseif ($null -ne $a.EstimatedBytes) { $a.EstimatedBytes } else { 0 }
+        $overlap = ($a.PSObject.Properties['InsideFolderOf'] -and $a.InsideFolderOf) -or ($a.PSObject.Properties['SharesFolderWith'] -and @($a.SharesFolderWith).Count)
+        $lu = if ($a.LastUsed) { (Msg "$($a.LastUsed.date)（$($a.LastUsed.source)）" "$($a.LastUsed.date) ($($a.LastUsed.source))") } else { Msg '無紀錄' 'No record' }
+        A ("<tr><td>{0}</td><td class=""num"">{1}{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>" -f (Enc $a.Name), (Enc (Sz $sz)), $(if ($overlap) { ' <span class="chip">' + (Msg '重疊' 'overlaps') + '</span>' } else { '' }), (Enc $(if ($a.InstallDate) { $a.InstallDate } else { '—' })), (Enc $lu), (Enc $a.Publisher))
+    }
     A '</tbody></table></div>'
 }
 if ($startup) {
     $nEn = @($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count
     A ('<p class="note">{0}</p>' -f (Enc (Msg "開機啟動：啟用 $nEn 項、已停用 $nDis 項；登入/開機觸發的非微軟排程工作 $nTask 項。" "Startup: $nEn enabled, $nDis disabled; $nTask non-Microsoft scheduled tasks triggered at logon/boot.")))
 }
-if (-not ($targets -or $large -or $startup)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
+if (-not ($targets -or $large -or $startup -or $sysItems -or $apps)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
 
 # ---- 溯源 ----
 A ('<h2>{0}</h2>' -f (Msg '七、溯源方式' '7. Traceability'))
@@ -170,7 +210,7 @@ A ("<p>{0}<code>{1}</code></p>" -f (Msg '所有原始資料都在工作階段資
 A '<ol>'
 A (Msg '<li><b>每個動作都有一筆紀錄。</b><code>actions.jsonl</code> 一行一筆 JSON，欄位：<code>time</code> 時間、<code>category</code> 類別、<code>action</code> 動作、<code>target</code> 對象路徑、<code>command</code> 實際執行的指令、<code>bytesFreed</code> 實測釋放位元組、<code>result</code> 結果、<code>reversible</code> 可否還原、<code>undoHint</code> 還原方式、<code>evidence</code> 明細檔名、<code>user</code>／<code>host</code> 執行者與電腦。</li>' '<li><b>Every action has a record.</b> <code>actions.jsonl</code> holds one JSON object per line with fields: <code>time</code>, <code>category</code>, <code>action</code>, <code>target</code> (path), <code>command</code> (what actually ran), <code>bytesFreed</code> (measured), <code>result</code>, <code>reversible</code>, <code>undoHint</code>, <code>evidence</code> (detail file name), and <code>user</code>/<code>host</code>.</li>')
 A (Msg '<li><b>逐檔明細。</b>刪除舊檔的動作會留下 <code>clean-old-files-*.log</code>（每行：狀態、大小、完整路徑）；檔案整理會留下 <code>organize-plan-*.csv</code>（執行前的計畫）與 <code>organize-log-*.csv</code>（每個檔案的原位置、新位置、狀態）。</li>' '<li><b>Per-file details.</b> Deleting old files leaves <code>clean-old-files-*.log</code> (status, size, full path per line); file organization leaves <code>organize-plan-*.csv</code> (the plan before running) and <code>organize-log-*.csv</code> (original location, new location and status of every file).</li>')
-A (Msg '<li><b>掃描與健檢的原始數據。</b><code>baseline.json</code>（開始時的磁碟空間）、<code>overview.json</code>、<code>cleanup-targets.json</code>、<code>large-items.json</code>、<code>startup.json</code>、<code>health.json</code>、<code>battery-report.xml</code>。</li>' '<li><b>Raw scan and health data.</b> <code>baseline.json</code> (free space at the start), <code>overview.json</code>, <code>cleanup-targets.json</code>, <code>large-items.json</code>, <code>startup.json</code>, <code>health.json</code>, <code>battery-report.xml</code>.</li>')
+A (Msg '<li><b>掃描與健檢的原始數據。</b><code>baseline.json</code>（開始時的磁碟空間）、<code>overview.json</code>、<code>cleanup-targets.json</code>、<code>large-items.json</code>、<code>system-items.json</code>、<code>installed-apps.json</code>、<code>startup.json</code>、<code>health.json</code>、<code>battery-report.xml</code>。</li>' '<li><b>Raw scan and health data.</b> <code>baseline.json</code> (free space at the start), <code>overview.json</code>, <code>cleanup-targets.json</code>, <code>large-items.json</code>, <code>system-items.json</code>, <code>installed-apps.json</code>, <code>startup.json</code>, <code>health.json</code>, <code>battery-report.xml</code>.</li>')
 A (Msg '<li><b>確認檔案沒被改過。</b>下表列出產生報告當下每個檔案的 SHA256；之後若懷疑紀錄被動過，可用 <code>Get-FileHash 檔名 -Algorithm SHA256</code> 比對。</li>' '<li><b>Verify nothing was altered.</b> The table lists each file''s SHA256 when the report was generated; if you suspect a record was changed later, compare with <code>Get-FileHash &lt;file&gt; -Algorithm SHA256</code>.</li>')
 A '</ol>'
 A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>SHA256</th></tr></thead><tbody>' -f (Msg '檔案' 'File'), (Msg '大小' 'Size'), (Msg '修改時間' 'Modified'))

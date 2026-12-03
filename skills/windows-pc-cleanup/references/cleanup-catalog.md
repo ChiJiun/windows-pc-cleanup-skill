@@ -9,13 +9,22 @@ Risk levels: **A** = cache / temp, rebuilds automatically after deletion; **B** 
 | Files in `%TEMP%` older than 7 days | A | `clean-old-files.ps1 -OlderThanDays 7 -ExcludeTopLevel claude` | Exclude temp folders of tools still in use (e.g. Claude Code's `Temp\claude`); locked files are skipped automatically |
 | `%TEMP%\claude` | B | Delete only subfolders of sessions that have ended | Running sessions write here; if unsure, leave it alone. **Permanent deletion: confirm separately and state that it cannot be undone** |
 | Installer temp folders (e.g. random folders created by the Visual Studio installer) | B | Clean after the installation finishes | A modification time of today usually means it is still in use |
-| Chrome / Edge cache, Code Cache | A | `clear-folder.ps1` after closing the browser | Skip if the browser is running |
+| Chrome / Edge / Brave cache, Code Cache (every profile: `Default`, `Profile 1`, ...) | A | `clear-folder.ps1` after closing the browser | Skip if the browser is running. Only profile folder names are used, never profile display names (they can be the user's real name) |
+| Firefox `cache2` (`%LOCALAPPDATA%\Mozilla\Firefox\Profiles\*`) | A | `clear-folder.ps1` after closing Firefox | Only the Local profile cache; the Roaming profile (bookmarks, passwords) is never touched |
+| Slack `Cache`, `Code Cache` (`%APPDATA%\Slack`, or `Packages\com.tinyspeck.slackdesktop_*\LocalCache\Roaming\Slack` for the Store version) | A | Official: Help > Troubleshooting > Clear Cache and Restart in Slack; or `clear-folder.ps1` after closing Slack | Slack documents the data folders but not the cache subfolders |
+| Spotify `%LOCALAPPDATA%\Spotify\Storage` (Store version: `Packages\SpotifyAB.SpotifyMusic_*\LocalCache\Spotify\Data`) | B | Only through Spotify: Settings > Storage > Clear cache | The folder may also hold downloaded songs; never delete it directly. The paths come from community sources, Spotify does not document them |
+| Zoom `%APPDATA%\Zoom\data` | B | Do not clean | Holds settings, sign-in data and local chat history (encrypted database); Zoom documents no user-facing way to clear it. `Zoom\logs` is just logs (A) |
+| Steam shader cache `steamapps\shadercache` (every library) | A | `clear-folder.ps1` after closing Steam and games | Games re-download or recompile shaders and may stutter the first time. Shader Pre-Caching can be turned off in Steam settings |
+| Cargo `registry` (`%CARGO_HOME%` or `~\.cargo`) | A (manual) | Since Cargo 1.88, downloads unused for 3 months are removed automatically. To clean now, close cargo/rustc and delete `registry\cache` and `registry\src` | `cargo clean gc` is still unstable. Do not delete `bin`. Offline builds fail until crates are re-downloaded |
+| Go build cache and module cache (`go env GOCACHE`, `go env GOMODCACHE`) | A | `go clean -cache`, `go clean -modcache` | Module cache files are read-only; use the command instead of deleting |
+| Maven `~\.m2\repository` | B | `mvn dependency:purge-local-repository` inside a project | Deleting the whole folder also loses artifacts installed only locally with `mvn install` |
+| pnpm store (`pnpm store path`) | A | `pnpm store prune` | Removes only packages no project references |
 | New Teams cache `Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams` | A | `clear-folder.ps1` after closing Teams | The reset method Microsoft recommends; the user may need to sign in again |
 | VS Code `Cache`, `CachedData` | A | Clean after closing VS Code | `workspaceStorage` holds workspace state; cleaning it is not recommended |
 | Hugging Face `~/.cache/huggingface` | A | `clear-folder.ps1` | Models will be re-downloaded when needed, which can be large |
 | conda `pkgs` | A | `conda clean --all -y` | **Packages are often shared with environments via hard links**, so the folder size overstates what will be freed; go by the measured disk space before and after |
 | Old conda environments | B | `conda env remove -n <name>` | List each environment's size and last modified date and let the user choose. **Permanent deletion: confirm separately**; suggest `conda env export -n <name> > <name>.yml` first to keep a list for rebuilding |
-| npm / pip / uv / pnpm / yarn caches | A | Official commands (see [SKILL.md](../SKILL.md)) | Find the actual location first with `npm config get cache`, `pip cache dir`, `uv cache dir`; it may be configured on another drive |
+| npm / pip / uv / pnpm / yarn caches | A | Official commands (see [SKILL.md](../SKILL.md)) | `scan-cleanup-targets.ps1` asks each tool for its real location (`npm config get cache`, `pip cache dir`, `uv cache dir`, `pnpm store path`, `yarn cache dir`); it may be configured on another drive. If a command is missing or fails, the default location is shown |
 | Docker | A/B | `docker builder prune -f` (A); `docker image prune -a` (B: permanently deletes unused images, confirm separately; they must be pulled or rebuilt when needed) | `docker_data.vhdx` does not shrink right away; compact it in Docker Desktop or with `Optimize-VHD` (needs admin) |
 | WSL virtual disk `ext4.vhdx` | C | After `wsl --shutdown`, compact with `Optimize-VHD` or diskpart | Compare internal usage from `wsl -- df -h /` with the vhdx size first; if the gap is small, it is not worth it |
 | VirtualBox VMs | B | `VBoxManage unregistervm <name> --delete` | Permanent deletion. Use `showvminfo` first to check the OS, last use, and shared folders, to help the user remember what it was for |
@@ -24,6 +33,31 @@ Risk levels: **A** = cache / temp, rebuilds automatically after deletion; **B** 
 | Installers, duplicates, and already-extracted archives in Downloads | B | `organize-plan.ps1` → confirm → `organize-apply.ps1` | Sent to the Recycle Bin; VPN and certificate installers are kept by default |
 | Recycle Bin | B | `Clear-RecycleBin -Force` | Permanent deletion; confirm separately |
 | Windows Update cache, `C:\Windows\Temp` | C | Settings > System > Storage > Temporary files | Needs administrator rights |
+
+## System items (category C, from `scan-system-items.ps1`)
+
+None of these can be cleaned by the skill or the desktop app. Report the size, explain the official method and the side effects, and let the user do it. `Status` tells how reliable the number is: `ok` (measured or reported by Windows), `partial` (some folders unreadable, lower bound), `needs-admin` (follow `AdminSteps`), `absent`.
+
+| Item | Official method | Notes and common mistakes |
+|---|---|---|
+| `Windows.old` | Settings > System > Storage > Temporary files > "Previous version of Windows"; or Disk Cleanup > Clean up system files | Removed automatically 10 days after an upgrade. Once deleted you cannot roll back. Never delete the folder by hand |
+| `$WINDOWS.~BT`, `$WINDOWS.~WS` | Settings > System > Storage > Temporary files ("Temporary Windows installation files", "Windows upgrade log files"); or Disk Cleanup | Upgrade working folders. Do not clean while an upgrade is pending a restart. The cleanup option names come from third-party guides, not Microsoft documentation |
+| `hiberfil.sys` | Administrator runs `powercfg /h off` (removes hibernation **and Fast Startup**), or `powercfg /h /type reduced` (keeps Fast Startup only) | Do not delete the file directly. Reported size comes from the directory listing because the file is locked |
+| `pagefile.sys`, `swapfile.sys` | Do not delete. If needed: System Properties > Advanced > Performance Settings > Advanced > Virtual memory | Listed for reference; excluded from the "user can handle" total |
+| Restore points / shadow copies | System Properties > System Protection > Configure > Max Usage (or "Delete"); Disk Cleanup > More Options > System Restore and Shadow Copies | Usage needs admin (`vssadmin list shadowstorage`). Keep at least the latest restore point |
+| WinSxS component store | Settings > Storage > Temporary files > "Windows Update Cleanup"; or administrator runs `Dism.exe /Online /Cleanup-Image /StartComponentCleanup` | The size shown by File Explorer or folder walks is overstated because of hard links shared with Windows; trust "Actual Size of Component Store" from `Dism.exe /Online /Cleanup-Image /AnalyzeComponentStore` (admin). Never delete files in WinSxS |
+| Delivery Optimization cache | Settings > Storage > Temporary files > "Delivery Optimization Files"; or Disk Cleanup | Size comes from `Get-DeliveryOptimizationPerfSnap` (`CacheSizeBytes`). Windows trims it automatically |
+| Windows Error Reporting (`ProgramData\Microsoft\Windows\WER`, `%LOCALAPPDATA%\Microsoft\Windows\WER`) | Settings > Storage > Temporary files, or Disk Cleanup ("error reports" items) | Keep them while troubleshooting a crashing program. Item names come from third-party guides |
+| `Minidump`, `MEMORY.DMP` | Disk Cleanup > Clean up system files ("System error memory dump files", "System error minidump files") | Needed to diagnose blue screens; keep them if blue screens are being investigated. Reading Minidump needs admin |
+| Thumbnail cache `thumbcache_*.db` | Disk Cleanup "Thumbnails" (or Settings > Storage > Temporary files) | Locked while File Explorer runs; thumbnails are rebuilt when folders are browsed |
+
+Sources for the official methods: [Delete previous version of Windows](https://support.microsoft.com/en-us/windows/delete-your-previous-version-of-windows-f8b26680-e083-c710-b757-7567d69dbb74), [Disable and re-enable hibernation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/disable-and-re-enable-hibernation), [powercfg options](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options), [Determine the actual size of WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder), [Clean up WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder), [Delivery Optimization monitoring](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor), [System protection](https://support.microsoft.com/windows/system-protection-e9126e6e-fa64-4f5f-874d-9db90e57645a), [Disk Cleanup](https://support.microsoft.com/en-us/kb/4026616).
+
+## Installed programs (`scan-installed-apps.ps1`)
+
+- Sizes: `FolderBytes` is the measured install folder (no AppData data); `EstimatedBytes` is the installer's own estimate and is often wrong. When `SharesFolderWith` or `InsideFolderOf` is set (Office components, games inside the Steam folder), do not add sizes together.
+- Last used: UserAssist (no admin) only records launches from Start, the desktop or File Explorer for the current user; Prefetch (admin) records every run but keeps only recent entries; `FolderLastWrite` is when the program or its updater last wrote there. "No record" does not mean "never used".
+- Removal is always the user's choice through Settings > Apps > Installed apps or the official uninstaller. Store apps are not in this list.
 
 ## Known pitfalls
 

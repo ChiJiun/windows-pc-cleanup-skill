@@ -10,11 +10,11 @@
 
 | 階段 | 內容 |
 |---|---|
-| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（會辨識 junction 實際所在磁碟、程式是否使用中）、大型檔案、開機啟動項與排程 |
+| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（涵蓋所有瀏覽器設定檔、通訊軟體與開發工具；npm／pip／uv／pnpm／go 用官方指令查實際位置；會辨識 junction 實際所在磁碟、程式是否使用中）、所有固定磁碟（含 C 槽）的大型檔案與資料夾大小、系統層項目（Windows.old、休眠檔／分頁檔、還原點、WinSxS、當機傾印等，需要管理員的值標成「需要管理員才能查看」而不會失敗）、已安裝程式與最後使用線索、開機啟動項與排程 |
 | 分級建議 | A 類低風險快取、B 類要你判斷（虛擬機、模擬器、遊戲、舊環境）、C 類需系統管理員或只能你自己做 |
 | 清理 | 試跑 → 確認 → 執行；能進資源回收筒就不永久刪除；用官方指令與官方解除安裝程式 |
 | 檔案整理 | 依類型＋主題產生預覽、敏感檔集中並提醒、重複檔以 SHA256 判斷；附還原腳本 |
-| 健康檢查 | CPU 拆解到程式層級、記憶體、SSD 健康、電池健康度、裝置、Defender、非預期關機、藍色畫面、Windows Update 錯誤碼解讀、重複啟動的殘留程序；可搭配 computer use 檢視工作管理員 |
+| 健康檢查 | CPU 拆解到程式層級、記憶體、SSD 健康、系統磁碟剩餘空間過低、效能設定（電源計畫、儲存空間感知、非微軟服務、TRIM、磁碟最佳化排程、背景應用程式；只給建議，不修改設定）、電池健康度、裝置、Defender、非預期關機、藍色畫面、Windows Update 錯誤碼解讀、重複啟動的殘留程序；可搭配 computer use 檢視工作管理員 |
 | HTML 總整報告 | 清理前後磁碟空間、每個動作的指令／實測釋放量／還原方式、健檢發現、整理統計、所有紀錄檔的 SHA256 |
 
 ## 桌面版（預覽）
@@ -52,6 +52,9 @@
 ```powershell
 $S = powershell -ExecutionPolicy Bypass -File scripts\new-session.ps1 -Lang zh-TW
 powershell -ExecutionPolicy Bypass -File scripts\scan-cleanup-targets.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```

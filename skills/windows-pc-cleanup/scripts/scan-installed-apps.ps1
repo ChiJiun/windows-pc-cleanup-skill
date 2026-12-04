@@ -30,13 +30,14 @@ function ConvertTo-PccDate([string]$s) {
     return $null
 }
 function Get-InstallDir($p) {
-    # 優先用 InstallLocation；沒有時用 DisplayIcon 指向的程式所在資料夾（排除 Windows Installer 的圖示快取）
+    # 優先用 InstallLocation；沒有時用 DisplayIcon 指向的程式所在資料夾
+    # （排除 Windows Installer 的圖示快取，以及 ProgramData\Package Cache 裡的安裝程式備份：那裡只有安裝檔，不是程式本身）
     $loc = "$($p.InstallLocation)".Trim().Trim('"').TrimEnd('\')
     if ($loc -and (Test-Path -LiteralPath $loc -PathType Container)) { return $loc }
     $icon = "$($p.DisplayIcon)".Trim()
     if ($icon -match '^"?([A-Za-z]:\\[^",]+\.exe)') {
         $dir = Split-Path $Matches[1] -Parent
-        if ($dir -notmatch '\\Windows\\Installer' -and (Test-Path -LiteralPath $dir -PathType Container)) { return $dir }
+        if ($dir -notmatch '\\Windows\\Installer|\\Package Cache\\' -and (Test-Path -LiteralPath $dir -PathType Container)) { return $dir }
     }
     return $null
 }
@@ -73,6 +74,15 @@ foreach ($g in @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\Cu
         $userAssist.Add([pscustomobject]@{ Path = $path.ToLowerInvariant(); When = $when; Runs = [BitConverter]::ToInt32($data, 4) })
     }
 }
+# 先依每一層上層資料夾建索引（每個資料夾只留最新的一筆），之後每個程式只要查一次，不用逐筆比對
+$uaByDir = @{}
+foreach ($u in $userAssist) {
+    $d = Split-Path $u.Path -Parent
+    while ($d -and $d -notmatch '^[a-z]:\\?$') {
+        if (-not $uaByDir.ContainsKey($d) -or $uaByDir[$d].When -lt $u.When) { $uaByDir[$d] = $u }
+        $d = Split-Path $d -Parent
+    }
+}
 # 2. Prefetch（C:\Windows\Prefetch）：任何方式執行的程式都會留下 .pf，修改時間約等於最後執行時間；需要系統管理員才能讀取。
 $prefetch = @{}
 $prefetchStatus = 'needs-admin'
@@ -99,7 +109,7 @@ $apps = foreach ($r in $raw) {
     }
     $last = $null
     if ($dirKey) {
-        $ua = $userAssist | Where-Object { $_.Path.StartsWith($dirKey + '\') } | Sort-Object When -Descending | Select-Object -First 1
+        $ua = $uaByDir[$dirKey]
         if ($ua) { $last = [ordered]@{ date = $ua.When.ToString('yyyy-MM-dd'); source = 'UserAssist'; runs = $ua.Runs } }
         if ($prefetch.Count) {
             $exes = @(Get-ChildItem -LiteralPath $dir -Filter *.exe -File -Force -ErrorAction SilentlyContinue | Select-Object -First 50 | ForEach-Object { $_.Name.ToLowerInvariant() })
@@ -135,7 +145,8 @@ foreach ($a in $apps) {
     $a.SharesFolderWith = @($apps | Where-Object { $_ -ne $a -and $_.InstallLocation -and $_.InstallLocation.ToLowerInvariant() -eq $me } | ForEach-Object { $_.Name })
     $a.InsideFolderOf = ($apps | Where-Object { $_.InstallLocation -and $me.StartsWith($_.InstallLocation.ToLowerInvariant() + '\') } | Sort-Object { $_.InstallLocation.Length } -Descending | Select-Object -First 1 | ForEach-Object { $_.Name })
 }
-$sizeOf = { param($a) if ($null -ne $a.FolderBytes) { $a.FolderBytes } elseif ($null -ne $a.EstimatedBytes) { $a.EstimatedBytes } else { 0 } }
+# 安裝資料夾量到 0（例如只剩捷徑或讀不到）時改用登錄的估計值
+$sizeOf = { param($a) if ($a.FolderBytes -gt 0) { $a.FolderBytes } elseif ($null -ne $a.EstimatedBytes) { $a.EstimatedBytes } else { 0 } }
 $apps = @($apps | Sort-Object @{ e = { & $sizeOf $_ }; Descending = $true }, Name)
 
 $result = [ordered]@{

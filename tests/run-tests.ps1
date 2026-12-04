@@ -223,6 +223,25 @@ try {
         $miss = Invoke-PccWalk -Root (Join-Path $work 'no-such-dir')
         Assert ($miss.Bytes -eq 0 -and $miss.Dirs -eq 0) '不存在的資料夾回傳 0 而不是錯誤'
 
+        # NTFS 允許超出 .NET DateTime 範圍的修改時間；走訪器不能因此讓整個程序崩潰
+        if (-not ('PccTest.FileTime' -as [type])) {
+            Add-Type -Namespace PccTest -Name FileTime -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetFileTime(Microsoft.Win32.SafeHandles.SafeFileHandle h, IntPtr created, IntPtr accessed, ref long written);'
+        }
+        $oddRoot = Join-Path $work 'odd-time'; New-Item -ItemType Directory -Path (Join-Path $oddRoot 'sub') | Out-Null
+        $oddFile = Join-Path $oddRoot 'sub\future.bin'
+        [IO.File]::WriteAllBytes($oddFile, (New-Object byte[] (2MB)))
+        $fs = [IO.File]::Open($oddFile, 'Open', 'Write')
+        try { $ft = 0x7FFF000000000000; $setOk = [PccTest.FileTime]::SetFileTime($fs.SafeFileHandle, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$ft) } finally { $fs.Dispose() }
+        Assert $setOk '測試檔已設成超出範圍的修改時間'
+        $o1 = Invoke-PccWalk -Root $oddRoot -MinBigBytes 1MB -Threads 1
+        $o8 = Invoke-PccWalk -Root $oddRoot -MinBigBytes 1MB -Breakdown @($oddRoot) -Threads 8 -OlderThan (Get-Date)
+        Assert ($o1.Bytes -eq 2MB -and $o8.Bytes -eq 2MB -and $o8.BigFiles.Count -eq 1 -and $o8.BigFiles[0].LastWrite -eq [datetime]::MinValue) '超出範圍的修改時間不會中斷走訪（時間記為未知）'
+        $oddSession = Join-Path $work 'odd-session'
+        Run 'scan-large-items.ps1' @('-SessionDir', $oddSession, '-Roots', $oddRoot, '-MinSizeMB', '1', '-ExcludePattern', 'pcc-no-match') | Out-Null
+        $oddCode = $LASTEXITCODE
+        $odd = Read-PccJson (Join-Path $oddSession 'large-items.json')
+        Assert ($oddCode -eq 0 -and $null -ne $odd -and @($odd.largeFiles).Count -eq 1 -and $odd.largeFiles[0].LastWrite -eq '') "scan-large-items 遇到超出範圍的修改時間仍正常產生結果（結束代碼 $oddCode）"
+
         Write-Host '== scan-large-items（指定根目錄） =='
         $lsSession = Join-Path $work 'ls-session'
         # 測試資料夾在 %TEMP% 底下，預設會被大型檔案清單排除，所以這裡換成不會命中的規則
@@ -269,6 +288,34 @@ try {
     Assert (@($ct.targets | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '快取清單沒有 C 類項目（系統層項目在 scan-system-items）'
     Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
     Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
+
+    Write-Host '== 查快取位置的外部指令不會在專案資料夾觸發下載 =='
+    # 只取出腳本裡的兩個查詢函式來測，不執行整支腳本
+    $ctAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'scan-cleanup-targets.ps1'), [ref]$null, [ref]$null)
+    foreach ($fn in $ctAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like '*-PccToolQuery' }, $false)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    $proj = Join-Path $work 'proj-with-toolchain'; New-Item -ItemType Directory -Path $proj | Out-Null
+    [IO.File]::WriteAllText((Join-Path $proj 'go.mod'), "module example.com/x`n`ngo 1.99.0`n")
+    [IO.File]::WriteAllText((Join-Path $proj 'package.json'), '{ "name": "x", "packageManager": "pnpm@99.0.0" }')
+    $fakeBin = Join-Path $work 'fakebin'; New-Item -ItemType Directory -Path $fakeBin | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fakeBin 'pcc-fake-tool.cmd'), "@echo off`r`necho GOTOOLCHAIN=%GOTOOLCHAIN% COREPACK_ENABLE_NETWORK=%COREPACK_ENABLE_NETWORK%`r`necho %CD%`r`n")
+    $oldPath = $env:Path; $oldProxy = $env:GOPROXY; $oldCwd = [Environment]::CurrentDirectory
+    # 子程序繼承的是程序的工作目錄（不是 PowerShell 的目前位置），兩個都切到專案資料夾，模擬在專案裡執行掃描
+    Push-Location $proj; [Environment]::CurrentDirectory = $proj
+    try {
+        $env:Path = "$fakeBin;$env:Path"
+        $fq = Start-PccToolQuery 'pcc-fake-tool' @()
+        $fqPath = Get-PccToolQuery $fq
+        Assert ($fqPath -and $fqPath.TrimEnd('\') -eq $env:SystemRoot.TrimEnd('\')) "查詢指令不在目前的專案資料夾執行（實際：$fqPath）"
+        Assert ($fq.Out.Result -match 'GOTOOLCHAIN=local' -and $fq.Out.Result -match 'COREPACK_ENABLE_NETWORK=0') '查詢指令關閉 Go 工具鏈與 Corepack 的自動下載'
+        if (Get-Command go -CommandType Application -ErrorAction SilentlyContinue) {
+            # GOPROXY=off：萬一真的要下載也只會失敗，不會真的下載
+            $env:GOPROXY = 'off'
+            $gq = Start-PccToolQuery 'go' @('env', 'GOCACHE')
+            $gPath = Get-PccToolQuery $gq
+            $gErr = if ($gq) { $gq.Err.Result } else { '' }
+            Assert ($gPath -and $gErr -notmatch 'download|toolchain') "go.mod 指定較新的 go 版本時不會嘗試下載工具鏈（stderr：$($gErr.Trim())）"
+        } else { Write-Host '  （略過：這台電腦沒有 go）' }
+    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:GOPROXY = $oldProxy }
 
     Write-Host '== health-check：效能設定 =='
     $hcSession = Join-Path $work 'hc-session'

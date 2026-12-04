@@ -138,6 +138,12 @@ public static class PccWalker {
     static string Show(string p) { return p.EndsWith(":") ? p + @"\" : p; }
     static int[] Add(int[] a, int v) { int[] b = new int[a.Length + 1]; a.CopyTo(b, 0); b[a.Length] = v; return b; }
     static string Trim(string p) { string t = p.TrimEnd('\\'); return t.Length == 0 ? p : t; }
+    // NTFS 允許超出 .NET DateTime 範圍的檔案時間（例如 0x7FFF000000000000）；轉換失敗時回傳 MinValue，不讓背景執行緒丟例外
+    static readonly long MaxFileTime = DateTime.MaxValue.ToFileTimeUtc();
+    static DateTime SafeFileTime(long wt) {
+        if (wt < 0 || wt > MaxFileTime) return DateTime.MinValue;
+        try { return DateTime.FromFileTime(wt); } catch (ArgumentOutOfRangeException) { return DateTime.MinValue; }
+    }
 
     // root：要走訪的資料夾。minBig：大於等於這個大小的檔案列入 BigFiles（0 表示不收集）。
     // breakdown：要拆出「子資料夾各多大」的上層資料夾（完整路徑）。skip：完全不進入的資料夾（完整路徑）。
@@ -194,6 +200,8 @@ public static class PccWalker {
                     cur = Work.Pop();
                 }
                 kids.Clear();
+                // 處理單一資料夾時的任何例外都只計入錯誤，不能讓執行緒結束：否則 Pending 不會遞減，其他執行緒會永遠等待
+                try {
                 string dir = cur.Key; int[] bk = cur.Value;
                 bool isParent = bp.Contains(dir);
                 long dirBytes = 0, dirFiles = 0;
@@ -223,7 +231,7 @@ public static class PccWalker {
                             if (wt < oldCut) { oldB += len; oldF++; }
                             if (minBig > 0 && len >= minBig) {
                                 PccBigFile f = new PccBigFile(); f.Path = full; f.Bytes = len;
-                                f.LastWrite = DateTime.FromFileTime(wt);
+                                f.LastWrite = SafeFileTime(wt);
                                 lock (res.BigFiles) res.BigFiles.Add(f);
                             }
                         } while (FindNextFileW(h, out d));
@@ -235,6 +243,7 @@ public static class PccWalker {
                         System.Threading.Interlocked.Add(ref x.Bytes, dirBytes); System.Threading.Interlocked.Add(ref x.Files, dirFiles);
                     }
                 }
+                } catch (Exception) { errors++; }
                 lock (gate) {
                     foreach (KeyValuePair<string, int[]> k in kids) Work.Push(k);
                     Pending += kids.Count - 1;

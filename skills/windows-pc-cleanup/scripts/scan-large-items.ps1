@@ -46,7 +46,7 @@ foreach ($w in $walkRoots) {
     foreach ($f in $r.BigFiles) {
         if ($exclude -and $f.Path -match $exclude) { continue }
         $leaf = [System.IO.Path]::GetFileName($f.Path).ToLowerInvariant()
-        $big.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; LastWrite = $f.LastWrite.ToString('yyyy-MM-dd'); SystemFile = ($systemFiles -contains $leaf) })
+        $big.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; LastWrite = $(if ($f.LastWrite -eq [datetime]::MinValue) { '' } else { $f.LastWrite.ToString('yyyy-MM-dd') }); SystemFile = ($systemFiles -contains $leaf) })
     }
     foreach ($b in $r.Buckets) { $folders.Add([pscustomobject]@{ Parent = $b.Parent; Path = $b.Path; LooseFiles = $b.LooseFiles; Bytes = [int64]$b.Bytes; Files = [int64]$b.Files }) }
     $totals.Add([pscustomobject]@{
@@ -79,6 +79,11 @@ $result = [ordered]@{
 }
 Save-PccJson $result (Join-Path $SessionDir 'large-items.json')
 
+# 總計放在最前面：桌面版只把文字輸出的前段交給模型，清單太長時後面會被截掉
+foreach ($t in $result.rootTotals) {
+    Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
+}
+Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"
 $sysMark = Msg '（系統檔，不能直接刪）' ' (system file, do not delete directly)'
 Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):"
 $result.largeFiles | ForEach-Object { "  {0,10}  {1}  {2}{3}" -f (Format-PccSize $_.Bytes), $_.LastWrite, $_.Path, $(if ($_.SystemFile) { $sysMark } else { '' }) }
@@ -91,7 +96,3 @@ foreach ($g in ($result.folderBreakdown | Group-Object Parent)) {
     Msg "$($g.Name) 底下最大的資料夾:" "Largest folders under $($g.Name):"
     $g.Group | Select-Object -First 10 | ForEach-Object { "  {0,10}  {1}{2}" -f (Format-PccSize $_.Bytes), $_.Path, $(if ($_.LooseFiles) { " $looseLabel" } else { '' }) }
 }
-foreach ($t in $result.rootTotals) {
-    Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
-}
-Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"

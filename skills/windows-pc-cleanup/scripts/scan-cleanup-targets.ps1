@@ -16,6 +16,14 @@ function Start-PccToolQuery {
     if ($exe -match '\.(cmd|bat)$') { $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'; $psi.Arguments = "/d /s /c `"`"$exe`" $argLine`"" }
     else { $psi.FileName = $exe; $psi.Arguments = $argLine }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+    # 不繼承目前的工作目錄：在專案資料夾執行時，go.mod 的 go 版本或 package.json 的 packageManager 會讓工具自動下載工具鏈，
+    # 專案自己的 .npmrc／uv.toml 也會改變查到的位置。改在系統資料夾執行（一般使用者不能寫入），並關閉自動下載與更新檢查。
+    $psi.WorkingDirectory = $env:SystemRoot
+    $noDownload = @{
+        GOTOOLCHAIN = 'local'; COREPACK_ENABLE_NETWORK = '0'; COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'; COREPACK_ENABLE_STRICT = '0'
+        NPM_CONFIG_UPDATE_NOTIFIER = 'false'; PIP_DISABLE_PIP_VERSION_CHECK = '1'; UV_OFFLINE = '1'
+    }
+    foreach ($k in $noDownload.Keys) { $psi.EnvironmentVariables[$k] = $noDownload[$k] }
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
         @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }

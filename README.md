@@ -10,11 +10,11 @@ Docs and script output are available in English and Traditional Chinese (see [La
 
 | Stage | What it does |
 |---|---|
-| Scan (read-only) | Disk and memory overview; temp files and caches (detects which drive a junction really points to, and whether a program is using it); large files; startup items and scheduled tasks |
+| Scan (read-only) | Disk and memory overview; temp files and caches for every browser profile, chat apps and developer tools (asks npm / pip / uv / pnpm / go for their real cache paths, detects which drive a junction really points to, and whether a program is using it); large files and folder sizes on every fixed drive including C:; system items such as Windows.old, hibernation / page files, restore points, WinSxS and crash dumps (shown as "admin needed" instead of failing); installed programs with last-used hints; startup items and scheduled tasks |
 | Tiered recommendations | Category A: low-risk caches. Category B: your call (VMs, emulators, games, old environments). Category C: needs admin rights or only you can do it |
 | Cleanup | Dry run → confirm → apply. Uses the Recycle Bin instead of permanent deletion whenever possible. Uses official commands and official uninstallers |
 | File organization | Previews a by-type + by-topic layout, gathers sensitive files in one place and flags them, detects duplicates by SHA256; comes with an undo script |
-| Health check | CPU broken down by program, memory, SSD health, battery wear, devices, Defender, unexpected shutdowns, blue screens, Windows Update error codes explained, duplicated leftover processes; can use computer use to look at Task Manager |
+| Health check | CPU broken down by program, memory, SSD health, low free space on the system drive, performance settings (power plan, Storage Sense, third-party services, TRIM, optimize schedule, background apps; advice only, nothing is changed), battery wear, devices, Defender, unexpected shutdowns, blue screens, Windows Update error codes explained, duplicated leftover processes; can use computer use to look at Task Manager |
 | HTML report | Disk space before and after, the command / measured space freed / undo method for every action, health findings, organization stats, and SHA256 of every log file |
 
 ## Desktop app (preview)
@@ -49,6 +49,9 @@ You can also run the scripts on their own (all in `skills/windows-pc-cleanup/scr
 ```powershell
 $S = powershell -ExecutionPolicy Bypass -File scripts\new-session.ps1 -Lang en
 powershell -ExecutionPolicy Bypass -File scripts\scan-cleanup-targets.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```

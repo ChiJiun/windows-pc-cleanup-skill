@@ -73,9 +73,11 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec { name: "start_session", zh: "建立新的工作階段（記錄目前磁碟空間，之後的動作與報告都記在這裡）。", en: "Start a new session (records current free space; later actions and the report are stored in it).", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_overview", zh: "掃描系統概況：作業系統、硬體、記憶體、各磁碟空間、記憶體用量前幾名的程式。唯讀。", en: "Scan system overview: OS, hardware, memory, drive space, top processes by memory. Read-only.", schema: obj(json!({ "top": { "type": "integer" } }), &[]) },
         ToolSpec { name: "scan_cleanup_targets", zh: "掃描可清理的快取與暫存（風險 A＝刪除後會自動重建；B＝需要使用者判斷），並列出資源回收筒大小。唯讀。之後 clear_folder／clean_old_files 只能處理這裡列出的項目。", en: "Scan caches and temp files that can be cleaned (risk A = rebuilt automatically; B = needs the user's judgment) and the Recycle Bin size. Read-only. clear_folder/clean_old_files can only act on items listed here.", schema: obj(json!({ "olderThanDays": { "type": "integer" } }), &[]) },
-        ToolSpec { name: "scan_large_items", zh: "找出大型檔案與資料夾。唯讀。", en: "Find large files and folders. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "minSizeMB": { "type": "integer" }, "top": { "type": "integer" } }), &[]) },
+        ToolSpec { name: "scan_large_items", zh: "找出大型檔案，並列出各磁碟根目錄（含系統磁碟）、使用者資料夾、AppData\\Local、Windows 資料夾底下各子資料夾的大小。可能要數分鐘。唯讀。", en: "Find large files and list folder sizes at each drive root (including the system drive), in the user folder, AppData\\Local and the Windows folder. May take several minutes. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "minSizeMB": { "type": "integer" }, "top": { "type": "integer" } }), &[]) },
+        ToolSpec { name: "scan_system_items", zh: "盤點系統層的大項目：Windows.old、升級暫存、休眠檔、分頁檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取。全部是 C 類（只能由使用者用 Windows 內建功能處理或需要系統管理員），不能用 clear_folder／clean_old_files 清理；需要管理員才能查的項目會標成 needs-admin 並附操作步驟。唯讀。", en: "Inventory large system items: Windows.old, upgrade temp files, hibernation file, page file, restore points, WinSxS, Delivery Optimization, error reports, memory dumps, thumbnail cache. All are category C (the user handles them with built-in Windows tools, or they need admin) and cannot be cleaned with clear_folder/clean_old_files; items that need admin to view are marked needs-admin with steps. Read-only.", schema: obj(json!({}), &[]) },
+        ToolSpec { name: "scan_installed_apps", zh: "列出已安裝的程式（名稱、發行者、版本、安裝日期、大小、安裝位置、最後使用的線索），協助使用者判斷哪些又大又久沒用。只列出，不解除安裝；解除安裝請使用者自己到「設定 > 應用程式」處理。可能要 2～4 分鐘。唯讀。", en: "List installed programs (name, publisher, version, install date, size, location, last-used hints) to help the user spot large programs they no longer use. Lists only, never uninstalls; the user uninstalls from Settings > Apps. May take 2-4 minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_startup", zh: "列出開機啟動項目與登入時執行的排程工作。唯讀。", en: "List startup items and scheduled tasks that run at logon. Read-only.", schema: obj(json!({}), &[]) },
-        ToolSpec { name: "health_check", zh: "軟硬體健康檢查：CPU、記憶體、磁碟健康、電池、事件記錄、Defender、異常程序。約 30 秒。唯讀。", en: "Hardware/software health check: CPU, memory, disk health, battery, event logs, Defender, abnormal processes. About 30 seconds. Read-only.", schema: obj(json!({}), &[]) },
+        ToolSpec { name: "health_check", zh: "軟硬體健康檢查：CPU、記憶體、磁碟健康與剩餘空間、電池、事件記錄、Defender、異常程序，以及效能設定（電源計畫、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式；只檢查不修改）。約 30 秒到數分鐘。唯讀。", en: "Hardware/software health check: CPU, memory, disk health and free space, battery, event logs, Defender, abnormal processes, plus performance settings (power plan, Storage Sense, non-Microsoft auto-start services, SSD TRIM, drive optimization schedule, background apps; checked, never changed). From about 30 seconds to a few minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "measure_free", zh: "量測各磁碟目前可用空間。唯讀。", en: "Measure current free space on each drive. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "clear_folder", zh: "清空一個快取資料夾的內容（保留資料夾本身，直接刪除、不進資源回收筒）。path 必須是 scan_cleanup_targets 結果中 Action 為 clear-folder 的 RealPath。相關程式執行中時會中止。", en: "Empty a cache folder (keeps the folder; deletes directly, not to the Recycle Bin). path must be the RealPath of a scan_cleanup_targets item whose Action is clear-folder. Aborts if related apps are running.", schema: obj(json!({ "path": { "type": "string" }, "processNames": { "type": "array", "items": { "type": "string" } }, "apply": apply }), &["path"]) },
         ToolSpec { name: "clean_old_files", zh: "刪除資料夾中超過 N 天的舊檔（預設直接刪除；recycle=true 改送資源回收筒）。path 必須是 scan_cleanup_targets 結果中 Action 為 clean-old-files 的 RealPath。", en: "Delete files older than N days in a folder (deleted directly by default; recycle=true sends them to the Recycle Bin). path must be the RealPath of a scan_cleanup_targets item whose Action is clean-old-files.", schema: obj(json!({ "path": { "type": "string" }, "olderThanDays": { "type": "integer" }, "excludeTopLevel": { "type": "array", "items": { "type": "string" } }, "recycle": { "type": "boolean" }, "apply": apply }), &["path"]) },
@@ -510,6 +512,8 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
             }
             Ok(finish(scripts::run(&root, "scan-large-items.ps1", &a)?, read_json(&session.join("large-items.json"))))
         }
+        "scan_system_items" => Ok(finish(scripts::run(&root, "scan-system-items.ps1", &[sd(), lang_arg()])?, read_json(&session.join("system-items.json")))),
+        "scan_installed_apps" => Ok(finish(scripts::run(&root, "scan-installed-apps.ps1", &[sd(), lang_arg()])?, read_json(&session.join("installed-apps.json")))),
         "scan_startup" => Ok(finish(scripts::run(&root, "scan-startup.ps1", &[sd(), lang_arg()])?, read_json(&session.join("startup.json")))),
         "health_check" => Ok(finish(scripts::run(&root, "health-check.ps1", &[sd(), lang_arg()])?, read_json(&session.join("health.json")))),
         "clear_folder" => {
@@ -838,6 +842,42 @@ mod tests {
             assert_eq!(expand(r"D:\<user>\Downloads"), format!(r"D:\{user}\Downloads"));
         }
         assert_eq!(expand(r"%NOPE%\<other>"), r"%NOPE%\<other>");
+    }
+
+    #[test]
+    fn catalog_target_only_accepts_matching_action() {
+        // 工作階段裡同時有 cleanup-targets.json 與 system-items.json：只有 cleanup-targets 中 Action 相符的項目能被清理，
+        // 手動項目（Action = manual）與系統層 C 類項目一律拒絕
+        let base = std::env::temp_dir().join(format!("pcc-catalog-{}", std::process::id()));
+        let (cache, manual, system) = (base.join("cache"), base.join("manual"), base.join("winold"));
+        for d in [&cache, &manual, &system] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let s = |p: &PathBuf| p.to_string_lossy().into_owned();
+        std::fs::write(
+            base.join("cleanup-targets.json"),
+            json!({ "targets": [
+                { "Id": "a", "Name": "A", "RealPath": s(&cache), "Risk": "A", "Action": "clear-folder" },
+                { "Id": "m", "Name": "M", "RealPath": s(&manual), "Risk": "A", "Action": "manual" }
+            ] })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(base.join("system-items.json"), json!({ "items": [{ "Id": "windows-old", "Path": s(&system), "Risk": "C", "Status": "ok" }] }).to_string()).unwrap();
+        assert!(catalog_target(&base, Some(s(&cache)), "clear-folder", true).is_ok());
+        assert!(catalog_target(&base, Some(s(&cache)), "clean-old-files", true).is_err());
+        assert!(catalog_target(&base, Some(s(&manual)), "clear-folder", true).is_err());
+        assert!(catalog_target(&base, Some(s(&system)), "clear-folder", true).is_err());
+        assert!(catalog_target(&base, Some(s(&system)), "clean-old-files", true).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_scan_tools_are_registered() {
+        let names: Vec<&str> = specs().iter().map(|s| s.name).collect();
+        for n in ["scan_system_items", "scan_installed_apps", "scan_large_items", "health_check"] {
+            assert!(names.contains(&n), "{n}");
+        }
     }
 
     #[test]

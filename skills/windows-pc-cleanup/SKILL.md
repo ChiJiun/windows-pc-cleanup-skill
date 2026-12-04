@@ -27,7 +27,7 @@ See [references/safety-rules.md](references/safety-rules.md) for the detailed ru
 
 - The scripts live in `scripts/` next to this file and work with both Windows PowerShell 5.1 and PowerShell 7. Run them with `powershell -ExecutionPolicy Bypass -File <script> ...`. The `scripts/...` paths in the examples below are relative to this skill's folder; if the current directory is different, use the full path (for example `%USERPROFILE%\.claude\skills\windows-pc-cleanup\scripts\...`, or wherever the plugin is installed).
 - The scripts are saved as **UTF-8 with BOM** (without a BOM, 5.1 misreads the non-ASCII text in them). Keep the BOM when editing.
-- Most scans do not need administrator rights. Items that do (Windows Update cache, system Temp, `Optimize-VHD`) are listed as "for the user to do", with steps.
+- Most scans do not need administrator rights. Items that do (Windows Update cache, system Temp, `Optimize-VHD`, WinSxS analysis, restore point usage, Minidump, Prefetch) are listed as "for the user to do", with steps. The scripts never try to elevate and do not fail without admin; they mark such values as `needs-admin`.
 - Common PowerShell pitfalls are in [references/powershell-pitfalls.md](references/powershell-pitfalls.md).
 
 ### Language
@@ -57,10 +57,12 @@ Run these in order (they can run in parallel):
 | Script | What it covers | Notes |
 |---|---|---|
 | `scan-overview.ps1` | Hardware, disks, memory, top memory consumers | A few seconds |
-| `scan-cleanup-targets.ps1` | Temp, caches, Recycle Bin, Docker, junctions under the user folder | Flags the actual drive and whether a program is using it |
+| `scan-cleanup-targets.ps1` | Temp, caches (every Chrome / Edge / Brave profile, Firefox, Teams, VS Code, Slack, Spotify, Zoom, Steam shader cache, package managers including Cargo, Go, Maven, pnpm), Recycle Bin, Docker, junctions under the user folder | Flags the actual drive and whether a program is using it. npm / pip / uv / pnpm / yarn / Go locations come from their own commands (`npm config get cache` etc.) when installed. Add `-SkipToolQueries` to skip those commands |
 | `scan-startup.ps1` | Startup items (including whether they are disabled), scheduled tasks that run at logon | |
-| `scan-large-items.ps1` | Large files, folder sizes at the drive root | **Can take over 10 minutes; run it in the background** |
-| `health-check.ps1` | CPU breakdown, memory, disk health, battery, devices, Defender, event logs, Windows Update errors, duplicate / leftover processes | See step 5 |
+| `scan-large-items.ps1` | Large files; folder sizes at every drive root (**including the system drive**), in the user folder, `AppData\Local` and the Windows folder | One pass per drive with a fast walker; a full drive usually takes a few minutes. **Run it in the background.** Folders unreadable without admin are counted in `rootTotals.UnreadableDirs` (sizes are lower bounds) |
+| `scan-system-items.ps1` | System items: `Windows.old`, `$WINDOWS.~BT` / `~WS`, `hiberfil.sys`, `pagefile.sys` / `swapfile.sys`, restore points and shadow copies, WinSxS, Delivery Optimization cache, Windows Error Reporting, Minidump / `MEMORY.DMP`, thumbnail cache | All category C. Values that need admin (WinSxS analysis, shadow storage, Minidump) are marked `needs-admin` with steps in `AdminSteps`; never try to elevate |
+| `scan-installed-apps.ps1` | Installed programs from the Uninstall registry keys (HKLM 64/32-bit, HKCU): publisher, version, install date, estimated and measured size, location, whether an `UninstallString` exists, last-used hints | Lists only, never uninstalls. 2-4 minutes (most of it measuring install folders; `-SkipFolderSize` takes under a minute) |
+| `health-check.ps1` | CPU breakdown, memory, disk health and free space (stricter thresholds for the system drive), battery, devices, Defender, event logs, Windows Update errors, duplicate / leftover processes, performance settings (power plan / mode, Storage Sense, non-Microsoft auto-start services, SSD TRIM, drive optimization schedule, background apps) | See step 5. Settings are only read, never changed |
 
 Do not tell the user "you can free X GB" while scans are still running. Wait until all results are in and double counting has been removed.
 
@@ -70,7 +72,7 @@ Group the results into three categories and present them as a table (item, size,
 
 - **Category A (low risk)**: caches and temp files that rebuild automatically when deleted. For example: Temp files older than 7 days, browser / Teams / VS Code caches (close the program first), package manager caches (use the official commands), crash dumps.
 - **Category B (user's judgment)**: old conda environments, virtual machines, emulators, games, installers and duplicates in Downloads, old session temp data from AI tools. For each item, give the user something to decide with (last used, likely purpose, what the config files say), not just a size.
-- **Category C (user must do it, or needs admin rights)**: system Temp, Windows Update cache, compacting virtual disks, replacing the battery, updating drivers.
+- **Category C (user must do it, or needs admin rights)**: system Temp, Windows Update cache, everything from `scan-system-items.ps1` (Windows.old, upgrade temp files, hibernation file, restore points, WinSxS, Delivery Optimization, error reports, memory dumps, thumbnail cache), compacting virtual disks, replacing the battery, updating drivers. Give the official method (for example Settings > System > Storage > Temporary files, Disk Cleanup, or `powercfg /h off` with its side effects) and let the user do it. Page and swap files are listed for reference only: never suggest deleting them.
 
 Use `AskUserQuestion` (multi-select) to let the user pick. When the user asks "what is this?", investigate read-only before answering; do not guess.
 
@@ -82,6 +84,7 @@ See [references/cleanup-catalog.md](references/cleanup-catalog.md) for how to cl
 - Temp: `clean-old-files.ps1 -Path $env:TEMP -OlderThanDays 7 -ExcludeTopLevel claude -Apply` (dry run first, without `-Apply`). Files are deleted directly, not sent to the Recycle Bin (see the exception in core principle 3).
 - Cache folders: `clear-folder.ps1 -Path <path> -ProcessNames <program> -Apply`. Also deleted directly.
 - Package managers: `conda clean --all -y`, `npm cache clean --force`, `pip cache purge`, `uv cache clean`, `pnpm store prune`, `docker builder prune -f`. Run `measure-free.ps1` before and after, then log the measured difference with `log-action.ps1`.
+- Finding software to remove: `scan-installed-apps.ps1` lists programs by size with install date and a last-used hint. Explain how reliable the hint is: UserAssist only records launches from Start, the desktop or File Explorer; Prefetch needs admin; folder modification times are weak hints. "No record" does not mean "never used". Programs that share or sit inside another program's folder (Office components, games inside the Steam folder) are marked so sizes are not added twice.
 - Software: always use the official uninstaller (the `UninstallString` in the registry); never just delete the program folder. Ask the user to click through GUI uninstallers themselves. Afterwards, check for leftovers (program folder, `AppData`, Start menu shortcuts, startup items) and log any cleanup of them too.
 - Virtual machines: confirm the VM is powered off with `VBoxManage showvminfo`, then run `VBoxManage unregistervm <name> --delete`. This is a permanent deletion.
 - Recycle Bin: empty it only if the user has explicitly agreed to **permanent deletion**.

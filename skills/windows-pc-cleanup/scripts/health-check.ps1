@@ -77,9 +77,102 @@ $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
 })
 foreach ($d in $disks) { if ($d.Health -ne 'Healthy') { Add-Finding 'critical' $areaDisk (Msg "$($d.Name) 健康狀態：$($d.Health)" "$($d.Name) health: $($d.Health)") (Msg "運作狀態 $($d.Status)" "Operational status $($d.Status)") (Msg '立即備份重要資料，並檢查或更換硬碟。' 'Back up important data now and check or replace the disk.') } }
 foreach ($v in Get-PccDriveSnapshot) {
+    if (-not $v.SizeBytes) { continue }
     $pct = [math]::Round($v.FreeBytes / $v.SizeBytes * 100, 1)
-    if ($pct -lt 10) { Add-Finding 'warn' $areaDisk (Msg "$($v.Drive) 可用空間只剩 $pct%" "$($v.Drive) has only $pct% free") "$(Format-PccSize $v.FreeBytes) / $(Format-PccSize $v.SizeBytes)" (Msg '依清理建議釋放空間。' 'Free up space following the cleanup suggestions.') }
+    $space = "$(Format-PccSize $v.FreeBytes) / $(Format-PccSize $v.SizeBytes)"
+    if ($v.Drive -eq $env:SystemDrive) {
+        # 系統磁碟的門檻比較高：Windows 更新、分頁檔、休眠檔與程式暫存都需要空間，太滿會讓更新失敗、系統變慢
+        $sysAdvice = Msg '先看 scan-cleanup-targets（快取）、scan-system-items（Windows.old、休眠檔、系統還原等 C 類項目）與 scan-large-items 的系統磁碟資料夾大小，再決定要清哪些；也可以開啟「儲存空間感知」。' 'Check scan-cleanup-targets (caches), scan-system-items (Windows.old, hibernation file, restore points and other category C items) and the system drive folder sizes from scan-large-items before deciding what to clean; turning on Storage Sense also helps.'
+        if ($pct -lt 5) { Add-Finding 'critical' $areaDisk (Msg "系統磁碟 $($v.Drive) 可用空間只剩 $pct%" "System drive $($v.Drive) has only $pct% free") ($space + (Msg '。空間太少會讓 Windows 更新失敗、程式無法寫入暫存而當掉。' '. This little space can make Windows Update fail and programs crash when they cannot write temp files.')) $sysAdvice }
+        elseif ($pct -lt 15) { Add-Finding 'warn' $areaDisk (Msg "系統磁碟 $($v.Drive) 可用空間只剩 $pct%" "System drive $($v.Drive) has only $pct% free") ($space + (Msg '。建議系統磁碟至少保留 15% 可用空間。' '. Keeping at least 15% free on the system drive is recommended.')) $sysAdvice }
+    } elseif ($pct -lt 10) { Add-Finding 'warn' $areaDisk (Msg "$($v.Drive) 可用空間只剩 $pct%" "$($v.Drive) has only $pct% free") $space (Msg '依清理建議釋放空間。' 'Free up space following the cleanup suggestions.') }
 }
+
+# ---- 效能相關設定（只讀取，不修改；每一項都附白話建議） ----
+$areaPerf = Msg '效能設定' 'Performance settings'
+$settings = New-Object System.Collections.Generic.List[object]
+function Add-Setting($Id, $Name, $Value, $Status, $Advice, $Data = $null) {
+    # Status：ok = 不需處理；notice = 建議看一下；unknown = 無法讀取
+    $settings.Add([pscustomobject]@{ Id = $Id; Name = $Name; Value = $Value; Status = $Status; Advice = $Advice; Data = $Data })
+}
+# 電源計畫與電源模式（Windows 11 的電源模式就是以前的 overlay）
+$schemeOut = (powercfg /getactivescheme 2>$null) -join ' '
+$schemeGuid = if ($schemeOut -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $Matches[1].ToLowerInvariant() } else { $null }
+$schemeName = if ($schemeOut -match '\(([^)]+)\)\s*$') { $Matches[1] } else { '' }
+$pwr = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue
+$modeName = @{
+    '961cc777-2547-4f9d-8174-7d86181b8a7a' = (Msg '最佳電源效率' 'Best power efficiency'); 'ded574b5-45a0-4f42-8737-46345c09c238' = (Msg '最佳效能' 'Best performance')
+    '00000000-0000-0000-0000-000000000000' = (Msg '平衡' 'Balanced'); '3af9b8d9-7c97-431d-ad78-34a8bfea439f' = (Msg '平衡' 'Balanced')
+}
+$acMode = if ($pwr -and $pwr.ActiveOverlayAcPowerScheme) { "$($pwr.ActiveOverlayAcPowerScheme)".ToLowerInvariant() } else { $null }
+$acModeName = if ($acMode -and $modeName.ContainsKey($acMode)) { $modeName[$acMode] } elseif ($acMode) { $acMode } else { '' }
+$powerValue = (Msg "電源計畫：$schemeName" "Power plan: $schemeName") + $(if ($acModeName) { Msg "；插電時的電源模式：$acModeName" "; power mode when plugged in: $acModeName" } else { '' })
+$powerAdvice = Msg '在「設定 > 系統 > 電源與電池 > 電源模式」調整。插電時用「平衡」或「最佳效能」；「最佳電源效率」或「省電」計畫會降低 CPU 速度，電腦會覺得慢。' 'Change it in Settings > System > Power & battery > Power mode. Use Balanced or Best performance when plugged in; Best power efficiency or the Power saver plan slows the CPU and makes the PC feel sluggish.'
+if (-not $schemeGuid) { Add-Setting 'power-plan' (Msg '電源計畫' 'Power plan') (Msg '無法讀取' 'unreadable') 'unknown' $powerAdvice }
+elseif ($schemeGuid -eq 'a1841308-3541-4fab-bc81-f71556f20b4a' -or $acMode -eq '961cc777-2547-4f9d-8174-7d86181b8a7a') {
+    Add-Setting 'power-plan' (Msg '電源計畫' 'Power plan') $powerValue 'notice' $powerAdvice ([ordered]@{ scheme = $schemeGuid; acPowerMode = $acMode })
+    Add-Finding 'info' $areaPerf (Msg '插電時使用省電的電源設定' 'A power-saving setting is used while plugged in') $powerValue $powerAdvice
+} else { Add-Setting 'power-plan' (Msg '電源計畫' 'Power plan') $powerValue 'ok' $powerAdvice ([ordered]@{ scheme = $schemeGuid; acPowerMode = $acMode }) }
+
+# 儲存空間感知（使用者設定 StoragePolicy\01；群組原則可以封鎖）
+$ssPolicy = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense' -Name AllowStorageSenseGlobal -ErrorAction SilentlyContinue).AllowStorageSenseGlobal
+$ssOn = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' -Name '01' -ErrorAction SilentlyContinue).'01'
+$ssAdvice = Msg '在「設定 > 系統 > 儲存空間 > 儲存空間感知」開啟，Windows 會在空間不足或定期時自動清暫存檔與舊的資源回收筒項目；可以自己設定要不要清「下載」資料夾（建議設為「永不」）。' 'Turn it on in Settings > System > Storage > Storage Sense. Windows then cleans temp files and old Recycle Bin items automatically when space is low or on a schedule; you choose whether it touches Downloads (setting it to "Never" is recommended).'
+if ($ssPolicy -eq 0) { Add-Setting 'storage-sense' (Msg '儲存空間感知' 'Storage Sense') (Msg '被群組原則停用' 'disabled by Group Policy') 'notice' (Msg '公司或學校的管理員停用了這個功能，請洽管理員。' 'Your organization''s administrator turned this off; ask them.') }
+elseif ($ssOn -eq 1) { Add-Setting 'storage-sense' (Msg '儲存空間感知' 'Storage Sense') (Msg '已開啟' 'on') 'ok' $ssAdvice }
+else {
+    Add-Setting 'storage-sense' (Msg '儲存空間感知' 'Storage Sense') (Msg '未開啟' 'off') 'notice' $ssAdvice
+    Add-Finding 'info' $areaPerf (Msg '儲存空間感知沒有開啟' 'Storage Sense is off') '' $ssAdvice
+}
+
+# 非微軟、自動啟動的服務（以服務程式的檔案資訊判斷發行者；svchost 內的服務視為 Windows 服務）
+$autoSvc = @(Get-CimInstance Win32_Service -Filter "StartMode='Auto'" -ErrorAction SilentlyContinue | ForEach-Object {
+    $pn = "$($_.PathName)"
+    $exe = if ($pn -match '^\s*"([^"]+)"') { $Matches[1] } elseif ($pn -match '^\s*(.+?\.exe)\b') { $Matches[1] } else { $pn.Trim() }
+    $exe = [Environment]::ExpandEnvironmentVariables($exe)
+    $company = try { (Get-Item -LiteralPath $exe -ErrorAction Stop).VersionInfo.CompanyName } catch { $null }
+    if ($company -notmatch 'Microsoft') {
+        [pscustomobject]@{ Name = $_.Name; DisplayName = $_.DisplayName; State = $_.State; Company = $(if ($company) { $company.Trim() } else { $null }); Path = $exe }
+    }
+} | Sort-Object Company, DisplayName)
+$svcAdvice = Msg '這些是其他公司的程式（驅動程式工具、更新服務、防毒、遠端工具等）開機就啟動的服務。不要直接停用；先確認用途，不需要的軟體請整個解除安裝，或在該軟體的設定裡關閉。真的要改，請在 services.msc 把「啟動類型」改成「手動」並記下原設定。' 'These are services from other vendors (driver tools, updaters, antivirus, remote tools) that start with Windows. Do not just disable them; find out what each one is for, then uninstall software you do not need or turn the feature off in its settings. If you must change one, set its Startup type to Manual in services.msc and note the original setting.'
+Add-Setting 'third-party-services' (Msg '非微軟的自動啟動服務' 'Non-Microsoft auto-start services') (Msg "$($autoSvc.Count) 個" "$($autoSvc.Count)") $(if ($autoSvc.Count -ge 15) { 'notice' } else { 'ok' }) $svcAdvice $autoSvc
+if ($autoSvc.Count -ge 15) {
+    Add-Finding 'info' $areaPerf (Msg "有 $($autoSvc.Count) 個非微軟的服務會開機自動啟動" "$($autoSvc.Count) non-Microsoft services start automatically") (($autoSvc | Select-Object -First 10 | ForEach-Object { $_.DisplayName }) -join $sep) $svcAdvice
+}
+
+# SSD TRIM 與磁碟最佳化排程
+$trimOut = (fsutil behavior query DisableDeleteNotify 2>$null) -join "`n"
+$trimNtfs = if ($trimOut -match 'NTFS DisableDeleteNotify\s*=\s*(\d)') { [int]$Matches[1] } else { $null }
+$hasSsd = [bool](Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { "$($_.MediaType)" -eq 'SSD' })
+$trimAdvice = Msg 'TRIM 讓 SSD 知道哪些空間已經不用，維持寫入速度與壽命。DisableDeleteNotify = 0 代表開啟（正常）。若是 1，請由系統管理員執行 fsutil behavior set DisableDeleteNotify 0 開啟。' 'TRIM tells the SSD which space is no longer used, keeping write speed and lifespan. DisableDeleteNotify = 0 means it is on (normal). If it is 1, an administrator can run fsutil behavior set DisableDeleteNotify 0 to turn it on.'
+if ($null -eq $trimNtfs) { Add-Setting 'ssd-trim' 'SSD TRIM' (Msg '無法讀取（可能需要系統管理員）' 'unreadable (may need administrator)') 'unknown' $trimAdvice }
+elseif ($trimNtfs -eq 0) { Add-Setting 'ssd-trim' 'SSD TRIM' (Msg '已開啟' 'on') 'ok' $trimAdvice ([ordered]@{ hasSsd = $hasSsd }) }
+else {
+    Add-Setting 'ssd-trim' 'SSD TRIM' (Msg '已關閉' 'off') $(if ($hasSsd) { 'notice' } else { 'ok' }) $trimAdvice ([ordered]@{ hasSsd = $hasSsd })
+    if ($hasSsd) { Add-Finding 'warn' $areaPerf (Msg 'SSD 的 TRIM 被關閉' 'TRIM is turned off for the SSD') 'NTFS DisableDeleteNotify = 1' $trimAdvice }
+}
+$defragTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName 'ScheduledDefrag' -ErrorAction SilentlyContinue
+$defragLast = if ($defragTask) { try { ($defragTask | Get-ScheduledTaskInfo -ErrorAction Stop).LastRunTime } catch { $null } } else { $null }
+$defragAdvice = Msg '在「開始」搜尋「重組並最佳化磁碟機」，確認「排程最佳化」是開啟的（建議每週）。SSD 會執行 TRIM 而不是重組，不會傷硬碟。' 'Search Start for "Defragment and Optimize Drives" and make sure scheduled optimization is on (weekly is recommended). SSDs get TRIM instead of defragmentation, so this does not wear them out.'
+if (-not $defragTask) { Add-Setting 'optimize-schedule' (Msg '磁碟最佳化排程' 'Drive optimization schedule') (Msg '無法讀取' 'unreadable') 'unknown' $defragAdvice }
+else {
+    $lastTxt = if ($defragLast -and $defragLast.Year -gt 2000) { $defragLast.ToString('yyyy-MM-dd') } else { Msg '沒有紀錄' 'never' }
+    $on = "$($defragTask.State)" -ne 'Disabled'
+    Add-Setting 'optimize-schedule' (Msg '磁碟最佳化排程' 'Drive optimization schedule') ($(if ($on) { Msg '已開啟' 'on' } else { Msg '已停用' 'disabled' }) + (Msg "，上次執行 $lastTxt" ", last run $lastTxt")) $(if ($on) { 'ok' } else { 'notice' }) $defragAdvice
+    if (-not $on) { Add-Finding 'info' $areaPerf (Msg '磁碟最佳化排程被停用' 'Scheduled drive optimization is disabled') '' $defragAdvice }
+}
+
+# 背景應用程式（只管 Microsoft Store 應用程式；一般桌面程式要看開機啟動項目）
+$bgPolicy = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy' -Name LetAppsRunInBackground -ErrorAction SilentlyContinue).LetAppsRunInBackground
+$bgGlobalOff = ((Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Name GlobalUserDisabled -ErrorAction SilentlyContinue).GlobalUserDisabled -eq 1) -or `
+    ((Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' -Name BackgroundAppGlobalToggle -ErrorAction SilentlyContinue).BackgroundAppGlobalToggle -eq 0)
+$bgApps = @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -ErrorAction SilentlyContinue)
+$bgOff = @($bgApps | Where-Object { $p = Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue; $p.Disabled -eq 1 -or $p.DisabledByUser -eq 1 }).Count
+$bgValue = if ($bgPolicy -eq 2) { Msg '群組原則禁止所有應用程式在背景執行' 'Group Policy blocks all apps from running in the background' } elseif ($bgGlobalOff) { Msg '已全部關閉' 'all turned off' } else { Msg "個別設定：$($bgApps.Count) 個應用程式中有 $bgOff 個已關閉背景執行" "per app: background activity turned off for $bgOff of $($bgApps.Count) apps" }
+Add-Setting 'background-apps' (Msg '背景應用程式' 'Background apps') $bgValue 'ok' `
+    (Msg '只影響 Microsoft Store 應用程式。在「設定 > 應用程式 > 已安裝的應用程式」點應用程式旁的「…> 進階選項」，把用不到的應用程式「背景應用程式權限」設為「永不」。一般桌面程式（例如通訊軟體、雲端硬碟）要從開機啟動項目或該程式的設定關閉。' 'This only affects Microsoft Store apps. In Settings > Apps > Installed apps, choose "... > Advanced options" next to an app and set "Background apps permissions" to Never for apps you do not need. Regular desktop programs (chat apps, cloud drives) are controlled from startup items or their own settings.') `
+    ([ordered]@{ policy = $bgPolicy; globalOff = $bgGlobalOff; apps = $bgApps.Count; turnedOff = $bgOff })
 
 # ---- 電池 ----
 $areaBat = Msg '電池' 'Battery'
@@ -176,6 +269,7 @@ $result = [ordered]@{
     appCrashes = $appCrashes
     windowsUpdateFailures = $wuFailures
     pendingReboot = $pendingReboot
+    performanceSettings = $settings.ToArray()
     findings = @($findings | Sort-Object { $order[$_.Severity] })
 }
 Save-PccJson $result (Join-Path $SessionDir 'health.json')
@@ -184,3 +278,7 @@ $label = @{ critical = (Msg '嚴重' 'CRITICAL'); warn = (Msg '注意' 'WARN'); 
 $cCount = @($findings | Where-Object Severity -eq 'critical').Count; $wCount = @($findings | Where-Object Severity -eq 'warn').Count; $iCount = @($findings | Where-Object Severity -eq 'info').Count
 Msg "健康檢查完成：嚴重 $cCount、注意 $wCount、資訊 $iCount" "Health check done: $cCount critical, $wCount warnings, $iCount info"
 foreach ($f in $result.findings) { "[{0}] {1}: {2}" -f $label[$f.Severity], $f.Area, $f.Title; if ($f.Advice) { (Msg '       建議：' '       Advice: ') + $f.Advice } }
+Msg '效能設定：' 'Performance settings:'
+foreach ($s in $result.performanceSettings) { "  [{0}] {1}: {2}" -f $(if ($s.Status -eq 'notice') { Msg '建議看一下' 'check' } elseif ($s.Status -eq 'unknown') { Msg '無法讀取' 'unknown' } else { 'OK' }), $s.Name, $s.Value }
+# 查詢指令（powercfg、fsutil 等）失敗不代表這個腳本失敗；桌面版以結束代碼判斷成功與否
+$global:LASTEXITCODE = 0

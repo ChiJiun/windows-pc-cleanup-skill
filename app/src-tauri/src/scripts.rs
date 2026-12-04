@@ -20,6 +20,8 @@ static FILES: &[(&str, &str, &[u8])] = embed![
     "scripts" / "scan-overview.ps1",
     "scripts" / "scan-cleanup-targets.ps1",
     "scripts" / "scan-large-items.ps1",
+    "scripts" / "scan-system-items.ps1",
+    "scripts" / "scan-installed-apps.ps1",
     "scripts" / "scan-startup.ps1",
     "scripts" / "health-check.ps1",
     "scripts" / "measure-free.ps1",
@@ -168,6 +170,18 @@ mod tests {
         assert_eq!(ps_quote("a'b"), "'a''b'");
         assert_eq!(ps_quote("x\u{2019}y"), "'x\u{2019}\u{2019}y'");
         assert_eq!(ps_quote("$(rm -r C:\\)"), "'$(rm -r C:\\)'");
+    }
+
+    #[test]
+    fn every_skill_script_is_embedded() {
+        // 新增腳本後忘了加進 FILES，桌面版執行時會找不到腳本
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/windows-pc-cleanup/scripts");
+        for e in fs::read_dir(&dir).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".ps1") {
+                assert!(FILES.iter().any(|(d, n, _)| *d == "scripts" && *n == name), "{name} 沒有內嵌到桌面版");
+            }
+        }
     }
 
     #[test]

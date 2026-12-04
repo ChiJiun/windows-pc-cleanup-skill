@@ -31,6 +31,8 @@ export type ToolName =
   | "scan_overview"
   | "scan_cleanup_targets"
   | "scan_large_items"
+  | "scan_system_items"
+  | "scan_installed_apps"
   | "scan_startup"
   | "health_check"
   | "measure_free"

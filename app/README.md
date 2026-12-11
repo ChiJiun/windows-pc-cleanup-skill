@@ -7,6 +7,7 @@ A Windows desktop app (Tauri 2 + React) built on the same PowerShell scripts as 
 - **Works without AI**: the Cleanup wizard runs scan → select → confirm → clean → report on its own.
 - **Bring your own model**: the AI assistant tab talks to Anthropic Claude, OpenAI, Google Gemini, xAI Grok, Ollama, LM Studio, or any OpenAI-compatible endpoint. API keys are stored in Windows Credential Manager, never in a file.
 - **MCP server**: `pc-cleanup.exe --mcp` exposes the same tools over stdio to MCP clients such as Claude Desktop, Claude Code, Cursor, LM Studio, and Gemini CLI. Settings → MCP shows a config snippet to paste.
+- **Command line**: `pc-cleanup.exe --cli list-tools` / `pc-cleanup.exe --cli <tool> --json -` runs the same tools without a window and prints JSON, for agents without MCP. Setup for each agent: [docs/agent-integration.md](../docs/agent-integration.md).
 - **One-click connect** (Settings): *Sign in with OpenRouter* (browser sign-in, OAuth PKCE; one account covers Claude, GPT, Gemini and Grok, billed to your OpenRouter credits), *Add to Claude Desktop* (writes the MCP entry into `claude_desktop_config.json` after a confirmation dialog and a backup, so you can use your own Claude subscription there), and *Detect local models* (Ollama, LM Studio). Claude Pro/Max subscriptions cannot be used directly by third-party apps; Anthropic's terms only allow that inside Anthropic's own apps, which is why the Claude Desktop route exists.
 
 ## Safety model
@@ -15,6 +16,7 @@ A Windows desktop app (Tauri 2 + React) built on the same PowerShell scripts as 
 - `clear_folder` / `clean_old_files` only accept folders listed by the latest `scan_cleanup_targets` with a matching `Action`. `clean_old_files` always excludes `Temp\claude`.
 - `organize_apply` only accepts plan files inside the current session; `organize_plan` never passes `-AllowUnsafeRoot`.
 - With **Redact** on (the default), paths under `X:\Users\<name>` and the computer name are masked before anything is sent to a cloud model. Local models (localhost) receive the raw text.
+- Redaction applies only to the built-in AI chat. In MCP and CLI mode, tool results are returned unredacted to the MCP client or calling program.
 - Scripts are embedded in the exe and re-extracted to `%LOCALAPPDATA%\WindowsPcCleanup\runtime-<version>` before every run, so an edited copy on disk is overwritten.
 
 ## Build
@@ -50,6 +52,7 @@ Set your account names in `src/funding.ts` (desktop app) and `.github/FUNDING.ym
 - **不接 AI 也能用**：「清理精靈」可以獨立完成「掃描 → 勾選 → 確認 → 清理 → 報告」。
 - **自選模型**：「AI 助理」可以連 Anthropic Claude、OpenAI、Google Gemini、xAI Grok、Ollama、LM Studio，或任何 OpenAI 相容端點。API key 存在 Windows 認證管理員，不會寫進檔案。
 - **MCP server**：`pc-cleanup.exe --mcp` 會以 stdio 提供同一套工具，給 Claude Desktop、Claude Code、Cursor、LM Studio、Gemini CLI 等 MCP 用戶端使用。「設定 → MCP」有可以直接貼上的設定片段。
+- **命令列**：`pc-cleanup.exe --cli list-tools`／`pc-cleanup.exe --cli <工具名> --json -` 不開視窗執行同一套工具並輸出 JSON，給不支援 MCP 的 agent 使用。各 agent 的設定方式見 [docs/agent-integration.zh-TW.md](../docs/agent-integration.zh-TW.md)。
 - **一鍵連結**（設定頁）：
   - 「用 OpenRouter 登入」：在瀏覽器登入（OAuth PKCE），一個帳號就能用 Claude、GPT、Gemini、Grok，費用由 OpenRouter 額度支付。
   - 「加入 Claude Desktop」：跳確認視窗並備份後，把 MCP 項目寫進 `claude_desktop_config.json`，讓你用自己的 Claude 訂閱。
@@ -62,6 +65,7 @@ Set your account names in `src/funding.ts` (desktop app) and `.github/FUNDING.ym
 - **清理範圍**：`clear_folder`／`clean_old_files` 只接受最近一次 `scan_cleanup_targets` 列出、而且 `Action` 相符的資料夾。`clean_old_files` 一定排除 `Temp\claude`。
 - **整理檔案**：`organize_apply` 只接受目前工作階段內的計畫檔；`organize_plan` 不會加 `-AllowUnsafeRoot`。
 - **遮蔽**：開啟「遮蔽」時（預設開啟），送到雲端模型前會把 `X:\Users\<名稱>` 底下的路徑和電腦名稱遮蔽掉。地端模型（localhost）收到的是原文。
+- **MCP／CLI 不遮蔽**：遮蔽只在內建 AI 聊天中生效。MCP 與 CLI 模式下，工具結果會原樣交給 MCP 用戶端或呼叫的程式。
 - **腳本來源**：腳本內嵌在 exe 裡，每次執行前都會重新解壓到 `%LOCALAPPDATA%\WindowsPcCleanup\runtime-<版本>`；磁碟上的副本被改過也會被覆寫。
 
 ### 建置

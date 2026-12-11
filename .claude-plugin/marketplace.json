@@ -1,5 +1,6 @@
 {
   "name": "windows-pc-cleanup-skill",
+  "description": "Windows PC cleanup and health-check skill (English / 繁體中文).",
   "owner": { "name": "ChiJiun" },
   "plugins": [
     {

@@ -51,7 +51,48 @@ None of these can be cleaned by the skill or the desktop app. Report the size, e
 | `Minidump`, `MEMORY.DMP` | Disk Cleanup > Clean up system files ("System error memory dump files", "System error minidump files") | Needed to diagnose blue screens; keep them if blue screens are being investigated. Reading Minidump needs admin |
 | Thumbnail cache `thumbcache_*.db` | Disk Cleanup "Thumbnails" (or Settings > Storage > Temporary files) | Locked while File Explorer runs; thumbnails are rebuilt when folders are browsed |
 
-Sources for the official methods: [Delete previous version of Windows](https://support.microsoft.com/en-us/windows/delete-your-previous-version-of-windows-f8b26680-e083-c710-b757-7567d69dbb74), [Disable and re-enable hibernation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/disable-and-re-enable-hibernation), [powercfg options](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options), [Determine the actual size of WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder), [Clean up WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder), [Delivery Optimization monitoring](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor), [System protection](https://support.microsoft.com/windows/system-protection-e9126e6e-fa64-4f5f-874d-9db90e57645a), [Disk Cleanup](https://support.microsoft.com/en-us/kb/4026616).
+Sources for the official methods: [Compact OS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/compact-os), [Playwright browsers](https://playwright.dev/docs/browsers), [JetBrains IDE directories](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html), [Ollama CLI](https://docs.ollama.com/cli), [Delete previous version of Windows](https://support.microsoft.com/en-us/windows/delete-your-previous-version-of-windows-f8b26680-e083-c710-b757-7567d69dbb74), [Disable and re-enable hibernation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/disable-and-re-enable-hibernation), [powercfg options](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options), [Determine the actual size of WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder), [Clean up WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder), [Delivery Optimization monitoring](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor), [System protection](https://support.microsoft.com/windows/system-protection-e9126e6e-fa64-4f5f-874d-9db90e57645a), [Disk Cleanup](https://support.microsoft.com/en-us/kb/4026616).
+
+## Found by general rules (`scan-app-data.ps1`)
+
+The skill does not need to know every app. It finds space by patterns that hold across apps, then adds the app's own method when the app is known.
+
+| Rule | What it finds | Level | Method |
+|---|---|---|---|
+| Engine cache names | `Code Cache`, `GPUCache`, `GrShaderCache`, `ShaderCache`, `DawnCache`, `D3DSCache`, `DXCache`, `GLCache`, `NV_Cache`, `VkCache`, `cache2` anywhere in `AppData` (Electron and Chromium apps, browsers, GPU drivers) | A | Close the owning app (`RunningApps`), then `clear-folder.ps1`; rebuilt automatically |
+| Generic cache names | `Cache`, `Caches`, `CachedData`, `cache-v2`, Service Worker `CacheStorage` | B | Usually safe, but a few apps keep offline content there; check the app first |
+| `~\.cache\<tool>` | XDG-style tool caches (pip, Hugging Face, uv, ...) | B | Prefer the tool's own clean command |
+| Old versions | Folders in the same place that differ only by a version number; the newest is kept, older ones are listed only if no file changed in 90 days (`-UnusedDays`) | B | Prefer the app's own removal (see below); otherwise delete after confirming the old version is not used |
+| Large data | Dot folders in the user folder over 500 MB, `AppData` folders over 1 GB, with the share untouched for 90 days | B | Listed for the user's judgment only; model stores and SDKs must be cleaned with their own tools |
+| Project artifacts (`scan-git-projects.ps1`) | `node_modules`, `target`, `build`, `bin`/`obj`, `.venv`, `__pycache__`, `vendor`, Unity `Library`, `.terraform`, ... **only when** the folder name matches the project file next to it, the folder is gitignored and holds no tracked file | B | `clean-project-artifacts.ps1`; rebuild with the project's install or build command |
+
+Known apps and their official methods (shown in `Hint`):
+
+| App | Location | Official method |
+|---|---|---|
+| Playwright browsers | `%LOCALAPPDATA%\ms-playwright` | `npx playwright uninstall` removes the browsers of the current install, `--all` removes them for every install; Playwright also deletes a browser version once no installation needs it |
+| JetBrains IDEs | `%APPDATA%\JetBrains\<product><version>` (settings), `%LOCALAPPDATA%\JetBrains\<product><version>` (caches) | Help > Delete Leftover IDE Directories. When a new major version is installed, caches and logs of old versions not updated for 180 days are removed automatically; settings and plugins folders stay until removed by hand |
+| Ollama models | `~\.ollama\models` | `ollama ls`, then `ollama rm <model>`. Do not delete blob files by hand: models share them |
+| DirectX / GPU shader caches | `%LOCALAPPDATA%\D3DSCache`, `NVIDIA\DXCache`, `AMD\DxCache` | Disk Cleanup > "DirectX Shader Cache" is the safest; games recompile shaders and may stutter at first |
+| Editor extensions | `~\.vscode\extensions`, `~\.cursor\extensions` | Uninstall from the editor's Extensions view |
+| Android SDK and emulators | `~\.android`, `%LOCALAPPDATA%\Android\Sdk` | Android Studio Device Manager and SDK Manager |
+| Docker | `%LOCALAPPDATA%\Docker` | `docker system df`, then `docker system prune` or Docker Desktop's cleanup |
+| LM Studio, Hugging Face | `~\.lmstudio`, `~\.cache\huggingface` | LM Studio's My Models page; `huggingface-cli delete-cache` |
+
+## Compact OS (`scan-system-items.ps1`, item `compact-os`)
+
+A setting, not a file to delete: Windows stores its system files compressed. Microsoft's figures for Windows 10 version 1607 show about 2.75 to 4.75 GB saved. An administrator checks it with `compact.exe /CompactOS:query`, turns it on with `compact.exe /CompactOS:always` and off with `compact.exe /CompactOS:never`. Suggest it only when the system drive is small or nearly full; system files are decompressed when read, which may be slightly slower on old PCs. The skill only reports the state; the query output is in English only, so on other languages the state comes from whether common system files are WOF-compressed (`likely-compact` / `likely-not-compact`).
+
+## Git repositories and worktrees (`scan-git-projects.ps1`)
+
+| Verdict | Meaning | What to do |
+|---|---|---|
+| `keep` | At least one reason in `Reasons` (uncommitted, untracked, stashed, unpushed commits, no remote, ignored files that exist only here such as `.env`, other worktrees depend on it, fetch failed, recent activity, ...) | Nothing. Tell the user why |
+| `keep-artifacts-ok` | Keep the folder, but gitignored project artifacts in it can be removed | `clean-project-artifacts.ps1` |
+| `removable` | Everything is committed and on a remote branch, nothing exists only here, no recent activity | A linked worktree: `remove-worktree.ps1` (keeps the branch). A main folder: the user deletes it themselves after reading the reasons; no script deletes a repository |
+| `prune` | A worktree whose folder is already gone; only git's record remains | `remove-worktree.ps1 -Repo <repository> -Prune` |
+
+"Pushed" means the commits exist on some remote-tracking branch that still exists on the remote (`git ls-remote`), so a branch deleted on the remote does not count. Every remote is fetched first with `--no-tags` and without `--prune`, credential prompts off and a timeout; when a fetch fails, the verdict uses the last fetch and says so.
 
 ## Installed programs (`scan-installed-apps.ps1`)
 

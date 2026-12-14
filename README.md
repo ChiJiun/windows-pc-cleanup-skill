@@ -10,8 +10,8 @@ Docs and script output are available in English and Traditional Chinese (see [La
 
 | Stage | What it does |
 |---|---|
-| Scan (read-only) | Disk and memory overview; temp files and caches for every browser profile, chat apps and developer tools (asks npm / pip / uv / pnpm / go for their real cache paths, detects which drive a junction really points to, and whether a program is using it); large files and folder sizes on every fixed drive including C:; system items such as Windows.old, hibernation / page files, restore points, WinSxS and crash dumps (shown as "admin needed" instead of failing); installed programs with last-used hints; startup items and scheduled tasks |
-| Tiered recommendations | Category A: low-risk caches. Category B: your call (VMs, emulators, games, old environments). Category C: needs admin rights or only you can do it |
+| Scan (read-only) | Disk and memory overview; temp files and caches for every browser profile, chat apps and developer tools (asks npm / pip / uv / pnpm / go for their real cache paths, detects which drive a junction really points to, and whether a program is using it); large files and folder sizes on every fixed drive including C:; system items such as Windows.old, hibernation / page files, restore points, WinSxS and crash dumps (shown as "admin needed" instead of failing); installed programs with last-used hints; startup items and scheduled tasks; caches, old app versions and large data found by general rules (no per-app list needed); git repositories and worktrees checked against their remotes (fetched first) for unpushed, unmerged or local-only work, with a keep / removable verdict and cleanable project artifacts |
+| Tiered recommendations | Category A: low-risk caches. Category B: your call (VMs, emulators, games, old environments, old app versions, git folders that are fully pushed, project artifacts). Category C: needs admin rights or only you can do it |
 | Cleanup | Dry run → confirm → apply. Uses the Recycle Bin instead of permanent deletion whenever possible. Uses official commands and official uninstallers |
 | File organization | Previews a by-type + by-topic layout, gathers sensitive files in one place and flags them, detects duplicates by SHA256; comes with an undo script |
 | Health check | CPU broken down by program, memory, SSD health, low free space on the system drive, performance settings (power plan, Storage Sense, third-party services, TRIM, optimize schedule, background apps; advice only, nothing is changed), battery wear, devices, Defender, unexpected shutdowns, blue screens, Windows Update error codes explained, duplicated leftover processes; can use computer use to look at Task Manager |
@@ -19,7 +19,7 @@ Docs and script output are available in English and Traditional Chinese (see [La
 
 ## Desktop app (preview)
 
-A standalone Windows app built on the same scripts lives in [`app/`](app/README.md): a cleanup wizard that works without AI, an optional AI assistant (Claude, ChatGPT, Gemini, Grok, Ollama, LM Studio), and an MCP server mode (`pc-cleanup.exe --mcp`). Every change still requires a Windows confirmation dialog. Builds are published as draft GitHub Releases.
+A standalone Windows app built on the same scripts lives in [`app/`](app/README.md): a cleanup wizard that works without AI, an optional AI assistant (Claude, ChatGPT, Gemini, Grok, Ollama, LM Studio), and an MCP server mode (`pc-cleanup.exe --mcp`). Every change still requires a Windows confirmation dialog. The app does not show the git project scan or the general-rule scan yet; those are in the skill and scripts. Builds are published as draft GitHub Releases.
 
 ## Installation
 
@@ -52,11 +52,13 @@ powershell -ExecutionPolicy Bypass -File scripts\scan-cleanup-targets.ps1 -Sessi
 powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # add -NoFetch to stay offline
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```
 
-Scripts that change files (`clean-old-files.ps1`, `clear-folder.ps1`, `organize-apply.ps1`, `organize-undo.ps1`) **only do a dry run unless you add `-Apply`**.
+Scripts that change files (`clean-old-files.ps1`, `clear-folder.ps1`, `clean-project-artifacts.ps1`, `remove-worktree.ps1`, `organize-apply.ps1`, `organize-undo.ps1`) **only do a dry run unless you add `-Apply`**. No script ever deletes a whole git repository.
 
 ## Language
 
@@ -97,7 +99,7 @@ The desktop app's front end has unit tests too: `cd app && pnpm test`.
 
 ## Prior art
 
-The design draws on BleachBit, WinDirStat, FluentCleaner, sifty, and a few macOS cleaner skills. See [prior-art.md](skills/windows-pc-cleanup/references/prior-art.md).
+The design draws on BleachBit, WinDirStat, FluentCleaner, sifty, kondo, npkill, a few macOS cleaner skills, and the official cleanup docs of Playwright, JetBrains, Ollama and Microsoft. See [prior-art.md](skills/windows-pc-cleanup/references/prior-art.md).
 
 ## License
 

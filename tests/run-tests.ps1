@@ -16,6 +16,14 @@ function Run([string]$name, [string[]]$argv) {
     $out
 }
 
+function G {
+    # 在測試裡直接執行 git；git 會把進度寫到 stderr，所以不用 Stop
+    $ErrorActionPreference = 'Continue'
+    $o = & git @args 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Host "  （git $($args -join ' ') 結束代碼 $LASTEXITCODE）`n$o" -ForegroundColor Yellow }
+    $o
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ("pcc-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
@@ -261,7 +269,7 @@ try {
     Assert ($uo2 -match '略過 1 筆' -and $uCode2 -eq 1) '找不到要還原的檔案時結束代碼也是 1'
 
     Write-Host '== 掃描腳本維持唯讀 =='
-    $readOnly = 'scan-overview.ps1', 'scan-cleanup-targets.ps1', 'scan-large-items.ps1', 'scan-system-items.ps1', 'scan-installed-apps.ps1', 'scan-startup.ps1', 'health-check.ps1'
+    $readOnly = 'scan-overview.ps1', 'scan-cleanup-targets.ps1', 'scan-large-items.ps1', 'scan-system-items.ps1', 'scan-installed-apps.ps1', 'scan-startup.ps1', 'health-check.ps1', 'scan-git-projects.ps1', 'scan-app-data.ps1'
     $danger = '\b(Remove-Item|Move-Item|Rename-Item|Clear-Content|Clear-RecycleBin|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Set-Service|Stop-Service|Stop-Process|Disable-ScheduledTask|Set-ScheduledTask|Uninstall-Package|Delete-DeliveryOptimizationCache)\b|powercfg\s+/(h|change|setactive|delete)|fsutil\s+behavior\s+set|vssadmin\s+delete|StartComponentCleanup\s*$|\.Delete\(|\bmsiexec\b'
     foreach ($n in $readOnly) {
         $code = @(Get-Content -LiteralPath (Join-Path $scripts $n) -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
@@ -342,6 +350,8 @@ try {
     Assert (@($sys.items | Where-Object { $_.Status -eq 'needs-admin' -and -not $_.AdminSteps }).Count -eq 0) '需要管理員的項目都附操作步驟'
     if (-not (Test-PccIsAdmin)) { Assert (@($sys.needsAdmin) -contains 'winsxs' -and @($sys.needsAdmin) -contains 'shadow-storage') '非管理員時 WinSxS 與還原點標成需要管理員' }
     Assert ($sysOut -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
+    $co = @($sys.items | Where-Object Id -eq 'compact-os')
+    Assert ($co.Count -eq 1 -and $co[0].Method -match 'CompactOS' -and $co[0].Extra.state) "Compact OS 項目附上目前狀態與官方指令（$($co[0].Extra.state)）"
 
     Write-Host '== scan-installed-apps =='
     $appSession = Join-Path $work 'app-session'
@@ -361,6 +371,161 @@ try {
     Assert (@($ct.targets | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '快取清單沒有 C 類項目（系統層項目在 scan-system-items）'
     Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
     Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
+
+    Write-Host '== git 專案與 worktree 掃描（自動 fetch） =='
+    if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
+        $gitEnv = @{ GIT_AUTHOR_NAME = 'PCC Test'; GIT_AUTHOR_EMAIL = 'pcc@example.invalid'; GIT_COMMITTER_NAME = 'PCC Test'; GIT_COMMITTER_EMAIL = 'pcc@example.invalid' }
+        foreach ($k in $gitEnv.Keys) { Set-Item "env:$k" $gitEnv[$k] }
+        $gRoot = Join-Path $work 'gitroot'; $gRemotes = Join-Path $work 'gitremotes'
+        New-Item -ItemType Directory -Path $gRoot, $gRemotes | Out-Null
+        # 用實際的長路徑（不是 RUNNER~1 這種短檔名），git 記錄的路徑才會一致
+        $gRoot = Get-PccResolved $gRoot; $gRemotes = Get-PccResolved $gRemotes
+        function New-TestRepo([string]$Name, [switch]$NoRemote, [hashtable]$Files = @{ 'README.md' = 'hi' }) {
+            $d = Join-Path $gRoot $Name; New-Item -ItemType Directory -Path $d | Out-Null
+            G -C $d -c init.defaultBranch=main init -q | Out-Null
+            foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k]) }
+            G -C $d add -A | Out-Null; G -C $d commit -q -m init | Out-Null
+            if (-not $NoRemote) {
+                $bare = Join-Path $gRemotes "$Name.git"
+                G -c init.defaultBranch=main init -q --bare $bare | Out-Null
+                G -C $d remote add origin $bare | Out-Null
+                G -C $d push -q -u origin main | Out-Null
+            }
+            $d
+        }
+        $gClean = New-TestRepo 'clean'
+        $gDirty = New-TestRepo 'dirty'; [IO.File]::WriteAllText((Join-Path $gDirty 'README.md'), 'changed')
+        $gUntr = New-TestRepo 'untracked'; [IO.File]::WriteAllText((Join-Path $gUntr 'new.txt'), 'x')
+        $gStash = New-TestRepo 'stashed'; [IO.File]::WriteAllText((Join-Path $gStash 'README.md'), 'wip'); G -C $gStash stash -q | Out-Null
+        $gUnp = New-TestRepo 'unpushed'; [IO.File]::WriteAllText((Join-Path $gUnp 'b.txt'), 'b'); G -C $gUnp add -A | Out-Null; G -C $gUnp commit -q -m more | Out-Null
+        $gNoRemote = New-TestRepo 'noremote' -NoRemote
+        $gBad = New-TestRepo 'badremote' -NoRemote; G -C $gBad remote add origin (Join-Path $gRemotes 'does-not-exist.git') | Out-Null
+        $gArt = New-TestRepo 'artifacts' -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n.env`n" }
+        New-Item -ItemType Directory -Path (Join-Path $gArt 'node_modules\left-pad') -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $gArt 'node_modules\left-pad\index.js'), (New-Object byte[] 2048))
+        [IO.File]::WriteAllText((Join-Path $gArt '.env'), 'SECRET=1')
+        $gNm = New-TestRepo 'nm-not-ignored' -Files @{ 'package.json' = '{}' }
+        New-Item -ItemType Directory -Path (Join-Path $gNm 'node_modules') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $gNm 'node_modules\a.js'), 'x')
+        $gWt = New-TestRepo 'wtrepo'
+        $gFeat = Join-Path $gRoot 'wtrepo-feat'; $gWtDirty = Join-Path $gRoot 'wtrepo-dirty'; $gGone = Join-Path $gRoot 'wtrepo-gone'
+        G -C $gWt worktree add -q -b feat $gFeat | Out-Null
+        G -C $gWt worktree add -q -b dirtywt $gWtDirty | Out-Null
+        [IO.File]::WriteAllText((Join-Path $gWtDirty 'README.md'), 'changed')
+        G -C $gWt worktree add -q -b gone $gGone | Out-Null
+        Remove-PccTree -Path $gGone
+
+        $gpSession = Join-Path $work 'gp-session'
+        # -RecentDays 0：剛建立的測試專案不會因為「最近才改過」而被建議保留
+        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '0', '-MinArtifactMB', '0', '-FetchTimeoutSeconds', '30')
+        $gp = Read-PccJson (Join-Path $gpSession 'git-projects.json')
+        Assert ($null -ne $gp -and $gp.gitFound) "產生 git-projects.json（輸出：$($gpOut.Trim() -replace '\s+', ' ')）"
+        $wtBy = @{}; $repoBy = @{}
+        foreach ($r in @($gp.repos)) { $repoBy[(Split-Path $r.MainPath -Leaf)] = $r; foreach ($w in @($r.Worktrees)) { $wtBy[(Split-Path $w.Path -Leaf)] = $w } }
+        function Why([string]$n) { if ($wtBy.ContainsKey($n)) { "$($wtBy[$n].Verdict)：$(@($wtBy[$n].Reasons) -join ', ')" } else { '沒有找到' } }
+        function HasReason([string]$n, [string]$why) { $wtBy.ContainsKey($n) -and (@($wtBy[$n].Reasons) -contains $why) }
+        Assert ($gp.summary.repos -eq 10 -and $gp.summary.worktrees -eq 13) "找到 10 個專案、13 個資料夾（$($gp.summary.repos)、$($gp.summary.worktrees)）"
+        Assert ($repoBy['clean'].FetchStatus -eq 'ok' -and $repoBy['clean'].DefaultBranch -eq 'origin/main') "已 fetch 並找到預設分支（$($repoBy['clean'].FetchStatus)、$($repoBy['clean'].DefaultBranch)）"
+        Assert ($wtBy['clean'].Verdict -eq 'removable' -and $wtBy['clean'].Tier -eq 'B') "乾淨且已推送的專案標為可移除（$(Why 'clean')）"
+        Assert ((HasReason 'dirty' 'modified') -and $wtBy['dirty'].Verdict -eq 'keep') "有未提交的修改要保留（$(Why 'dirty')）"
+        Assert (HasReason 'untracked' 'untracked') "有未追蹤的檔案要保留（$(Why 'untracked')）"
+        Assert (HasReason 'stashed' 'stash') "有 stash 要保留（$(Why 'stashed')）"
+        Assert ((HasReason 'unpushed' 'unpushed') -and $repoBy['unpushed'].UnpushedTotal -eq 1) "有未推送的提交要保留（$(Why 'unpushed')）"
+        Assert (HasReason 'noremote' 'no-remote') "沒有遠端要保留（$(Why 'noremote')）"
+        Assert ((HasReason 'badremote' 'fetch-failed') -and $repoBy['badremote'].FetchStatus -eq 'failed' -and $wtBy['badremote'].Verdict -eq 'keep') "fetch 失敗時保留並標示（$(Why 'badremote')）"
+        $artW = $wtBy['artifacts']
+        Assert ($artW.Verdict -eq 'keep-artifacts-ok' -and (HasReason 'artifacts' 'ignored-local') -and @($artW.IgnoredLocal) -contains '.env') "被忽略的 .env 讓專案保留（$(Why 'artifacts')）"
+        Assert (@($artW.Artifacts).Count -eq 1 -and $artW.Artifacts[0].Kind -eq 'Node.js' -and (Split-Path $artW.Artifacts[0].Path -Leaf) -eq 'node_modules') '被忽略且有 package.json 的 node_modules 列為專案產物'
+        Assert (@($wtBy['nm-not-ignored'].Artifacts).Count -eq 0 -and (HasReason 'nm-not-ignored' 'untracked')) "沒被忽略的 node_modules 不算產物（$(Why 'nm-not-ignored')）"
+        Assert (HasReason 'wtrepo' 'linked-worktrees') "有其他 worktree 的主資料夾要保留（$(Why 'wtrepo')）"
+        Assert ($wtBy['wtrepo-feat'].Verdict -eq 'removable' -and -not $wtBy['wtrepo-feat'].IsMain) "乾淨的 worktree 可移除（$(Why 'wtrepo-feat')）"
+        Assert (HasReason 'wtrepo-dirty' 'modified') "有修改的 worktree 要保留（$(Why 'wtrepo-dirty')）"
+        Assert ($wtBy['wtrepo-gone'].Verdict -eq 'prune' -and $wtBy['wtrepo-gone'].Tier -eq 'A') "資料夾不在的 worktree 只清除紀錄（$(Why 'wtrepo-gone')）"
+        Assert (@($wtBy.Values | Where-Object { -not $_.ReasonText -and $_.Reasons }).Count -eq 0 -and @($wtBy.Values | Where-Object { @($_.Reasons).Count -ne @($_.ReasonText).Count }).Count -eq 0) '每個原因都有文字說明'
+        $gpNf = Join-Path $work 'gp-session-nofetch'
+        Run 'scan-git-projects.ps1' @('-SessionDir', $gpNf, '-Roots', $gClean, '-RecentDays', '0', '-NoFetch', '-Lang', 'en') | Out-Null
+        $gpN = Read-PccJson (Join-Path $gpNf 'git-projects.json')
+        $nfW = @($gpN.repos)[0].Worktrees[0]
+        Assert ($gpN.fetch.enabled -eq $false -and @($nfW.Reasons) -contains 'fetch-skipped' -and $nfW.ReasonText[0] -notmatch '[一-鿿]') "-NoFetch 不連網，結果標示未 fetch 且說明是英文（$(@($nfW.Reasons) -join ', ')）"
+
+        Write-Host '== 逾時的 git 指令會被結束 =='
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $slow = Invoke-PccGit -Repo $gClean -Arguments @('-c', 'alias.pccslow=!sleep 60', 'pccslow') -TimeoutSeconds 2
+        $sw.Stop()
+        Assert ($slow.TimedOut -and $sw.Elapsed.TotalSeconds -lt 30) "逾時後結束程序（$([math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒）"
+
+        Write-Host '== clean-project-artifacts：預覽、執行、拒絕沒被忽略的資料夾 =='
+        $nmDir = Join-Path $gArt 'node_modules'
+        $caOut = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir)
+        Assert ((Test-Path $nmDir) -and $caOut -match '預覽') "預設只預覽（$($caOut.Trim() -replace '\s+', ' ')）"
+        Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir, '-Apply') | Out-Null
+        Assert (-not (Test-Path $nmDir)) '加 -Apply 刪除被忽略的 node_modules'
+        Assert ((Test-Path (Join-Path $gArt '.env')) -and (Test-Path (Join-Path $gArt 'package.json'))) '.env 與專案檔保留'
+        $artAct = @(Read-PccActions $gpSession | Where-Object { $_.category -eq 'project-artifacts' -and $_.result -eq 'done' })
+        Assert ($artAct.Count -eq 1 -and $artAct[0].reversible -eq 'reinstall' -and $artAct[0].undoHint -match 'npm install') '動作紀錄寫明重新產生的方式'
+        $nmDir2 = Join-Path $gNm 'node_modules'
+        $caOut2 = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir2, '-Apply')
+        Assert ((Test-Path $nmDir2) -and $caOut2 -match '\.gitignore') "沒被 .gitignore 排除的 node_modules 不刪（$($caOut2.Trim() -replace '\s+', ' ')）"
+        $caOut3 = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', (Join-Path $gClean 'README.md'), '-Apply')
+        Assert ((Test-Path (Join-Path $gClean 'README.md')) -and $caOut3 -match '不是資料夾') '不是資料夾的路徑不刪'
+
+        Write-Host '== remove-worktree：只移除乾淨的 worktree，不動主資料夾 =='
+        $rwMain = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gClean, '-Apply')
+        Assert ((Test-Path (Join-Path $gClean 'README.md')) -and $rwMain -match '主資料夾') "拒絕移除專案的主資料夾（$($rwMain.Trim() -replace '\s+', ' ')）"
+        $rwDirty = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gWtDirty, '-Apply')
+        Assert ((Test-Path (Join-Path $gWtDirty 'README.md')) -and $rwDirty -match '未提交的修改') "拒絕移除有修改的 worktree（$($rwDirty.Trim() -replace '\s+', ' ')）"
+        $rwPrev = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gFeat)
+        Assert ((Test-Path $gFeat) -and $rwPrev -match '預覽' -and $rwPrev -match 'feat') "預設只預覽，並說明分支會保留（$($rwPrev.Trim() -replace '\s+', ' ')）"
+        Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gFeat, '-Apply') | Out-Null
+        Assert (-not (Test-Path $gFeat)) '加 -Apply 移除乾淨的 worktree'
+        Assert ((G -C $gWt branch --list feat) -match 'feat') '移除 worktree 後分支還在'
+        $rwAct = @(Read-PccActions $gpSession | Where-Object { $_.action -eq 'worktree-remove' -and $_.result -eq 'done' })
+        Assert ($rwAct.Count -eq 1 -and $rwAct[0].reversible -eq 'yes' -and $rwAct[0].undoHint -match 'worktree add') '動作紀錄附上重新建立 worktree 的指令'
+        $prPrev = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Repo', $gWt, '-Prune')
+        Assert ($prPrev -match 'wtrepo-gone' -and (G -C $gWt worktree list --porcelain) -match 'wtrepo-gone') "-Prune 預覽列出要清除的紀錄但不動（$($prPrev.Trim() -replace '\s+', ' ')）"
+        Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Repo', $gWt, '-Prune', '-Apply') | Out-Null
+        Assert ((G -C $gWt worktree list --porcelain) -notmatch 'wtrepo-gone') '-Prune -Apply 清除資料夾已不在的 worktree 紀錄'
+        foreach ($k in $gitEnv.Keys) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+    } else { Write-Host '  （略過：這台電腦沒有 git）' }
+
+    Write-Host '== scan-app-data：依通則找快取、舊版本與大型資料 =='
+    $fp = Join-Path $work 'fakeprofile'
+    $fL = Join-Path $fp 'AppData\Local'; $fR = Join-Path $fp 'AppData\Roaming'; $fT = Join-Path $work 'faketemp'
+    function New-FakeFile([string]$Path, [int]$Bytes = 1024, [int]$AgeDays = 0) {
+        New-Item -ItemType Directory -Path (Split-Path $Path -Parent) -Force | Out-Null
+        [IO.File]::WriteAllBytes($Path, (New-Object byte[] $Bytes))
+        if ($AgeDays) { (Get-Item -LiteralPath $Path).LastWriteTime = (Get-Date).AddDays(-$AgeDays) }
+    }
+    New-FakeFile (Join-Path $fL 'FakeChat\Code Cache\js\a.bin') 4096
+    New-FakeFile (Join-Path $fL 'FakeChat\User Data\notes.db') 100
+    New-FakeFile (Join-Path $fL 'Microsoft\Edge\Cache\b.bin') 4096
+    New-FakeFile (Join-Path $fR 'JetBrains\IntelliJIdea2024.1\options\a.xml') 2048 400
+    New-FakeFile (Join-Path $fR 'JetBrains\IntelliJIdea2026.3\options\a.xml') 2048
+    New-FakeFile (Join-Path $fL 'ms-playwright\chromium-1091\chrome.dll') 2048 400
+    New-FakeFile (Join-Path $fL 'ms-playwright\chromium-1140\chrome.dll') 2048
+    New-FakeFile (Join-Path $fL 'FakeTool\tool-1.2.0\recent.txt') 2048
+    New-FakeFile (Join-Path $fL 'FakeTool\tool-1.3.0\a.txt') 2048
+    New-FakeFile (Join-Path $fp '.cache\pip\http\c.bin') 2048
+    New-Item -ItemType Directory -Path $fT -Force | Out-Null
+    $saved = @{}; foreach ($k in 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP') { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+    try {
+        $env:USERPROFILE = $fp; $env:LOCALAPPDATA = $fL; $env:APPDATA = $fR; $env:TEMP = $fT; $env:TMP = $fT
+        $adSession = Join-Path $work 'ad-session'
+        $adOut = Run 'scan-app-data.ps1' @('-SessionDir', $adSession, '-MinCacheMB', '0', '-MinOldVersionMB', '0')
+    } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+    $ad = Read-PccJson (Join-Path $adSession 'app-data.json')
+    Assert ($null -ne $ad) "產生 app-data.json（輸出：$($adOut.Trim() -replace '\s+', ' ')）"
+    $cacheLeaves = @($ad.caches | ForEach-Object { $_.Display })
+    $cc = @($ad.caches | Where-Object { $_.Display -like '*FakeChat\Code Cache' })
+    Assert ($cc.Count -eq 1 -and $cc[0].Risk -eq 'A' -and $cc[0].App -eq 'FakeChat') "瀏覽器核心快取名稱列為 A 類並找出所屬程式（$($cacheLeaves -join ' | ')）"
+    Assert (@($ad.caches | Where-Object { $_.Display -like '*User Data*' -or $_.Display -like '*\Microsoft\*' }).Count -eq 0) '不列出使用者資料與 Microsoft 資料夾'
+    Assert (@($ad.caches | Where-Object { $_.Rule -eq 'dot-cache' -and $_.App -eq 'pip' }).Count -eq 1) '.cache 底下的工具快取列為 B 類'
+    $ovNames = @($ad.oldVersions | ForEach-Object { Split-Path $_.Path -Leaf })
+    Assert ($ovNames -contains 'IntelliJIdea2024.1' -and $ovNames -contains 'chromium-1091') "很久沒動的舊版本被列出（$($ovNames -join ', ')）"
+    Assert ($ovNames -notcontains 'IntelliJIdea2026.3' -and $ovNames -notcontains 'chromium-1140' -and $ovNames -notcontains 'tool-1.2.0') '最新版本與最近還有變動的舊版本不列'
+    Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'chromium-1091' -and $_.Hint -match 'playwright' }).Count -eq 1) '已知程式附上官方清理方式（Playwright）'
+    Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'IntelliJIdea2024.1' -and $_.Hint -match 'Leftover' }).Count -eq 1) '已知程式附上官方清理方式（JetBrains）'
+    Assert (@($ad.caches + $ad.oldVersions + $ad.largeData | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '通則找到的項目只有 A、B 類'
 
     Write-Host '== 查快取位置的外部指令不會在專案資料夾觸發下載 =='
     # 只取出腳本裡的兩個查詢函式來測，不執行整支腳本
@@ -406,6 +571,14 @@ try {
     Save-PccJson ([ordered]@{ count = 1; apps = @([ordered]@{ Name = 'Fake Game'; Publisher = 'Fake Co'; Version = '1'; InstallDate = '2024-01-02'; EstimatedBytes = $null; FolderBytes = 3GB; LastUsed = [ordered]@{ date = '2025-05-05'; source = 'UserAssist'; runs = 3 }; SharesFolderWith = @(); InsideFolderOf = 'Launcher' }) }) (Join-Path $repSession 'installed-apps.json')
     Save-PccJson ([ordered]@{ largeFiles = @([ordered]@{ Path = 'C:\pagefile.sys'; Bytes = 8GB; LastWrite = '2026-01-01'; SystemFile = $true }); rootFolders = @([ordered]@{ Parent = 'C:\'; Path = 'C:\Program Files'; LooseFiles = $false; Bytes = 20GB; Files = 10 }); rootTotals = @([ordered]@{ Root = 'C:\'; Bytes = 100GB; UnreadableDirs = 3; Seconds = 12.5 }) }) (Join-Path $repSession 'large-items.json')
     Save-PccJson ([ordered]@{ uptimeHours = 1; findings = @(); performanceSettings = @([ordered]@{ Id = 'storage-sense'; Name = '儲存空間感知'; Value = '未開啟'; Status = 'notice'; Advice = '在設定開啟' }) }) (Join-Path $repSession 'health.json')
+    Save-PccJson ([ordered]@{ unusedDays = 90
+        caches = @([ordered]@{ Display = 'AppData\Local\FakeChat\Code Cache <i>'; Risk = 'A'; Bytes = 300MB; Method = '關閉程式後清除'; Hint = ''; RunningApps = @('FakeChat') })
+        oldVersions = @([ordered]@{ Display = 'AppData\Local\ms-playwright\chromium-1091'; Risk = 'B'; Bytes = 400MB; Method = '有較新的版本'; Hint = 'npx playwright uninstall'; RunningApps = @() })
+        largeData = @([ordered]@{ Display = '~\.ollama'; Risk = 'B'; Bytes = 20GB; UnusedShare = 0.5; ContainsListed = $false; Hint = 'ollama rm'; RunningApps = @() }) }) (Join-Path $repSession 'app-data.json')
+    Save-PccJson ([ordered]@{ gitFound = $true; summary = [ordered]@{ repos = 1; worktrees = 2; keep = 1; removable = 1; removableBytes = 1GB; prune = 0; artifactBytes = 500MB }
+        repos = @([ordered]@{ Name = 'proj'; MainPath = 'D:\src\proj'; FetchStatus = 'ok'; UnpushedTotal = 2; StashCount = 1; Worktrees = @(
+            [ordered]@{ Path = 'D:\src\proj'; IsMain = $true; Branch = 'main'; LastCommit = '2026-01-02T03:04:05+08:00'; Verdict = 'keep-artifacts-ok'; Bytes = 2GB; Reasons = @('unpushed'); ReasonText = @('有提交還沒推送到任何遠端'); Artifacts = @([ordered]@{ Path = 'D:\src\proj\node_modules'; Kind = 'Node.js'; Bytes = 500MB }) },
+            [ordered]@{ Path = 'D:\src\proj-feat'; IsMain = $false; Branch = 'feat'; LastCommit = ''; Verdict = 'removable'; Bytes = 1GB; Reasons = @(); ReasonText = @(); Artifacts = @() }) }) }) (Join-Path $repSession 'git-projects.json')
     Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
     $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
@@ -413,9 +586,12 @@ try {
     Assert ($rh -match '系統檔，不能直接刪') '報告標出系統檔'
     Assert ($rh -match 'Fake Game' -and $rh -match '重疊' -and $rh -match 'UserAssist') '報告列出已安裝程式、重疊與最後使用來源'
     Assert ($rh -match '效能設定' -and $rh -match '在設定開啟') '報告列出效能設定與建議'
+    Assert ($rh -match '依通則找到的項目' -and $rh -match 'Code Cache &lt;i&gt;' -and $rh -match 'playwright uninstall' -and $rh -match '使用中：FakeChat') '報告列出依通則找到的項目（有跳脫）、官方做法與使用中的程式'
+    Assert ($rh -match 'Git 專案與 worktree' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '保留，產物可清' -and $rh -match '未推送的提交 2 個' -and $rh -match 'proj\\node_modules') '報告列出 git 專案、判斷、未推送的提交與產物'
     Run 'build-report.ps1' @('-SessionDir', $repSession, '-Lang', 'en') | Out-Null
     $rhEn = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rhEn -match 'System items' -and $rhEn -match 'Installed programs' -and $rhEn -match 'Performance settings') '英文報告也有新章節'
+    Assert ($rhEn -match 'Items found by general rules' -and $rhEn -match 'Git repositories and worktrees' -and $rhEn -match 'Keep; artifacts can go') '英文報告也有通則與 git 章節'
 
     Write-Host '== HTML 報告 =='
     $out = Join-Path $session 'report.html'

@@ -587,3 +587,224 @@ function Remove-PccTree {
     }
     if ($errors) { throw (Msg "有 $errors 個項目無法刪除（被占用或沒有權限）：$firstError" "$errors items could not be deleted (in use or access denied): $firstError") }
 }
+
+# ---- 依名稱找資料夾（git 專案、快取資料夾的通則掃描共用） ----
+function Initialize-PccFinder {
+    # 廣度優先走訪，找出名稱符合的項目。規則與 PccWalker 一致：不跟隨 junction／符號連結（名稱代理類型的 reparse point）。
+    # 找到的資料夾本身不再往下走（例如找到 Cache 就不進 Cache 裡面），但它的上層會繼續往下，
+    # 所以 repo 裡的 .claude\worktrees\<名稱> 這類放在專案底下的 worktree 也找得到。
+    if ('PccFinder' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
+public class PccFindHit { public string Path; public string Parent; public string Name; public bool IsDir; public int Depth; }
+public class PccFindResult { public List<PccFindHit> Hits = new List<PccFindHit>(); public bool Truncated; public long Dirs; public int Errors; public int SkippedLinks; }
+public static class PccFinder {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData {
+        public uint Attr; public FT Created; public FT Accessed; public FT Written;
+        public uint SizeHigh; public uint SizeLow; public uint Reserved0; public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AltName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileExW(string name, int infoLevel, out FindData data, int searchOp, IntPtr filter, int flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool FindNextFileW(IntPtr h, out FindData data);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr h);
+    const uint DIR = 0x10, REPARSE = 0x400, NAME_SURROGATE = 0x20000000;
+    static string Long(string p) {
+        if (p.StartsWith(@"\\?\")) return p;
+        if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
+        return @"\\?\" + p;
+    }
+    static string Trim(string p) { string t = p.TrimEnd('\\'); return t.Length == 0 ? p : t; }
+
+    // root：起點。maxDepth：最多往下幾層（root 的子項目是第 1 層）。match：要找的名稱（不分大小寫）。
+    // matchFiles：檔案也算（git worktree 的 .git 是檔案）。skipNames：不進入的資料夾名稱。skipPaths：不進入的完整路徑。
+    // maxDirs：最多列舉幾個資料夾，超過就停止並標記 Truncated。
+    public static PccFindResult Find(string root, int maxDepth, string[] match, bool matchFiles, string[] skipNames, string[] skipPaths, long maxDirs) {
+        PccFindResult res = new PccFindResult();
+        HashSet<string> m = new HashSet<string>(match ?? new string[0], StringComparer.OrdinalIgnoreCase);
+        HashSet<string> sn = new HashSet<string>(skipNames ?? new string[0], StringComparer.OrdinalIgnoreCase);
+        HashSet<string> sp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (skipPaths != null) foreach (string s in skipPaths) if (!String.IsNullOrEmpty(s)) sp.Add(Trim(s));
+        Queue<KeyValuePair<string, int>> q = new Queue<KeyValuePair<string, int>>();
+        string r0 = Trim(root);
+        if (r0.EndsWith(":")) r0 += @"\";
+        q.Enqueue(new KeyValuePair<string, int>(r0, 0));
+        while (q.Count > 0) {
+            if (maxDirs > 0 && res.Dirs >= maxDirs) { res.Truncated = true; break; }
+            KeyValuePair<string, int> cur = q.Dequeue();
+            string dir = cur.Key; int depth = cur.Value;
+            FindData d;
+            IntPtr h = FindFirstFileExW(Long(dir.TrimEnd('\\') + @"\*"), 1, out d, 0, IntPtr.Zero, 2);
+            if (h == new IntPtr(-1)) {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 2 && err != 18) res.Errors++;
+                continue;
+            }
+            res.Dirs++;
+            try {
+                do {
+                    string name = d.Name;
+                    if (name == "." || name == "..") continue;
+                    bool isDir = (d.Attr & DIR) != 0;
+                    string full = dir.TrimEnd('\\') + @"\" + name;
+                    if (isDir && (d.Attr & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { res.SkippedLinks++; continue; }
+                    if (m.Contains(name) && (isDir || matchFiles)) {
+                        PccFindHit hit = new PccFindHit(); hit.Path = full; hit.Parent = dir; hit.Name = name; hit.IsDir = isDir; hit.Depth = depth + 1;
+                        res.Hits.Add(hit);
+                        continue;
+                    }
+                    if (!isDir) continue;
+                    if (sn.Contains(name) || sp.Contains(full)) continue;
+                    if (depth + 1 < maxDepth) q.Enqueue(new KeyValuePair<string, int>(full, depth + 1));
+                } while (FindNextFileW(h, out d));
+            } catch (Exception) { res.Errors++; }
+            finally { FindClose(h); }
+        }
+        return res;
+    }
+}
+'@
+}
+
+function Find-PccNamedItems {
+    param([string]$Root, [int]$MaxDepth = 8, [string[]]$Match, [switch]$MatchFiles, [string[]]$SkipNames = @(), [string[]]$SkipPaths = @(), [int64]$MaxDirs = 200000)
+    Initialize-PccFinder
+    [PccFinder]::Find($Root, $MaxDepth, [string[]]@($Match), [bool]$MatchFiles, [string[]]@($SkipNames), [string[]]@($SkipPaths), $MaxDirs)
+}
+
+# ---- 執行 git ----
+function Invoke-PccGit {
+    # 在指定的 repo 執行一個 git 指令，回傳 Code、Out、Err、TimedOut。不會等待鍵盤輸入：
+    # 關閉 git 的帳密提示與 Git Credential Manager 的互動視窗，標準輸入直接關閉；逾時會結束整個程序樹（含 ssh、認證程式）。
+    # 不會改變 git 的安全設定（例如 safe.directory），遇到「dubious ownership」等錯誤原樣回傳。
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutSeconds = 30)
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) { return [pscustomobject]@{ Code = -1; Out = ''; Err = 'git not found'; TimedOut = $false } }
+    $all = @('-C', $Repo, '-c', 'core.quotepath=off', '-c', 'credential.interactive=never', '-c', 'color.ui=false') + $Arguments
+    # Windows PowerShell 5.1 沒有 ArgumentList，自己依 Windows 命令列規則加引號
+    $quoted = foreach ($a in $all) {
+        if ($a -eq '') { '""' }
+        elseif ($a -notmatch '[\s"]') { $a }
+        else { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $git.Source
+    $psi.Arguments = $quoted -join ' '
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
+    $psi.WorkingDirectory = $env:SystemRoot
+    foreach ($kv in @{ GIT_TERMINAL_PROMPT = '0'; GCM_INTERACTIVE = 'never'; GIT_ASKPASS = ''; SSH_ASKPASS = ''; GIT_SSH_COMMAND = $(if ($env:GIT_SSH_COMMAND) { $env:GIT_SSH_COMMAND } else { 'ssh -o BatchMode=yes' }); LC_ALL = 'C'; LANG = 'C' }.GetEnumerator()) {
+        $psi.EnvironmentVariables[$kv.Key] = $kv.Value
+    }
+    try { $p = [System.Diagnostics.Process]::Start($psi) } catch { return [pscustomobject]@{ Code = -1; Out = ''; Err = $_.Exception.Message; TimedOut = $false } }
+    try { $p.StandardInput.Close() } catch { }
+    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+    $timedOut = $false
+    if (-not $p.WaitForExit([int]([math]::Max(1, $TimeoutSeconds) * 1000))) {
+        $timedOut = $true
+        # 只結束自己啟動的這個 git 與它的子程序
+        try { & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+        try { $p.Kill() } catch { }
+        [void]$p.WaitForExit(5000)
+    } else { $p.WaitForExit() }
+    $o = ''; $e = ''
+    try { if ($out.Wait(5000)) { $o = $out.Result } } catch { }
+    try { if ($err.Wait(5000)) { $e = $err.Result } } catch { }
+    [pscustomobject]@{ Code = $(if ($timedOut) { -1 } else { $p.ExitCode }); Out = "$o".TrimEnd(); Err = "$e".Trim(); TimedOut = $timedOut }
+}
+
+function Get-PccGitLines([string]$Text) { @("$Text" -split "`r?`n" | Where-Object { $_ -ne '' }) }
+
+# 專案產物：資料夾名稱 + 同層必須有的標記檔（參考 kondo 的做法）。標記檔可用萬用字元。
+# 只有在 git 也忽略它（git check-ignore）時才列為可清，所以不會誤刪被版本控制的同名資料夾。
+$script:PccArtifactRules = @(
+    @{ name = 'node_modules'; markers = @('package.json'); kind = 'Node.js' }
+    @{ name = '.next'; markers = @('package.json'); kind = 'Next.js' }
+    @{ name = '.nuxt'; markers = @('package.json'); kind = 'Nuxt' }
+    @{ name = '.svelte-kit'; markers = @('package.json'); kind = 'SvelteKit' }
+    @{ name = '.angular'; markers = @('angular.json'); kind = 'Angular' }
+    @{ name = '.parcel-cache'; markers = @('package.json'); kind = 'Parcel' }
+    @{ name = '.turbo'; markers = @('package.json', 'turbo.json'); kind = 'Turborepo' }
+    @{ name = 'target'; markers = @('Cargo.toml'); kind = 'Rust' }
+    @{ name = 'target'; markers = @('pom.xml'); kind = 'Maven' }
+    @{ name = 'build'; markers = @('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'); kind = 'Gradle' }
+    @{ name = '.gradle'; markers = @('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'); kind = 'Gradle' }
+    @{ name = 'bin'; markers = @('*.csproj', '*.fsproj', '*.vbproj'); kind = '.NET' }
+    @{ name = 'obj'; markers = @('*.csproj', '*.fsproj', '*.vbproj'); kind = '.NET' }
+    @{ name = '.venv'; markers = @('pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'); kind = 'Python' }
+    @{ name = 'venv'; markers = @('pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'); kind = 'Python' }
+    @{ name = '__pycache__'; markers = @('*.py'); kind = 'Python' }
+    @{ name = '.pytest_cache'; markers = @('pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini', 'setup.py'); kind = 'Python' }
+    @{ name = '.mypy_cache'; markers = @('pyproject.toml', 'mypy.ini', 'setup.cfg', 'setup.py'); kind = 'Python' }
+    @{ name = '.tox'; markers = @('tox.ini', 'pyproject.toml'); kind = 'Python' }
+    @{ name = '.dart_tool'; markers = @('pubspec.yaml'); kind = 'Dart/Flutter' }
+    @{ name = 'build'; markers = @('pubspec.yaml'); kind = 'Flutter' }
+    @{ name = '.zig-cache'; markers = @('build.zig'); kind = 'Zig' }
+    @{ name = 'zig-out'; markers = @('build.zig'); kind = 'Zig' }
+    @{ name = '_build'; markers = @('mix.exs'); kind = 'Elixir' }
+    @{ name = 'deps'; markers = @('mix.exs'); kind = 'Elixir' }
+    @{ name = '.stack-work'; markers = @('stack.yaml'); kind = 'Haskell' }
+    @{ name = 'dist-newstyle'; markers = @('*.cabal', 'cabal.project'); kind = 'Haskell' }
+    @{ name = 'vendor'; markers = @('composer.json'); kind = 'PHP' }
+    @{ name = 'Library'; markers = @('ProjectSettings'); kind = 'Unity' }
+    @{ name = 'Temp'; markers = @('ProjectSettings'); kind = 'Unity' }
+    @{ name = 'Intermediate'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = 'Binaries'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = 'DerivedDataCache'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = '.terraform'; markers = @('*.tf'); kind = 'Terraform' }
+)
+function Get-PccArtifactKind {
+    # 依名稱與同層的標記檔判斷是不是專案產物；不是時回傳 $null。Dir 是產物資料夾的完整路徑。
+    param([string]$Dir)
+    $name = Split-Path $Dir -Leaf; $parent = Split-Path $Dir -Parent
+    foreach ($r in $script:PccArtifactRules) {
+        if ($r.name -ne $name) { continue }
+        foreach ($mk in $r.markers) {
+            if (@(Get-ChildItem -LiteralPath $parent -Filter $mk -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count) { return $r.kind }
+        }
+    }
+    return $null
+}
+
+# 被 git 忽略、但可以重新產生的常見項目（刪掉不會遺失資料）。其餘被忽略的檔案（例如 .env、本機設定）視為只存在本機的資料。
+$script:PccRebuildableIgnored = '^(dist|out|coverage|\.cache|\.eslintcache|\.nyc_output|\.idea|\.vs|logs?|tmp|\.DS_Store|Thumbs\.db|desktop\.ini|.*\.log|.*\.tsbuildinfo|.*\.pyc|\.coverage|htmlcov|\.ruff_cache|\.hypothesis)/?$'
+function Get-PccWorktreeState {
+    # 用 git status 讀出 worktree 的狀態：已修改、未追蹤、被忽略的本機檔案、被忽略的專案產物資料夾。
+    # Nested：放在這個資料夾裡的其他專案或 worktree（不算在這個 worktree 裡）。
+    param([Parameter(Mandatory)][string]$Path, [string[]]$Nested = @())
+    $st = Invoke-PccGit -Repo $Path -Arguments @('status', '--porcelain=v1', '--ignored', '--no-renames') -TimeoutSeconds 120
+    $state = [pscustomobject]@{ Ok = ($st.Code -eq 0); Error = $st.Err; Modified = 0; Untracked = 0
+        IgnoredLocal = (New-Object System.Collections.Generic.List[string]); ArtifactDirs = (New-Object System.Collections.Generic.List[object]) }
+    if (-not $state.Ok) { return $state }
+    foreach ($l in (Get-PccGitLines $st.Out)) {
+        if ($l.Length -lt 4) { continue }
+        $xy = $l.Substring(0, 2); $rel = $l.Substring(3).Trim('"')
+        if ($xy -ne '??' -and $xy -ne '!!') { $state.Modified++; continue }
+        $full = Join-Path $Path ($rel.TrimEnd('/') -replace '/', '\')
+        # 其他專案或 worktree 本身（或在它底下）的項目不算在這裡
+        if (@($Nested | Where-Object { $_ -and (Test-PccUnder $full $_) }).Count) { continue }
+        if ($xy -eq '??') { $state.Untracked++; continue }
+        $leaf = Split-Path ($rel.TrimEnd('/')) -Leaf
+        $kind = if ($rel.EndsWith('/')) { Get-PccArtifactKind $full } else { $null }
+        if ($kind) { $state.ArtifactDirs.Add([pscustomobject]@{ Path = $full; Kind = $kind }) }
+        elseif ($leaf -notmatch $script:PccRebuildableIgnored) { $state.IgnoredLocal.Add($rel) }
+    }
+    $state
+}
+
+# 專案產物重新產生的方式（寫進動作紀錄的還原提示）
+$script:PccArtifactRebuild = @{
+    'Node.js' = 'npm install / pnpm install / yarn'; 'Next.js' = 'next build'; 'Nuxt' = 'nuxt build'; 'SvelteKit' = 'vite build'; 'Angular' = 'ng build'
+    'Parcel' = 'parcel build'; 'Turborepo' = 'turbo run build'; 'Rust' = 'cargo build'; 'Maven' = 'mvn package'; 'Gradle' = 'gradle build'; '.NET' = 'dotnet build'
+    'Python' = 'pip install -r requirements.txt / uv sync'; 'Dart/Flutter' = 'flutter pub get'; 'Flutter' = 'flutter build'; 'Zig' = 'zig build'; 'Elixir' = 'mix deps.get && mix compile'
+    'Haskell' = 'stack build / cabal build'; 'PHP' = 'composer install'; 'Unity' = (Msg '用 Unity 重新開啟專案' 'reopen the project in Unity'); 'Unreal' = (Msg '用 Unreal 重新開啟或建置專案' 'reopen or rebuild the project in Unreal'); 'Terraform' = 'terraform init'
+}

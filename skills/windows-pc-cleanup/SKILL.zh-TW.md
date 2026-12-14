@@ -64,7 +64,11 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-large-items.ps1` | 大型檔案；各磁碟根目錄（**含系統磁碟**）、使用者資料夾、`AppData\Local`、Windows 資料夾底下的資料夾大小 | 每顆磁碟只用快速走訪器走一次，整顆磁碟通常數分鐘。**放背景執行。** 一般權限讀不到的資料夾記在 `rootTotals.UnreadableDirs`（大小是下限） |
 | `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
 | `scan-installed-apps.ps1` | 已安裝程式（Uninstall 登錄機碼：HKLM 64／32 位元與 HKCU）：發行者、版本、安裝日期、估計與實測大小、位置、有沒有 `UninstallString`、最後使用的線索 | 只列出，不解除安裝。約 2～4 分鐘（主要花在量測安裝資料夾大小；加 `-SkipFolderSize` 不到 1 分鐘） |
+| `scan-app-data.ps1` | 用**通則**找空間，不需要逐一記住每個程式：依名稱找快取資料夾（`AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`ShaderCache`、`DXCache`、`Cache`…，以及 `~\.cache` 底下每個工具的資料夾）；同一層有較新版本、而且 90 天沒有任何檔案變動的舊版本（例如 `IntelliJIdea2026.3` 旁的 `IntelliJIdea2024.1`、`chromium-1140` 旁的 `chromium-1091`）；大型資料夾（`~\.ollama`、`~\.android`、`AppData` 裡的大資料夾）與其中多少比例很久沒動 | 在 `scan-cleanup-targets.ps1` 之後執行，已列過的位置不會重複列。已知程式在 `Hint` 附上官方清理方式（Playwright、JetBrains、Ollama、DirectX 著色器快取、編輯器擴充功能、Android、Docker、LM Studio、Hugging Face）。項目是 A 類（瀏覽器核心與顯示卡快取）或 B 類 |
+| `scan-git-projects.ps1` | 使用者資料夾與各磁碟根目錄底下所有 git 專案與 worktree：每個資料夾的內容有沒有推送（**先對每個遠端 fetch**，關閉帳密提示並有逾時）、有沒有合併進預設分支、有沒有未提交／未追蹤／stash／只存在本機的被忽略檔案，並給出判斷：`keep`、`keep-artifacts-ok`、`removable` 或 `prune` 與原因。也列出被 gitignore 排除、且和專案檔相符的專案產物（`node_modules`、`target`、`.venv`、`bin`／`obj`…） | fetch 只更新遠端追蹤分支（不加 `--prune`、不合併）。加 `-NoFetch` 完全不連網，`-Roots` 只掃專案所在位置。連不到遠端時會標示並改用上次 fetch 的資料 |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
+
+`scan-system-items.ps1` 另外回報 Compact OS 是否開啟（`compact-os`，附系統磁碟剩餘空間）；這是可以建議的設定，不是要刪除的東西。
 
 掃描期間不要對使用者說「可以清 X GB」，等全部結果出來、去掉重複計算後再說。
 
@@ -72,9 +76,9 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 把結果分成三級，用表格呈現（項目、大小、實際位置、怎麼清、能不能還原）：
 
-- **A 類（低風險）**：快取與暫存，刪了會自動重建。例如超過 7 天的 Temp 檔、瀏覽器／Teams／VS Code 快取（程式要先關）、套件管理器快取（用官方指令）、當機傾印。
-- **B 類（要使用者判斷）**：舊的 conda 環境、虛擬機、模擬器、遊戲、Downloads 裡的安裝檔與重複檔、AI 工具的舊 session 暫存。對每一項提供判斷依據（最後使用時間、用途推測、設定檔內容），不要只丟一個大小。
-- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、`scan-system-items.ps1` 列出的所有項目（Windows.old、升級暫存、休眠檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）、虛擬硬碟壓縮、換電池、更新驅動。給出官方做法（例如「設定 > 系統 > 儲存空間 > 暫存檔案」、磁碟清理、`powercfg /h off` 與它的副作用），讓使用者自己做。分頁檔與交換檔只列出供參考，絕對不要建議刪除。
+- **A 類（低風險）**：快取與暫存，刪了會自動重建。例如超過 7 天的 Temp 檔、瀏覽器／Teams／VS Code 快取（程式要先關）、套件管理器快取（用官方指令）、當機傾印、`scan-app-data.ps1` 找到的瀏覽器核心與顯示卡快取、資料夾已不存在的 worktree 紀錄（`prune`）。
+- **B 類（要使用者判斷）**：`scan-app-data.ps1` 找到的一般 `Cache` 資料夾、程式舊版本與大型資料夾、判斷為 `removable` 的 git 資料夾、被 gitignore 排除的專案產物、舊的 conda 環境、虛擬機、模擬器、遊戲、Downloads 裡的安裝檔與重複檔、AI 工具的舊 session 暫存。對每一項提供判斷依據（最後使用時間、用途推測、設定檔內容），不要只丟一個大小。
+- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、`scan-system-items.ps1` 列出的所有項目（Windows.old、升級暫存、休眠檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）、虛擬硬碟壓縮、開啟 Compact OS、換電池、更新驅動。給出官方做法（例如「設定 > 系統 > 儲存空間 > 暫存檔案」、磁碟清理、`powercfg /h off` 與它的副作用），讓使用者自己做。分頁檔與交換檔只列出供參考，絕對不要建議刪除。
 
 用 `AskUserQuestion`（可多選）讓使用者勾選。使用者問「這是什麼」時，先唯讀調查再回答，不要猜。
 
@@ -89,6 +93,10 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 - 套件管理器：`conda clean --all -y`、`npm cache clean --force`、`pip cache purge`、`uv cache clean`、`pnpm store prune`、`docker builder prune -f`。執行前後各跑一次 `measure-free.ps1`，再用 `log-action.ps1` 記錄實測差值。
 - 找可以移除的軟體：`scan-installed-apps.ps1` 依大小列出程式、安裝日期與最後使用的線索。要說明線索的可靠程度：UserAssist 只記錄從開始功能表、桌面或檔案總管啟動的程式；Prefetch 需要系統管理員；資料夾修改時間只能參考。「無紀錄」不等於「沒用過」。和其他程式共用或位在其他程式資料夾裡的（Office 各元件、Steam 資料夾裡的遊戲）會標出來，避免大小重複相加。
 - 軟體：一律用官方解除安裝程式（登錄檔的 `UninstallString`），不要直接刪程式資料夾。GUI 解除安裝程式要請使用者自己點完；完成後再檢查殘留（程式資料夾、`AppData`、開始功能表捷徑、開機啟動項），殘留的清除也要記錄。
+- 專案產物：`clean-project-artifacts.ps1 -Path <資料夾>` 先預覽，使用者同意後加 `-Apply`。只有在資料夾名稱與同層的專案檔相符（例如 `package.json` 旁的 `node_modules`）、位在 git 專案裡、被 gitignore 排除、裡面沒有被追蹤的檔案、不是連結時才會刪。刪除是永久的（產物通常太大，資源回收筒放不下）；紀錄會寫明怎麼重新產生（`npm install`、`cargo build`…）。
+- git worktree：`remove-worktree.ps1 -Path <worktree>` 先預覽，`-Apply` 才執行 `git worktree remove`（不加 `--force`）。專案的主資料夾、被鎖定的 worktree、有未提交／未追蹤／只存在本機的被忽略檔案，或 HEAD 不在分支上且有其他地方沒有的提交，都會拒絕。分支會保留。資料夾已經不在的 worktree 用 `remove-worktree.ps1 -Repo <專案> -Prune`（再加 `-Apply`）。
+- 整個專案絕對不用腳本刪除。就算 `scan-git-projects.ps1` 判斷為 `removable`（全部已推送、沒有只在本機的東西、最近沒有動），也要把原因給使用者看，由使用者自己一個一個刪（送資源回收筒）。有未推送、未提交、stash、只存在本機的被忽略檔案，或 fetch 失敗而無法確認的，一律是 `keep`。
+- `scan-app-data.ps1` 找到的舊版本與一般快取：優先用 `Hint` 裡程式自己的方法（例如 `npx playwright uninstall`、`ollama rm <模型>`、JetBrains 的「說明 > Delete Leftover IDE Directories」、用磁碟清理清 DirectX 著色器快取）。沒有的話先關閉程式（看 `RunningApps`）再用 `clear-folder.ps1`。模型庫等大型資料夾不要手動刪。
 - 虛擬機：先用 `VBoxManage showvminfo` 確認是關機狀態，再 `VBoxManage unregistervm <名稱> --delete`。這是永久刪除。
 - 資源回收筒：只有使用者明確同意「永久刪除」才清空。
 
@@ -126,7 +134,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
 3. 略過與待決定的項目。
 4. 健康檢查的發現與關鍵數據。
 5. 檔案整理的去向統計。
-6. 掃描摘要。
+6. 掃描摘要（含依通則找到的項目，以及 git 專案與 worktree 的判斷）。
 7. 溯源方式：每個紀錄檔的用途與 SHA256，以及各種還原方式。
 
 用瀏覽器打開報告確認能正常顯示後，把路徑告訴使用者。報告含本機路徑與檔名，提醒使用者分享前先檢查。
@@ -146,4 +154,4 @@ powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
 - [references/zh-TW/cleanup-catalog.md](references/zh-TW/cleanup-catalog.md)：各清理位置的風險、方法與陷阱
 - [references/zh-TW/health-check-guide.md](references/zh-TW/health-check-guide.md)：健檢項目的解讀
 - [references/zh-TW/powershell-pitfalls.md](references/zh-TW/powershell-pitfalls.md)：撰寫與執行腳本時的陷阱
-- [references/zh-TW/prior-art.md](references/zh-TW/prior-art.md)：參考過的開源專案
+- [references/zh-TW/prior-art.md](references/zh-TW/prior-art.md)：參考過的開源專案與官方文件

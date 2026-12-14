@@ -24,6 +24,8 @@ $large = Read-PccJson (Join-Path $SessionDir 'large-items.json')
 $startup = Read-PccJson (Join-Path $SessionDir 'startup.json')
 $sysItems = Read-PccJson (Join-Path $SessionDir 'system-items.json')
 $apps = Read-PccJson (Join-Path $SessionDir 'installed-apps.json')
+$appData = Read-PccJson (Join-Path $SessionDir 'app-data.json')
+$gitProj = Read-PccJson (Join-Path $SessionDir 'git-projects.json')
 $actions = @(Read-PccActions $SessionDir)
 $nowDrives = @(Get-PccDriveSnapshot)
 
@@ -162,6 +164,42 @@ if ($targets -and $targets.targets) {
     foreach ($t in ($targets.targets | Select-Object -First 20)) { A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td><code>{3}</code></td><td>{4}</td></tr>" -f (Enc $t.Name), (Enc $t.Risk), (Enc (Sz $t.Bytes)), (Enc $t.RealPath), (Enc $t.Method)) }
     A '</tbody></table></div>'
 }
+if ($appData -and (@($appData.caches).Count -or @($appData.oldVersions).Count -or @($appData.largeData).Count)) {
+    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg '依通則找到的項目' 'Items found by general rules'), (Msg '依資料夾名稱與修改時間找到，不是逐一確認過的清單；「官方做法」欄是已知程式自己的清理方式。' 'Found by folder names and modification times, not from a vetted list; the "official method" notes are the app''s own cleanup method where known.'))
+    $rows = @()
+    foreach ($c in @($appData.caches)) { $rows += [pscustomobject]@{ Kind = (Msg '快取' 'Cache'); Risk = $c.Risk; Bytes = $c.Bytes; Path = $c.Display; How = $c.Method; Hint = $c.Hint; Running = @($c.RunningApps) } }
+    foreach ($o in @($appData.oldVersions)) { $rows += [pscustomobject]@{ Kind = (Msg '舊版本' 'Old version'); Risk = $o.Risk; Bytes = $o.Bytes; Path = $o.Display; How = $o.Method; Hint = $o.Hint; Running = @($o.RunningApps) } }
+    foreach ($x in @($appData.largeData)) { $rows += [pscustomobject]@{ Kind = (Msg '大型資料' 'Large data'); Risk = $x.Risk; Bytes = $x.Bytes; Path = $x.Display; How = (Msg "$([int]($x.UnusedShare * 100))% 超過 $($appData.unusedDays) 天沒動，由你判斷" "$([int]($x.UnusedShare * 100))% untouched for $($appData.unusedDays) days; your call") + $(if ($x.ContainsListed) { Msg '（含上面已列的快取）' ' (includes caches listed above)' } else { '' }); Hint = $x.Hint; Running = @($x.RunningApps) } }
+    A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th></tr></thead><tbody>' -f (Msg '類型' 'Type'), (Msg '風險' 'Risk'), (Msg '大小' 'Size'), (Msg '位置' 'Location'), (Msg '建議與官方做法' 'Advice and official method'))
+    foreach ($r in $rows) {
+        $how = Enc $r.How
+        if ($r.Hint) { $how += "<div class=""note"">$(Msg '官方做法：' 'Official method: ')$(Enc $r.Hint)</div>" }
+        if ($r.Running.Count) { $how += "<div class=""note"">$(Msg '使用中：' 'In use: ')$(Enc ($r.Running -join ', '))</div>" }
+        A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td><code>{3}</code></td><td>{4}</td></tr>" -f (Enc $r.Kind), (Enc $r.Risk), (Enc (Sz $r.Bytes)), (Enc $r.Path), $how)
+    }
+    A '</tbody></table></div>'
+}
+if ($gitProj -and $gitProj.PSObject.Properties['repos'] -and @($gitProj.repos).Count) {
+    $verdictText = @{ keep = (Msg '保留' 'Keep'); 'keep-artifacts-ok' = (Msg '保留，產物可清' 'Keep; artifacts can go'); removable = (Msg '可移除' 'Removable'); prune = (Msg '清除紀錄' 'Prune record') }
+    $verdictClass = @{ keep = 'info'; 'keep-artifacts-ok' = 'warn'; removable = 'done'; prune = 'done' }
+    $fetchText = @{ ok = (Msg '已 fetch' 'Fetched'); failed = (Msg 'fetch 失敗，依上次資料' 'Fetch failed; last fetch used'); skipped = (Msg '未 fetch' 'Not fetched'); 'no-remote' = (Msg '沒有遠端' 'No remote'); error = (Msg '無法讀取' 'Unreadable') }
+    $gs = $gitProj.summary
+    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案與 worktree' 'Git repositories and worktrees'), (Enc (Msg "共 $($gs.repos) 個專案、$($gs.worktrees) 個資料夾；可移除 $($gs.removable) 個（$(Format-PccSize $gs.removableBytes)），可清除紀錄 $($gs.prune) 個，可清的專案產物 $(Format-PccSize $gs.artifactBytes)。「已推送」指提交存在於任何一個遠端分支上。移除 worktree 會保留分支；刪除主資料夾會連同所有分支與 stash 一起刪除，本工具不會自動刪除專案。" "$($gs.repos) repositories, $($gs.worktrees) folders; $($gs.removable) removable ($(Format-PccSize $gs.removableBytes)), $($gs.prune) records to prune, $(Format-PccSize $gs.artifactBytes) of cleanable project artifacts. ""Pushed"" means the commits exist on some remote branch. Removing a worktree keeps its branch; deleting a main folder deletes every branch and stash with it, and this tool never deletes a repository automatically.")))
+    A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th></tr></thead><tbody>' -f (Msg '資料夾' 'Folder'), (Msg '判斷' 'Verdict'), (Msg '大小' 'Size'), (Msg '遠端' 'Remote'), (Msg '原因與可清的產物' 'Reasons and cleanable artifacts'))
+    foreach ($r in @($gitProj.repos)) {
+        foreach ($w in @($r.Worktrees)) {
+            $what = "<code>$(Enc $w.Path)</code>"
+            $what += "<div class=""note"">$(if ($w.IsMain) { Msg '主資料夾' 'Main folder' } else { 'worktree' })$(if ($w.PSObject.Properties['Branch'] -and $w.Branch) { $bar + (Msg '分支 ' 'branch ') + (Enc $w.Branch) })$(if ($w.PSObject.Properties['LastCommit'] -and $w.LastCommit) { $bar + (Msg '最後提交 ' 'last commit ') + (Enc ($w.LastCommit -replace 'T.*$', '')) })</div>"
+            $why = (@($w.ReasonText) | ForEach-Object { Enc $_ }) -join '<br>'
+            foreach ($a in @($w.Artifacts)) { $why += "<div class=""note"">$(Msg '產物' 'Artifact') $(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))</div>" }
+            $remote = "$(Enc $fetchText["$($r.FetchStatus)"])"
+            if ($w.IsMain -and $r.PSObject.Properties['UnpushedTotal'] -and $r.UnpushedTotal -gt 0) { $remote += "<div class=""note"">$(Enc (Msg "未推送的提交 $($r.UnpushedTotal) 個" "$($r.UnpushedTotal) commits not pushed"))</div>" }
+            if ($w.IsMain -and $r.PSObject.Properties['StashCount'] -and $r.StashCount -gt 0) { $remote += "<div class=""note"">stash $(Enc $r.StashCount)</div>" }
+            A ("<tr><td>{0}</td><td><span class=""chip c-{1}"">{2}</span></td><td class=""num"">{3}</td><td>{4}</td><td>{5}</td></tr>" -f $what, $verdictClass["$($w.Verdict)"], (Enc $verdictText["$($w.Verdict)"]), (Enc (Sz $w.Bytes)), $remote, $why)
+        }
+    }
+    A '</tbody></table></div>'
+}
 if ($sysItems -and $sysItems.items) {
     $sysStatus = @{ ok = ''; partial = (Msg '下限（部分讀不到）' 'Lower bound (partly unreadable)'); 'needs-admin' = (Msg '需要管理員才能查看' 'Needs admin to view'); absent = (Msg '不存在' 'Not present'); error = (Msg '查詢失敗' 'Query failed'); skipped = (Msg '已略過' 'Skipped') }
     A ('<h3>{0}</h3><p class="note">{1}</p><div class="tbl"><table><thead><tr><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg '系統層項目（C 類：由使用者用 Windows 內建功能處理，或需要系統管理員）' 'System items (category C: handled by the user with built-in Windows tools, or needs admin)'), (Msg '這些項目不會被自動清理。分頁檔與交換檔不能刪除，只列出供參考。' 'None of these are cleaned automatically. Page and swap files must not be deleted; they are listed for reference only.'), (Msg '項目' 'Item'), (Msg '大小' 'Size'), (Msg '狀態' 'Status'), (Msg '官方做法與注意事項' 'Official method and caveats'))
@@ -202,7 +240,7 @@ if ($startup) {
     $nEn = @($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count
     A ('<p class="note">{0}</p>' -f (Enc (Msg "開機啟動：啟用 $nEn 項、已停用 $nDis 項；登入/開機觸發的非微軟排程工作 $nTask 項。" "Startup: $nEn enabled, $nDis disabled; $nTask non-Microsoft scheduled tasks triggered at logon/boot.")))
 }
-if (-not ($targets -or $large -or $startup -or $sysItems -or $apps)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
+if (-not ($targets -or $large -or $startup -or $sysItems -or $apps -or $appData -or $gitProj)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
 
 # ---- 溯源 ----
 A ('<h2>{0}</h2>' -f (Msg '七、溯源方式' '7. Traceability'))
@@ -210,7 +248,7 @@ A ("<p>{0}<code>{1}</code></p>" -f (Msg '所有原始資料都在工作階段資
 A '<ol>'
 A (Msg '<li><b>每個動作都有一筆紀錄。</b><code>actions.jsonl</code> 一行一筆 JSON，欄位：<code>time</code> 時間、<code>category</code> 類別、<code>action</code> 動作、<code>target</code> 對象路徑、<code>command</code> 實際執行的指令、<code>bytesFreed</code> 實測釋放位元組、<code>result</code> 結果、<code>reversible</code> 可否還原、<code>undoHint</code> 還原方式、<code>evidence</code> 明細檔名、<code>user</code>／<code>host</code> 執行者與電腦。</li>' '<li><b>Every action has a record.</b> <code>actions.jsonl</code> holds one JSON object per line with fields: <code>time</code>, <code>category</code>, <code>action</code>, <code>target</code> (path), <code>command</code> (what actually ran), <code>bytesFreed</code> (measured), <code>result</code>, <code>reversible</code>, <code>undoHint</code>, <code>evidence</code> (detail file name), and <code>user</code>/<code>host</code>.</li>')
 A (Msg '<li><b>逐檔明細。</b>刪除舊檔的動作會留下 <code>clean-old-files-*.log</code>（每行：狀態、大小、完整路徑）；檔案整理會留下 <code>organize-plan-*.csv</code>（執行前的計畫）與 <code>organize-log-*.csv</code>（每個檔案的原位置、新位置、狀態）。</li>' '<li><b>Per-file details.</b> Deleting old files leaves <code>clean-old-files-*.log</code> (status, size, full path per line); file organization leaves <code>organize-plan-*.csv</code> (the plan before running) and <code>organize-log-*.csv</code> (original location, new location and status of every file).</li>')
-A (Msg '<li><b>掃描與健檢的原始數據。</b><code>baseline.json</code>（開始時的磁碟空間）、<code>overview.json</code>、<code>cleanup-targets.json</code>、<code>large-items.json</code>、<code>system-items.json</code>、<code>installed-apps.json</code>、<code>startup.json</code>、<code>health.json</code>、<code>battery-report.xml</code>。</li>' '<li><b>Raw scan and health data.</b> <code>baseline.json</code> (free space at the start), <code>overview.json</code>, <code>cleanup-targets.json</code>, <code>large-items.json</code>, <code>system-items.json</code>, <code>installed-apps.json</code>, <code>startup.json</code>, <code>health.json</code>, <code>battery-report.xml</code>.</li>')
+A (Msg '<li><b>掃描與健檢的原始數據。</b><code>baseline.json</code>（開始時的磁碟空間）、<code>overview.json</code>、<code>cleanup-targets.json</code>、<code>large-items.json</code>、<code>system-items.json</code>、<code>installed-apps.json</code>、<code>app-data.json</code>、<code>git-projects.json</code>、<code>startup.json</code>、<code>health.json</code>、<code>battery-report.xml</code>。</li>' '<li><b>Raw scan and health data.</b> <code>baseline.json</code> (free space at the start), <code>overview.json</code>, <code>cleanup-targets.json</code>, <code>large-items.json</code>, <code>system-items.json</code>, <code>installed-apps.json</code>, <code>app-data.json</code>, <code>git-projects.json</code>, <code>startup.json</code>, <code>health.json</code>, <code>battery-report.xml</code>.</li>')
 A (Msg '<li><b>確認檔案沒被改過。</b>下表列出產生報告當下每個檔案的 SHA256；之後若懷疑紀錄被動過，可用 <code>Get-FileHash 檔名 -Algorithm SHA256</code> 比對。</li>' '<li><b>Verify nothing was altered.</b> The table lists each file''s SHA256 when the report was generated; if you suspect a record was changed later, compare with <code>Get-FileHash &lt;file&gt; -Algorithm SHA256</code>.</li>')
 A '</ol>'
 A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>SHA256</th></tr></thead><tbody>' -f (Msg '檔案' 'File'), (Msg '大小' 'Size'), (Msg '修改時間' 'Modified'))

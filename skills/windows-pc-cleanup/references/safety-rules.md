@@ -21,6 +21,8 @@ Approval covers only what was asked at that moment. For example, approving "Cate
 
 - Delete, move, end a process, or change a setting without confirmation.
 - Delete data that a junction points to on another drive and that is still in use (for example `C:\Users\<user>\anaconda3` → `D:\...\anaconda3`).
+- Delete a folder with `Remove-Item -Recurse`. In Windows PowerShell 5.1 it follows junctions and directory symlinks inside the folder and deletes what they point to. Use `clear-folder.ps1` or `Remove-PccTree` (in `common.ps1`), which remove links as links.
+- Work around a refusal from `clean-old-files.ps1`, `clear-folder.ps1` or `organize-plan.ps1` (for example by pointing a junction at the folder or deleting by hand). The refusal means the location holds system, program or personal data.
 - "Uninstall" a program by deleting its install folder.
 - Open or read files that look like they contain passwords, recovery codes, IDs, or financial data; or send such file names or contents to any external service.
 - Try to bypass UIPI, UAC, or any other permission boundary (for example by scripting clicks on an elevated window).

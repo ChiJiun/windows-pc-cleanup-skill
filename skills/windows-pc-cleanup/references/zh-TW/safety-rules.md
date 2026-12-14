@@ -21,6 +21,8 @@
 
 - 不經確認就刪除、搬移、結束程序、改設定。
 - 刪除透過 junction 連到其他磁碟、而且還在使用中的資料（例如 `C:\Users\<user>\anaconda3` → `D:\...\anaconda3`）。
+- 用 `Remove-Item -Recurse` 刪資料夾。Windows PowerShell 5.1 會跟進資料夾裡的 junction 與資料夾符號連結，把它們指向的內容一起刪掉。請用 `clear-folder.ps1` 或 `common.ps1` 的 `Remove-PccTree`，它們只刪除連結本身。
+- 繞過 `clean-old-files.ps1`、`clear-folder.ps1` 或 `organize-plan.ps1` 的拒絕（例如另外建 junction 指向該資料夾，或改成手動刪除）。被拒絕代表那裡是系統、程式或個人資料。
 - 直接刪除程式安裝資料夾來「解除安裝」。
 - 打開或讀取疑似含密碼、復原碼、證件、金融資料的檔案；把這類檔名或內容送到任何外部服務。
 - 嘗試繞過 UIPI、UAC 或其他權限限制（例如用腳本模擬點擊提高權限的視窗）。

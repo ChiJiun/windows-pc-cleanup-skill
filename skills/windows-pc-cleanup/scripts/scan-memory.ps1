@@ -47,6 +47,14 @@ public static class PccMemInfo {
             (long)p.PhysicalTotal.ToUInt64() * ps, (long)p.PhysicalAvailable.ToUInt64() * ps, (long)p.SystemCache.ToUInt64() * ps,
             (long)p.KernelPaged.ToUInt64() * ps, (long)p.KernelNonpaged.ToUInt64() * ps };
     }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetShortPathName(string longPath, System.Text.StringBuilder shortPath, uint size);
+    // 8.3 短檔名形式（例如 C:\Users\ABCDEF~1），用來遮蔽命令列中的使用者資料夾；取不到時回傳 null
+    public static string ShortPath(string path) {
+        var sb = new System.Text.StringBuilder(1024);
+        uint n = GetShortPathName(path, sb, (uint)sb.Capacity);
+        return (n > 0 && n < sb.Capacity) ? sb.ToString() : null;
+    }
 }
 public class PccProc {
     public int Pid, Ppid, Session; public string Name, Cmd, Path; public DateTime? Start;
@@ -122,7 +130,8 @@ public class PccMemCore {
         }
         // 根應用：往上找到系統層程序前，最上層的「非 shell」程序；整條鏈都是 shell 時取最上層
         foreach (var p in core.Procs) {
-            if (st.Contains(p.Name)) { p.Root = p; continue; }
+            // vmmem／vmmemWSL 是虛擬機的記憶體程序，自成一個應用（否則會被歸到 vmwp → vmcompute 服務底下）
+            if (st.Contains(p.Name) || p.Name.StartsWith("vmmem", StringComparison.OrdinalIgnoreCase)) { p.Root = p; continue; }
             PccProc cur = p, top = p, topNonShell = null; int depth = 0;
             while (cur != null && depth < 64 && !st.Contains(cur.Name)) {
                 top = cur; if (!sh.Contains(cur.Name)) topNonShell = cur;
@@ -151,7 +160,8 @@ public class PccMemCore {
             if (k != null) Add(kd[key], k, k, p);
             if (!sys && !g.Browser) {
                 if (!g.Agent && (agent.IsMatch(p.Name + " " + p.Path) || (ip.Contains(p.Name) && agent.IsMatch(p.Cmd)))) g.Agent = true;
-                if (!g.DevServer && dev.IsMatch(p.Path + " " + p.Cmd)) g.DevServer = true;
+                // 程式名稱也一併比對：cargo、rustc、python、node 等開發工具自己成為根程序時（包裝的 shell 已結束）也要標出來
+                if (!g.DevServer && dev.IsMatch(p.Name + " " + p.Path + " " + p.Cmd)) g.DevServer = true;
             }
         }
         foreach (var kv in groups) { kv.Value.Breakdown = Sorted(bd[kv.Key], 6); kv.Value.Kinds = Sorted(kd[kv.Key], 6); core.Groups.Add(kv.Value); }
@@ -188,7 +198,7 @@ public class PccMemCore {
         var l = new List<PccGrowth>();
         foreach (var kv in a.Data) {
             int id = kv.Key; if (id == self || !b.Data.ContainsKey(id) || !c.Data.ContainsKey(id)) continue;
-            if (a.Names[id] != c.Names[id]) continue;  // PID 被重新使用
+            if (a.Names[id] != b.Names[id] || a.Names[id] != c.Names[id]) continue;  // PID 被重新使用
             long[] x = kv.Value, y = b.Data[id], z = c.Data[id];
             bool pu = y[0] > x[0] && z[0] > y[0] && z[0] - x[0] >= minPrivate;
             bool hu = y[1] > x[1] && z[1] > y[1] && z[1] - x[1] >= minHandles;
@@ -234,10 +244,34 @@ $pageFiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue
 })
 
 # ---- 程序快照 ----
+# 使用者資料夾的各種寫法：C:\Users\名稱、C:/Users/名稱、/c/Users/名稱（Git Bash／MSYS）、/mnt/c/Users/名稱（WSL）、8.3 短檔名
+$script:PccUserPatterns = @()
+if ($env:USERPROFILE) {
+    $forms = New-Object System.Collections.Generic.List[string]
+    $forms.Add($env:USERPROFILE)
+    try { $sp = [PccMemInfo]::ShortPath($env:USERPROFILE); if ($sp) { $forms.Add($sp) } } catch { }
+    $script:PccUserPatterns = @($forms | Select-Object -Unique | ForEach-Object {
+        if ($_ -match '^([A-Za-z]):\\(.*)$') {
+            $drive = $Matches[1]; $parts = @($Matches[2] -split '\\' | ForEach-Object { [regex]::Escape($_) })
+            # 磁碟代號後面可接 \ 或 /；路徑分隔可重複（例如 \\ 或 //，JSON 跳脫或 shell 引號裡常見）
+            '(?i)(?:\b' + $drive + ':|/mnt/' + $drive + '|/' + $drive + ')[\\/]+' + ($parts -join '[\\/]+') + '(?![^\\/"''\s;,)\]}])'
+        }
+    })
+}
 function Hide-PccUser([string]$s) {
-    # 把使用者資料夾換成 %USERPROFILE%，避免輸出帶出使用者名稱
+    # 把使用者資料夾換成 %USERPROFILE%、其他使用者的資料夾換成 <user>、電腦名稱換成 <computer>，避免輸出帶出個資
     if (-not $s) { return $s }
-    if ($env:USERPROFILE) { $s = $s -ireplace [regex]::Escape($env:USERPROFILE), '%USERPROFILE%' }
+    foreach ($re in $script:PccUserPatterns) { $s = [regex]::Replace($s, $re, '%USERPROFILE%') }
+    $s = [regex]::Replace($s, '(?i)([\\/]Users[\\/]+)(?!Public\b|Default\b|All Users\b|%USERPROFILE%)[^\\/"''\s;,]+', '$1<user>')
+    if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 3) { $s = [regex]::Replace($s, '(?i)\b' + [regex]::Escape($env:COMPUTERNAME) + '\b', '<computer>') }
+    $s
+}
+function Protect-PccCmd([string]$s) {
+    # 命令列：遮蔽使用者名稱，並把 token／password／key 之類參數的值換成 ***
+    if (-not $s) { return $s }
+    $s = Hide-PccUser $s
+    $s = [regex]::Replace($s, '(?i)((?:--?|/)?\b(?:[a-z0-9]+[-_])*(?:token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|credential|bearer)s?\b["'']?\s*[=:\s]\s*)("[^"]*"|''[^'']*''|[^\s"'']+)', '$1***')
+    $s = [regex]::Replace($s, '(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', '$1***@')
     $s
 }
 function Get-PccShort([string]$s, [int]$Max = 300) { if (-not $s) { return $s }; $s = ($s -replace '\s+', ' ').Trim(); if ($s.Length -gt $Max) { $s.Substring(0, $Max) + '…' } else { $s } }
@@ -246,7 +280,7 @@ $raw = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Nam
 Set-PccMark 'processQuery'
 
 # 不是「應用程式」的系統層程序：往上找根應用時遇到就停
-$stopNames = @('system idle process', 'system', 'registry', 'secure system', 'memory compression', 'smss.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe', 'svchost.exe', 'explorer.exe', 'userinit.exe', 'sihost.exe', 'runtimebroker.exe', 'taskhostw.exe', 'dllhost.exe', 'shellexperiencehost.exe', 'startmenuexperiencehost.exe', 'applicationframehost.exe', 'wmiprvse.exe', 'fontdrvhost.exe', 'dwm.exe')
+$stopNames = @('system idle process', 'system', 'registry', 'secure system', 'memory compression', 'smss.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe', 'svchost.exe', 'explorer.exe', 'userinit.exe', 'sihost.exe', 'runtimebroker.exe', 'taskhostw.exe', 'dllhost.exe', 'shellexperiencehost.exe', 'startmenuexperiencehost.exe', 'applicationframehost.exe', 'wmiprvse.exe', 'fontdrvhost.exe', 'dwm.exe', 'logonui.exe', 'lockapp.exe')
 # 終端機、shell 與 timeout 之類的包裝程式：當作容器，根應用優先取它們底下真正的程式（例如終端機裡的 claude、node）
 $shellNames = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe', 'sh.exe', 'zsh.exe', 'conhost.exe', 'openconsole.exe', 'windowsterminal.exe', 'wt.exe', 'mintty.exe', 'git-bash.exe', 'timeout.exe', 'env.exe', 'nohup.exe', 'xargs.exe', 'time.exe')
 # 父程序結束後還留著就值得注意的程序
@@ -254,7 +288,9 @@ $orphanNames = @('bash.exe', 'sh.exe', 'zsh.exe', 'conhost.exe', 'cmd.exe', 'pow
 $browserNames = @('brave.exe', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'opera.exe', 'vivaldi.exe', 'arc.exe', 'chromium.exe')
 # agent 只看程式名稱與路徑，再加上 node／python 等直譯器的命令列；瀏覽器的命令列（擴充功能名稱、網址）容易誤判，不判斷
 $agentPattern = 'claude|codex|gemini|cursor|windsurf|copilot|\baider\b|opencode'
-$devPattern = '\bvite\b|next(\.js)? dev|webpack|npm(\.cmd)? (run|start)|pnpm|yarn|uvicorn|flask|runserver|gunicorn|nodemon|jupyter|ipykernel|\.vscode|microsoft vs code|jetbrains'
+# 開發工具：開發伺服器與編輯器的命令列特徵，加上建置工具與直譯器的程式名稱（C# 端以「名稱 路徑 命令列」比對）
+$devToolNames = 'cargo|rustc|rust-analyzer|python|pythonw|py|uv|node|deno|bun|go|gopls|dotnet|java|javaw|ruby|php|esbuild'
+$devPattern = '\bvite\b|next(\.js)? dev|webpack|npm(\.cmd)? (run|start)|pnpm|yarn|uvicorn|flask|runserver|gunicorn|nodemon|jupyter|ipykernel|\.vscode|microsoft vs code|jetbrains|(^|[\\/ "])(' + $devToolNames + ')(\.exe)?(?=[ "]|$)'
 $interpNames = @('node.exe', 'bun.exe', 'deno.exe', 'python.exe', 'pythonw.exe', 'uv.exe')
 
 $core = [PccMemCore]::Analyze([object[]]$raw, $PID, [string[]]$stopNames, [string[]]$shellNames, [string[]]$orphanNames, [string[]]$browserNames, [string[]]$interpNames, $agentPattern, $devPattern)
@@ -305,13 +341,13 @@ $instances = @(foreach ($g in $core.Groups) {
         Label = $(if ($isSys) { $r.Name } else { Get-PccAppLabel $r })
         RootName = $r.Name; RootPid = $(if ($isSys) { $null } else { $r.Pid }); System = $isSys
         RootStart = $(if ($r.Start -and -not $isSys) { $r.Start.ToString('yyyy-MM-dd HH:mm') } else { $null })
-        RootCommand = $(if ($isSys -or -not $detail) { $null } else { Get-PccShort (Hide-PccUser $r.Cmd) 200 })
+        RootCommand = $(if ($isSys -or -not $detail) { $null } else { Get-PccShort (Protect-PccCmd (Get-PccShort $r.Cmd 1000)) 200 })
         Processes = $g.Processes; PrivateBytes = $g.PrivateBytes; WorkingSetBytes = $g.WorkingSetBytes; Handles = $g.Handles; Threads = $g.Threads
         Breakdown = $(if ($detail) { ConvertTo-PccAggList $g.Breakdown } else { @() })
         Kinds = $(if ($detail) { ConvertTo-PccAggList $g.Kinds 'Kind' } else { @() })
         Agent = $g.Agent; DevServer = $g.DevServer; Browser = $g.Browser
         # Session 0 是 Windows 服務（例如 vmcompute、防毒），不是使用者開的程式
-        Service = (-not $isSys -and $r.Session -eq 0)
+        Service = (-not $isSys -and $r.Session -eq 0 -and $r.Name -notmatch '^vmmem')
         ContainsThisScan = $g.ContainsSelf
         Session = $r.Session
     }
@@ -326,7 +362,7 @@ foreach ($i in $instances) {
     $a = $appTable[$i.Label]
     if (-not $a) {
         $a = [pscustomobject]@{ Label = $i.Label; RootName = $i.RootName; Instances = 0; Processes = 0; PrivateBytes = [int64]0; WorkingSetBytes = [int64]0; Handles = [int64]0; Threads = [int64]0
-            Breakdown = @{}; Kinds = @{}; Agent = $false; DevServer = $false; Browser = $false; System = $i.System; Service = $false; ContainsThisScan = $false; EarliestStart = $null }
+            Breakdown = @{}; Kinds = @{}; Agent = $false; DevServer = $false; Browser = $false; System = $i.System; Service = $false; ContainsThisScan = $false; EarliestStart = $null; Caution = '' }
         $appTable[$i.Label] = $a
     }
     $a.Instances++; $a.Processes += $i.Processes; $a.PrivateBytes += $i.PrivateBytes; $a.WorkingSetBytes += $i.WorkingSetBytes; $a.Handles += $i.Handles; $a.Threads += $i.Threads
@@ -335,7 +371,20 @@ foreach ($i in $instances) {
     if ($i.Agent) { $a.Agent = $true }; if ($i.DevServer) { $a.DevServer = $true }; if ($i.Browser) { $a.Browser = $true }; if ($i.Service) { $a.Service = $true }; if ($i.ContainsThisScan) { $a.ContainsThisScan = $true }
     if ($i.RootStart -and (-not $a.EarliestStart -or $i.RootStart -lt $a.EarliestStart)) { $a.EarliestStart = $i.RootStart }
 }
+$inUseNote = Msg '可能有人正在使用（AI agent session、開發工具、開發伺服器或編輯器），結束前先確認是誰的、工作是否已完成或已存檔。' 'Someone may be using it (AI agent session, dev tool, dev server or editor); before ending it, confirm whose it is and that the work is finished or saved.'
+$serviceNote = Msg '這是 Windows 服務或受保護的系統元件，不要直接結束；從使用它的功能調整。' 'This is a Windows service or protected system component; do not end it directly, adjust the feature that uses it instead.'
+$wslNote = Msg 'WSL 裡可能有正在執行的工作，先確認再關閉。' 'Something may be running inside WSL; check before shutting it down.'
+$vmNote = Msg '虛擬機（Hyper-V、Windows 沙箱、容器）裡可能有正在執行的工作，先確認再關閉。' 'Something may be running inside the VM (Hyper-V, Windows Sandbox, containers); check before shutting it down.'
+# 每個應用的「注意」：findings 與 memory.json 的 apps 共用同一個判斷
+function Get-PccAppCaution($a) {
+    if ($a.RootName -match '^vmmemwsl$') { return $wslNote }
+    if ($a.RootName -match '^vmmem') { return $vmNote }
+    if ($a.Agent -or $a.DevServer) { return $inUseNote }
+    if ($a.Service) { return $serviceNote }
+    ''
+}
 $apps = @($appTable.Values | ForEach-Object {
+    $_.Caution = Get-PccAppCaution $_
     $_.Breakdown = @($_.Breakdown.Values | Sort-Object PrivateBytes -Descending | Select-Object -First 6)
     $_.Kinds = @($_.Kinds.Values | ForEach-Object { [pscustomobject]@{ Kind = $_.Name; Count = $_.Count; PrivateBytes = $_.PrivateBytes } } | Sort-Object PrivateBytes -Descending | Select-Object -First 6)
     $_
@@ -351,7 +400,7 @@ $orphans = @(foreach ($o in ($core.Orphans | Select-Object -First 200)) {
         Start = $(if ($p.Start) { $p.Start.ToString('yyyy-MM-dd HH:mm') } else { $null })
         AgeHours = $(if ($p.Start) { [math]::Round(((Get-Date) - $p.Start).TotalHours, 1) } else { $null })
         LikelyTool = $(Get-PccToolGuess $o.Text)
-        Command = Get-PccShort (Hide-PccUser $p.Cmd) 200
+        Command = Get-PccShort (Protect-PccCmd (Get-PccShort $p.Cmd 1000)) 200
         PrivateBytes = $p.Private; SubtreeProcesses = $o.SubtreeProcesses; SubtreePrivateBytes = $o.SubtreePrivateBytes
         Session = $p.Session
     }
@@ -378,7 +427,10 @@ if ($samples.Count -ge 3) {
             App = $(if ($p -and $p.Root) { Get-PccAppLabel $p.Root } else { $null })
             PrivateBytes = $g.Private; PrivateGrowthBytes = $g.PrivateGrowth; PrivateMBPerMin = [math]::Round($g.PrivateGrowth / 1MB / $minutes, 1); PrivateGrowing = $g.PrivateGrowing
             Handles = $g.Handles; HandleGrowth = $g.HandleGrowth; HandlesPerMin = [math]::Round($g.HandleGrowth / $minutes, 0); HandlesGrowing = $g.HandlesGrowing
-            Command = $(if ($p) { Get-PccShort (Hide-PccUser $p.Cmd) 160 } else { $null })
+            Command = $(if ($p) { Get-PccShort (Protect-PccCmd (Get-PccShort $p.Cmd 1000)) 160 } else { $null })
+            # Session 0 是 Windows 服務（例如 MsMpEng 防毒），不能也不該由使用者重新啟動
+            Service = [bool]($p -and $p.Session -eq 0)
+            InUse = [bool]($p -and $p.Root -and ($p.Root.Name + ' ' + $p.Root.Path + ' ' + $p.Cmd) -match ($agentPattern + '|' + $devPattern))
         }
     })
     $growing = @($growing | Sort-Object PrivateMBPerMin -Descending)
@@ -434,7 +486,6 @@ function Add-MemFinding {
     $findings.Add([pscustomobject]@{ Severity = $Severity; Area = $areaMem; Kind = $Kind; Title = $Title; Who = $Who; Bytes = $Bytes; Why = $Why; Advice = $Advice; UserAction = $UserAction; Caution = $Caution; EstimatedFreeBytes = $EstimatedFreeBytes })
 }
 $S = { param($b) Format-PccSize $b }
-$inUseNote = Msg '可能有人正在使用（AI agent session、開發伺服器或編輯器），結束前先確認是誰的、工作是否已完成或已存檔。' 'Someone may be using it (AI agent session, dev server or editor); before ending it, confirm whose it is and that the work is finished or saved.'
 $noKill = Msg '由你決定要關閉哪些；這個工具不會自動結束任何程序。' 'You decide what to close; this tool never ends processes on its own.'
 function Get-PccAppAdvice($a) {
     $est = & $S $a.PrivateBytes
@@ -446,22 +497,25 @@ function Get-PccAppAdvice($a) {
         return (Msg "關閉不用的 $($a.Label) 分頁（$t$e），或開啟「記憶體節省」讓閒置分頁休眠；完全關閉約可釋放 $est（估計值）。" "Close $($a.Label) tabs you are not using ($t$e), or turn on Memory Saver so idle tabs sleep; closing it completely frees about $est (estimate).")
     }
     if ($a.Agent) { return (Msg "結束已完成的 $($a.Label) session，或存檔後重新啟動它（會一併收掉底下的 node、bash、編譯器等子程序）；全部結束約可釋放 $est（估計值）。" "End $($a.Label) sessions that are finished, or restart it after saving (this also ends its node, bash and compiler child processes); ending all of it frees about $est (estimate).") }
+    if ($a.RootName -match '^vmmemwsl$') { return (Msg "見 WSL 的建議；關閉 WSL 約可釋放 $est（估計值）。" "See the WSL advice; shutting WSL down frees about $est (estimate).") }
+    if ($a.RootName -match '^vmmem') { return (Msg "這是虛擬機（Hyper-V、Windows 沙箱、Docker 等）的記憶體；從對應的管理工具關閉不用的虛擬機或容器，約可釋放 $est（估計值）。" "This is VM memory (Hyper-V, Windows Sandbox, Docker and so on); shut down VMs or containers you do not use from their own tool to free about $est (estimate).") }
     if ($a.Service) { return (Msg "$($a.Label) 是 Windows 服務（Session 0），不要直接結束它；先找出是哪個功能在用它（例如 vmcompute 對應 WSL、Docker、Windows 沙箱；MsMpEng 是防毒），從那個功能關閉或調整，用量就會下降。" "$($a.Label) is a Windows service (session 0); do not end it directly. Find the feature that uses it (vmcompute serves WSL, Docker and Windows Sandbox; MsMpEng is antivirus) and close or adjust that feature instead.") }
-    if ($a.RootName -match '^vmmem') { return (Msg "見 WSL 的建議；關閉 WSL 約可釋放 $est（估計值）。" "See the WSL advice; shutting WSL down frees about $est (estimate).") }
-    if ($a.DevServer) { return (Msg "停止不再使用的開發伺服器或編輯器視窗；全部關閉約可釋放 $est（估計值）。" "Stop dev servers or editor windows you no longer use; closing all of them frees about $est (estimate).") }
+    if ($a.DevServer) { return (Msg "確認建置、測試、開發伺服器或編輯器是否還在用，停止不再需要的；全部結束約可釋放 $est（估計值）。" "Check whether the builds, tests, dev servers or editors are still needed and stop the ones that are not; ending all of them frees about $est (estimate).") }
     Msg "不用時關閉 $($a.Label)；關閉約可釋放 $est（估計值）。" "Close $($a.Label) when not in use; closing it frees about $est (estimate)."
 }
 $userApps = @($apps | Where-Object { -not $_.System })
 $top3 = @($userApps | Select-Object -First 3)
 $top3Text = ($top3 | ForEach-Object { Msg "$($_.Label) $(& $S $_.PrivateBytes)（$($_.Processes) 個程序）" "$($_.Label) $(& $S $_.PrivateBytes) ($($_.Processes) processes)" }) -join $sep
 $commitTxt = "$(& $S $commitUsed) / $(& $S $commitLimit)"
-$top3Caution = if ($top3 | Where-Object { $_.Agent -or $_.DevServer }) { $inUseNote } else { '' }
+$top3Caution = (@($top3 | ForEach-Object { $_.Caution } | Where-Object { $_ } | Select-Object -Unique)) -join ' '
+# 預估可釋放量不含 Windows 服務（不該由使用者結束）
+$top3Free = [int64](($top3 | Where-Object { -not $_.Service } | Measure-Object PrivateBytes -Sum).Sum)
 if ($commitPct -ge 80) {
     $sev = if ($commitPct -ge 90) { 'critical' } else { 'warn' }
     Add-MemFinding $sev 'commit' (Msg "已認可記憶體 $commitPct%（$commitTxt）：前三大來源是 $top3Text" "Committed memory at $commitPct% ($commitTxt): top three sources are $top3Text") `
         $top3Text $commitUsed `
         (Msg "已認可（commit）是所有程式向系統「預訂」的記憶體總和，上限＝實體記憶體＋分頁檔。到頂時新的配置會失敗：程式當掉、出現記憶體不足、系統變得很卡。這和「可用實體記憶體少」不同，後者常常只是快取。" "Commit is the total memory all programs have reserved from the system; the limit is physical RAM plus the page file. When it is full, new allocations fail: programs crash, out-of-memory errors appear and the system crawls. This is different from low available physical memory, which is often just cache.") `
-        (($top3 | ForEach-Object { Get-PccAppAdvice $_ }) -join ' ') $noKill $top3Caution ([int64](($top3 | Measure-Object PrivateBytes -Sum).Sum))
+        (($top3 | ForEach-Object { Get-PccAppAdvice $_ }) -join ' ') $noKill $top3Caution $top3Free
 } elseif ($ramTotal -and ($ramAvail / $ramTotal) -lt 0.08) {
     Add-MemFinding 'info' 'available' (Msg "可用實體記憶體只剩 $(& $S $ramAvail)，但已認可只有 $commitPct%" "Only $(& $S $ramAvail) physical memory available, but commit is only $commitPct%") `
         (Msg '整體' 'Overall') $ramAvail (Msg 'Windows 會把空閒記憶體拿來當快取（Standby），需要時立刻釋放；已認可沒有接近上限時，這通常不是問題。' 'Windows uses free memory as cache (Standby) and releases it instantly when needed; while commit is not near its limit, this is usually not a problem.') `
@@ -469,7 +523,7 @@ if ($commitPct -ge 80) {
 }
 
 # 個別應用程式（WSL 另外處理）
-$bigApps = @($userApps | Where-Object { $_.RootName -notmatch '^vmmem' -and $_.PrivateBytes -ge [math]::Max(2GB, $ramTotal * 0.08) } | Select-Object -First 5)
+$bigApps = @($userApps | Where-Object { $_.RootName -notmatch '^vmmemwsl$' -and $_.PrivateBytes -ge [math]::Max(2GB, $ramTotal * 0.08) } | Select-Object -First 5)
 foreach ($a in $bigApps) {
     $sev = if ($commitPct -ge 80) { 'warn' } else { 'info' }
     $bd = ($a.Breakdown | Select-Object -First 4 | ForEach-Object { "$($_.Name) x$($_.Count) $(& $S $_.PrivateBytes)" }) -join $sep
@@ -480,7 +534,7 @@ foreach ($a in $bigApps) {
     $selfNote = if ($a.ContainsThisScan) { Msg '（這一組也包含正在執行這次掃描的程序）' ' (this group also contains the process running this scan)' } else { '' }
     Add-MemFinding $sev 'app' (Msg "$($a.Label)：$($a.Processes) 個程序，Private $(& $S $a.PrivateBytes)$selfNote" "$($a.Label): $($a.Processes) processes, $(& $S $a.PrivateBytes) private$selfNote") `
         (Msg "$($a.Label)（$($a.Instances) 個獨立的根程序；最早 $($a.EarliestStart) 啟動）：$bd" "$($a.Label) ($($a.Instances) separate root processes; earliest started $($a.EarliestStart)): $bd") $a.PrivateBytes $why (Get-PccAppAdvice $a) $noKill `
-        $(if ($a.Agent -or $a.DevServer) { $inUseNote } else { '' }) $a.PrivateBytes
+        $a.Caution $(if ($a.Service) { 0 } else { $a.PrivateBytes })
 }
 
 # WSL
@@ -491,7 +545,7 @@ if ($wslBytes -ge [math]::Max(2GB, $ramTotal * 0.1)) {
         'vmmemWSL' $wslBytes (Msg "vmmemWSL 是 WSL 2（以及用 WSL 的 Docker Desktop）的虛擬機；Linux 裡的程式和檔案快取都算在這裡。$limitTxt。" "vmmemWSL is the WSL 2 VM (also used by Docker Desktop); Linux programs and the Linux file cache count here. $(($limitTxt.Substring(0,1).ToUpper() + $limitTxt.Substring(1))).") `
         ($adv + (Msg ' 要立刻釋放可以執行 wsl --shutdown：它會立即關閉所有 WSL 發行版與虛擬機，裡面正在跑的程式（Docker 容器、開發伺服器、未存檔的編輯器）都會結束。' ' To free it now, run wsl --shutdown: it immediately stops every WSL distribution and the VM, ending everything running inside (Docker containers, dev servers, unsaved editors).')) `
         (Msg '由你決定是否關閉 WSL 或修改 .wslconfig；這個工具只讀取設定，不會修改。' 'You decide whether to shut down WSL or edit .wslconfig; this tool only reads the settings and never changes them.') `
-        (Msg 'WSL 裡可能有正在執行的工作，先確認再關閉。' 'Something may be running inside WSL; check before shutting it down.') $wslBytes
+        $wslNote $wslBytes
 }
 
 # 孤兒程序
@@ -529,12 +583,19 @@ if ($growing.Count) {
         if ($_.HandlesGrowing) { $parts += (Msg "Handle +$($_.HandlesPerMin)/分" "handles +$($_.HandlesPerMin)/min") }
         "$($_.Name) (PID $($_.Pid)$(if ($_.App) { ', ' + $_.App })) $($parts -join ', ')"
     }) -join $sep
-    $fast = @($growing | Where-Object { $_.PrivateMBPerMin -ge 200 -or $_.HandleGrowth -ge 2000 })
+    $fast = @($growing | Where-Object { $_.PrivateMBPerMin -ge 200 -or $_.HandlesPerMin -ge 2000 })
+    $leakApps = @($growing | Where-Object { -not $_.Service })
+    $leakSvc = @($growing | Where-Object { $_.Service })
+    $leakAdvice = @()
+    if ($leakApps.Count) { $leakAdvice += (Msg '過幾分鐘再跑一次 scan-memory（可加大 -SampleSeconds）；若持續成長且沒有在做事，存檔後重新啟動該程式並回報給開發者。' 'Run scan-memory again in a few minutes (a larger -SampleSeconds helps); if it keeps growing while idle, save your work, restart the program and report it to its developer.') }
+    if ($leakSvc.Count) { $leakAdvice += (Msg "$(($leakSvc | ForEach-Object Name | Select-Object -Unique) -join $sep) 是 Windows 服務（例如防毒正在掃描），不要自行結束或重新啟動；過一段時間再看，若一直成長，更新 Windows／該軟體或回報廠商。" "$(($leakSvc | ForEach-Object Name | Select-Object -Unique) -join $sep) is a Windows service (for example antivirus scanning); do not end or restart it yourself. Check again later; if it keeps growing, update Windows or that software, or report it to the vendor.") }
+    $leakCaution = @()
+    if ($growing | Where-Object { $_.InUse -or $_.App -match $agentPattern }) { $leakCaution += $inUseNote }
+    if ($leakSvc.Count) { $leakCaution += $serviceNote }
     Add-MemFinding $(if ($fast.Count) { 'warn' } else { 'info' }) 'leak' (Msg "$($growing.Count) 個程序在 $SampleSeconds 秒內持續成長" "$($growing.Count) processes kept growing over $SampleSeconds s") `
         $list ([int64](($g5 | Measure-Object PrivateGrowthBytes -Sum).Sum)) `
         (Msg '三次取樣都在增加。可能是記憶體或 Handle 洩漏，也可能只是正在載入、編譯或處理大量資料；短時間取樣無法斷定。' 'All three samples increased. It may be a memory or handle leak, or just loading, compiling or processing data; a short sample cannot tell them apart.') `
-        (Msg '過幾分鐘再跑一次 scan-memory（可加大 -SampleSeconds）；若持續成長且沒有在做事，存檔後重新啟動該程式並回報給開發者。' 'Run scan-memory again in a few minutes (a larger -SampleSeconds helps); if it keeps growing while idle, save your work, restart the program and report it to its developer.') `
-        $noKill $(if ($growing | Where-Object { $_.App -match $agentPattern -or $_.Command -match $agentPattern -or $_.Command -match $devPattern }) { $inUseNote } else { '' })
+        ($leakAdvice -join ' ') $noKill ($leakCaution -join ' ')
 }
 
 # 核心集區（過大常是驅動程式洩漏）
@@ -582,6 +643,7 @@ $elapsed = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
 
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+    lang = $script:PccLang
     seconds = $elapsed
     timings = $timings
     sampleSeconds = $SampleSeconds
@@ -608,45 +670,73 @@ Save-PccJson $result (Join-Path $SessionDir 'memory.json')
 
 # ---- 文字輸出：結論放前面，控制在約 5000 字內（桌面版只送前 6000 字給模型） ----
 $label = @{ critical = (Msg '嚴重' 'CRITICAL'); warn = (Msg '注意' 'WARN'); info = (Msg '資訊' 'INFO') }
-$lines = New-Object System.Collections.Generic.List[string]
+# 以「區塊」為單位截斷：一個 finding 要嘛完整出現（含「注意」），要嘛只留標題與「注意」，不會切掉一半
+$blocks = New-Object System.Collections.Generic.List[object]
 $cC = @($sorted | Where-Object Severity -eq 'critical').Count; $wC = @($sorted | Where-Object Severity -eq 'warn').Count; $iC = @($sorted | Where-Object Severity -eq 'info').Count
-$lines.Add((Msg "記憶體分析完成（$elapsed 秒，唯讀，沒有結束任何程序）：嚴重 $cC、注意 $wC、資訊 $iC" "Memory analysis done ($elapsed s, read-only, nothing was ended): $cC critical, $wC warnings, $iC info"))
+$header = Msg "記憶體分析完成（$elapsed 秒，唯讀，沒有結束任何程序）：嚴重 $cC、注意 $wC、資訊 $iC" "Memory analysis done ($elapsed s, read-only, nothing was ended): $cC critical, $wC warnings, $iC info"
 $hasCommit = [bool]($sorted | Where-Object Kind -eq 'commit')
 $top3Labels = @($top3 | ForEach-Object Label)
 $seenCaution = @{}
 foreach ($f in $sorted) {
-    $lines.Add(("[{0}] {1}" -f $label[$f.Severity], (Get-PccShort $f.Title 260)))
-    # 已在 commit 結論中給過建議的前三大應用，只補一行組成，節省篇幅
-    if ($f.Kind -eq 'app' -and $hasCommit -and ($top3Labels | Where-Object { $f.Title.StartsWith($_ + (Msg '：' ':')) })) { $lines.Add('  ' + (Get-PccShort $f.Who 220)); continue }
-    if ($f.Why) { $lines.Add((Msg '  原因：' '  Why: ') + (Get-PccShort $f.Why 200)) }
-    if ($f.Advice) { $lines.Add((Msg '  建議：' '  Advice: ') + (Get-PccShort $f.Advice 360)) }
+    $title = "[{0}] {1}" -f $label[$f.Severity], (Get-PccShort $f.Title 260)
+    $cautionLine = $null
     if ($f.Caution) {
-        if ($seenCaution.ContainsKey($f.Caution)) { $lines.Add((Msg '  注意：同上，先確認是誰的、是否有人在用。' '  Caution: as above; confirm whose it is and whether it is in use.')) }
-        else { $seenCaution[$f.Caution] = 1; $lines.Add((Msg '  注意：' '  Caution: ') + (Get-PccShort $f.Caution 160)) }
+        if ($seenCaution.ContainsKey($f.Caution)) { $cautionLine = Msg '  注意：同上，先確認是誰的、是否有人在用。' '  Caution: as above; confirm whose it is and whether it is in use.' }
+        else { $seenCaution[$f.Caution] = 1; $cautionLine = (Msg '  注意：' '  Caution: ') + (Get-PccShort $f.Caution 400) }
     }
+    $full = New-Object System.Collections.Generic.List[string]; $full.Add($title)
+    # 已在 commit 結論中給過建議的前三大應用，只補一行組成，節省篇幅
+    if ($f.Kind -eq 'app' -and $hasCommit -and ($top3Labels | Where-Object { $f.Title.StartsWith($_ + (Msg '：' ':')) })) { $full.Add('  ' + (Get-PccShort $f.Who 220)) }
+    else {
+        if ($f.Why) { $full.Add((Msg '  原因：' '  Why: ') + (Get-PccShort $f.Why 200)) }
+        # commit 結論的建議包含前三大來源各自的做法，不截斷
+        if ($f.Advice) { $full.Add((Msg '  建議：' '  Advice: ') + (Get-PccShort $f.Advice $(if ($f.Kind -eq 'commit') { 1200 } else { 360 }))) }
+    }
+    if ($cautionLine) { $full.Add($cautionLine) }
+    $short = @($title); if ($cautionLine) { $short += $cautionLine }
+    $blocks.Add([pscustomobject]@{ Full = @($full); Short = $short })
 }
+$sysLines = New-Object System.Collections.Generic.List[string]
 $listsTxt = if ($lists.status -eq 'ok') { Msg "Standby $(& $S $lists.standbyBytes)、Modified $(& $S $lists.modifiedBytes)" "Standby $(& $S $lists.standbyBytes), Modified $(& $S $lists.modifiedBytes)" } else { Msg 'Standby／Modified 無法取得' 'Standby/Modified unavailable' }
-$lines.Add((Msg "系統：實體 $(& $S $ramTotal)，可用 $(& $S $ramAvail)；已認可 $commitTxt（$commitPct%）；$listsTxt；壓縮記憶體 $(if ($null -ne $compressedWs) { & $S $compressedWs } else { '—' })；集區 分頁 $(if ($null -ne $pagedPool) { & $S $pagedPool } else { '—' })／非分頁 $(if ($null -ne $nonPagedPool) { & $S $nonPagedPool } else { '—' })" "System: RAM $(& $S $ramTotal), available $(& $S $ramAvail); commit $commitTxt ($commitPct%); $listsTxt; compressed $(if ($null -ne $compressedWs) { & $S $compressedWs } else { '-' }); pools paged $(if ($null -ne $pagedPool) { & $S $pagedPool } else { '-' }) / non-paged $(if ($null -ne $nonPagedPool) { & $S $nonPagedPool } else { '-' })"))
-foreach ($pf in $pageFiles) { $lines.Add((Msg "分頁檔 $($pf.Path)：配置 $(& $S $pf.AllocatedBytes)，使用中 $(& $S $pf.CurrentUsageBytes)，尖峰 $(& $S $pf.PeakUsageBytes)，$(if ($pf.SystemManaged) { '系統管理' } else { '自訂大小' })" "Page file $($pf.Path): allocated $(& $S $pf.AllocatedBytes), in use $(& $S $pf.CurrentUsageBytes), peak $(& $S $pf.PeakUsageBytes), $(if ($pf.SystemManaged) { 'system managed' } else { 'custom size' })")) }
-$lines.Add((Msg "應用程式（依 Private Bytes，子程序已歸到根應用）：" "Applications (by Private Bytes, child processes grouped under their root app):"))
+$sysLines.Add((Msg "系統：實體 $(& $S $ramTotal)，可用 $(& $S $ramAvail)；已認可 $commitTxt（$commitPct%）；$listsTxt；壓縮記憶體 $(if ($null -ne $compressedWs) { & $S $compressedWs } else { '—' })；集區 分頁 $(if ($null -ne $pagedPool) { & $S $pagedPool } else { '—' })／非分頁 $(if ($null -ne $nonPagedPool) { & $S $nonPagedPool } else { '—' })" "System: RAM $(& $S $ramTotal), available $(& $S $ramAvail); commit $commitTxt ($commitPct%); $listsTxt; compressed $(if ($null -ne $compressedWs) { & $S $compressedWs } else { '-' }); pools paged $(if ($null -ne $pagedPool) { & $S $pagedPool } else { '-' }) / non-paged $(if ($null -ne $nonPagedPool) { & $S $nonPagedPool } else { '-' })"))
+foreach ($pf in $pageFiles) { $sysLines.Add((Msg "分頁檔 $($pf.Path)：配置 $(& $S $pf.AllocatedBytes)，使用中 $(& $S $pf.CurrentUsageBytes)，尖峰 $(& $S $pf.PeakUsageBytes)，$(if ($pf.SystemManaged) { '系統管理' } else { '自訂大小' })" "Page file $($pf.Path): allocated $(& $S $pf.AllocatedBytes), in use $(& $S $pf.CurrentUsageBytes), peak $(& $S $pf.PeakUsageBytes), $(if ($pf.SystemManaged) { 'system managed' } else { 'custom size' })")) }
+$blocks.Add([pscustomobject]@{ Full = @($sysLines); Short = @() })
+$appLines = New-Object System.Collections.Generic.List[string]
+$appLines.Add((Msg "應用程式（依 Private Bytes，子程序已歸到根應用）：" "Applications (by Private Bytes, child processes grouped under their root app):"))
 foreach ($a in ($userApps | Select-Object -First 8)) {
     $flag = @(); if ($a.Agent) { $flag += 'agent' }; if ($a.DevServer) { $flag += 'dev' }; if ($a.Service) { $flag += 'service' }
-    $lines.Add(("  {0}  x{1}  Private {2}  WS {3}  Handles {4}{5}" -f (Get-PccShort $a.Label 40), $a.Processes, (& $S $a.PrivateBytes), (& $S $a.WorkingSetBytes), $a.Handles, $(if ($flag.Count) { "  [$($flag -join ',')]" } else { '' })))
+    $appLines.Add(("  {0}  x{1}  Private {2}  WS {3}  Handles {4}{5}" -f (Get-PccShort $a.Label 40), $a.Processes, (& $S $a.PrivateBytes), (& $S $a.WorkingSetBytes), $a.Handles, $(if ($flag.Count) { "  [$($flag -join ',')]" } else { '' })))
 }
+$blocks.Add([pscustomobject]@{ Full = @($appLines); Short = @() })
 if ($orphans.Count) {
-    $lines.Add((Msg "父程序已結束的程序（前 6 個）：" "Processes whose parent exited (top 6):"))
-    foreach ($o in ($orphans | Select-Object -First 6)) { $lines.Add(("  {0} PID {1}  {2}  {3}  {4}" -f $o.Name, $o.Pid, $o.Start, (& $S $o.SubtreePrivateBytes), $(if ($o.LikelyTool) { $o.LikelyTool } else { Msg '來源不明' 'source unknown' }))) }
+    $oLines = New-Object System.Collections.Generic.List[string]
+    $oLines.Add((Msg "父程序已結束的程序（前 6 個）：" "Processes whose parent exited (top 6):"))
+    foreach ($o in ($orphans | Select-Object -First 6)) { $oLines.Add(("  {0} PID {1}  {2}  {3}  {4}" -f $o.Name, $o.Pid, $o.Start, (& $S $o.SubtreePrivateBytes), $(if ($o.LikelyTool) { $o.LikelyTool } else { Msg '來源不明' 'source unknown' }))) }
+    $blocks.Add([pscustomobject]@{ Full = @($oLines); Short = @() })
 }
 if ($growing.Count) {
-    $lines.Add((Msg '持續成長的程序：' 'Growing processes:'))
-    foreach ($g in ($growing | Select-Object -First 5)) { $lines.Add(("  {0} PID {1}  Private {2} (+{3} MB/min)  Handles {4} (+{5}/min)" -f $g.Name, $g.Pid, (& $S $g.PrivateBytes), $g.PrivateMBPerMin, $g.Handles, $g.HandlesPerMin)) }
-} elseif ($SampleSeconds -le 0) { $lines.Add((Msg '沒有做洩漏取樣（-SampleSeconds 0）。' 'Leak sampling skipped (-SampleSeconds 0).')) }
-$lines.Add((Msg "完整資料：$(Join-Path $SessionDir 'memory.json')" "Full data: $(Join-Path $SessionDir 'memory.json')"))
-$limit = 4900; $used = 0; $outLines = New-Object System.Collections.Generic.List[string]
-foreach ($l in $lines) {
-    if ($used + $l.Length + 1 -gt $limit) { $outLines.Add((Msg '…（其餘內容見 memory.json）' '... (see memory.json for the rest)')); break }
-    $outLines.Add($l); $used += $l.Length + 1
+    $gLines = New-Object System.Collections.Generic.List[string]
+    $gLines.Add((Msg '持續成長的程序：' 'Growing processes:'))
+    foreach ($g in ($growing | Select-Object -First 5)) { $gLines.Add(("  {0} PID {1}  Private {2} (+{3} MB/min)  Handles {4} (+{5}/min)" -f $g.Name, $g.Pid, (& $S $g.PrivateBytes), $g.PrivateMBPerMin, $g.Handles, $g.HandlesPerMin)) }
+    $blocks.Add([pscustomobject]@{ Full = @($gLines); Short = @() })
+} elseif ($SampleSeconds -le 0) { $blocks.Add([pscustomobject]@{ Full = @((Msg '沒有做洩漏取樣（-SampleSeconds 0）。' 'Leak sampling skipped (-SampleSeconds 0).')); Short = @() }) }
+$footer = Msg "完整資料：$(Hide-PccUser (Join-Path $SessionDir 'memory.json'))" "Full data: $(Hide-PccUser (Join-Path $SessionDir 'memory.json'))"
+$more = Msg '…（其餘內容見 memory.json）' '... (see memory.json for the rest)'
+$limit = 4900
+$used = $header.Length + 1 + $footer.Length + 1 + $more.Length + 1
+$outLines = New-Object System.Collections.Generic.List[string]; $outLines.Add($header)
+$cut = $false
+foreach ($b in $blocks) {
+    $placed = $false
+    foreach ($cand in @(, $b.Full) + @(, $b.Short)) {
+        if (-not $cand.Count) { continue }
+        $len = 0; foreach ($l in $cand) { $len += $l.Length + 1 }
+        if ($used + $len -le $limit) { foreach ($l in $cand) { $outLines.Add($l) }; $used += $len; $placed = $true; break }
+    }
+    if (-not $placed) { $cut = $true; break }
 }
+if ($cut) { $outLines.Add($more) }
+$outLines.Add($footer)
 $outLines
 # 逾時的查詢仍在背景執行，Dispose 會等它結束；只在已完成時釋放
 if ($lists.status -ne 'timeout') { try { $counterPs.Dispose() } catch { } }

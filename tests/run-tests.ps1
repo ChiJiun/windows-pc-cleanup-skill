@@ -407,17 +407,36 @@ try {
     # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）
     $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 10; `$j++) { [void]`$l.Add((New-Object System.Threading.ManualResetEvent `$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
     $orphanPidFile = Join-Path $work 'orphan-pid.txt'
-    $parentCmd = "`$c = Start-Process -FilePath '$ps' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120 # $marker-orphan' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$orphanPidFile', [string]`$c.Id)"
+    # 孤兒程序的命令列放進各種寫法的使用者資料夾與假的 token，驗證 memory.json 會遮蔽
+    $up = $env:USERPROFILE
+    $upSlash = $up -replace '\\', '/'
+    $upMsys = '/' + $up.Substring(0, 1).ToLower() + ($up.Substring(2) -replace '\\', '/')
+    $upShort = try { (New-Object -ComObject Scripting.FileSystemObject).GetFolder($up).ShortPath } catch { $up }
+    $fakeSecret = 'pccsecret' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    $orphanCmd = "Start-Sleep 120 # $upSlash/pa $upMsys/pb $upShort\pc --token=$fakeSecret $marker-orphan"
+    $parentCmd = "`$c = Start-Process -FilePath '$ps' -ArgumentList '-NoProfile', '-Command', '$orphanCmd' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$orphanPidFile', [string]`$c.Id)"
+    # 假的 cargo.exe（只會等待 120 秒的小程式）在父程序結束後自成根應用，驗證開發工具也會附「可能有人在用」
+    $csc = @("$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $fakeCargo = $null; $cargoPidFile = Join-Path $work 'cargo-pid.txt'; $cargoPid = $null
+    if ($csc) {
+        $fakeDir = Join-Path $work 'fake-tool'; New-Item -ItemType Directory -Path $fakeDir | Out-Null
+        $src = Join-Path $fakeDir 'cargo.cs'
+        [IO.File]::WriteAllText($src, 'class P { static void Main() { System.Threading.Thread.Sleep(120000); } }')
+        & $csc /nologo /target:exe "/out:$(Join-Path $fakeDir 'cargo.exe')" $src | Out-Null
+        if (Test-Path (Join-Path $fakeDir 'cargo.exe')) { $fakeCargo = Join-Path $fakeDir 'cargo.exe' }
+    }
+    if ($fakeCargo) { $parentCmd += "; `$k = Start-Process -FilePath '$fakeCargo' -ArgumentList '$marker-cargo' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$cargoPidFile', [string]`$k.Id)" }
     $leakProc = $null; $orphanPid = $null
     try {
         $leakProc = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', $leakCmd -WindowStyle Hidden -PassThru
         $parentProc = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', $parentCmd -WindowStyle Hidden -PassThru
         $parentProc.WaitForExit(30000) | Out-Null
         if (Test-Path $orphanPidFile) { $orphanPid = [int]([IO.File]::ReadAllText($orphanPidFile).Trim()) }
+        if (Test-Path $cargoPidFile) { $cargoPid = [int]([IO.File]::ReadAllText($cargoPidFile).Trim()) }
         Assert ($parentProc.HasExited -and $orphanPid) "測試用的父程序已結束、孤兒子程序已建立（PID $orphanPid）"
         Start-Sleep -Milliseconds 1500
         $memSession = Join-Path $work 'mem-session'
-        $memOut = Run 'scan-memory.ps1' @('-SessionDir', $memSession, '-SampleSeconds', '6')
+        $memOut = Run 'scan-memory.ps1' @('-SessionDir', $memSession, '-SampleSeconds', '6', '-Top', '1000')
         $mj = Read-PccJson (Join-Path $memSession 'memory.json')
         Assert ($null -ne $mj -and $mj.system.commitLimitBytes -gt 0 -and $mj.system.ramTotalBytes -gt 0) 'memory.json 有系統層數據'
         Assert ($memOut.Length -le 5000) "文字輸出在 5000 字內（$($memOut.Length)）"
@@ -433,8 +452,30 @@ try {
         Assert ($null -ne $mj.wsl -and $null -ne $mj.wsl.wslconfig) '有 WSL 區段'
         $memJsonText = [IO.File]::ReadAllText((Join-Path $memSession 'memory.json'))
         Assert (-not $env:USERPROFILE -or $memJsonText.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -lt 0) 'memory.json 中的使用者資料夾已換成 %USERPROFILE%'
+        # 任何寫法（C:\Users\名稱、C:/Users/名稱、/c/Users/名稱、8.3 短檔名）都不能留下使用者名稱
+        $userRe = '(?i)(Users[\\/]+' + [regex]::Escape($env:USERNAME) + '|' + [regex]::Escape($upShort) + ')(?![^\\/"''\s;,)\]}])'
+        Assert (-not [regex]::IsMatch($memJsonText, $userRe) -and -not [regex]::IsMatch($memOut, $userRe)) 'memory.json 與文字輸出沒有任何寫法的使用者名稱'
+        Assert ($memJsonText -notmatch [regex]::Escape($fakeSecret)) 'memory.json 不含命令列中的 token 值'
+        Assert ($orphanRow.Count -eq 1 -and $orphanRow[0].Command -match '%USERPROFILE%/pa' -and $orphanRow[0].Command -match '%USERPROFILE%/pb' -and $orphanRow[0].Command -match '--token=\*\*\*') "孤兒命令列的斜線與 /c/ 形式路徑、token 都已遮蔽（$($orphanRow[0].Command)）"
+        if ($fakeCargo) {
+            Assert ($cargoPid -and @($mj.orphans | Where-Object { $_.Pid -eq $cargoPid }).Count -eq 1) "假的 cargo.exe 父程序已結束（PID $cargoPid）"
+            $cargoApp = @($mj.apps | Where-Object { $_.RootName -eq 'cargo.exe' })
+            Assert ($cargoApp.Count -ge 1 -and $cargoApp[0].DevServer -and $cargoApp[0].Caution) 'cargo.exe 自成根應用時標為開發工具並附「可能有人在用」'
+        } else { Write-Host '  SKIP  找不到 csc.exe，略過 cargo.exe 根程序測試' }
+        # 文字輸出以 finding 為單位截斷：列出的 finding 若有 Caution，「注意」那行一定在
+        $outLinesArr = @($memOut -split "`r?`n")
+        $missing = @(foreach ($f in @($mj.findings | Where-Object Caution)) {
+            $ti = [Array]::FindIndex($outLinesArr, [Predicate[string]] { param($l) $l -match '^\[' -and $l.Contains(($f.Title -replace '\s+', ' ').Substring(0, [math]::Min(30, $f.Title.Length))) })
+            if ($ti -lt 0) { continue }
+            $j = $ti + 1; $ok = $false
+            while ($j -lt $outLinesArr.Count -and $outLinesArr[$j] -match '^  ') { if ($outLinesArr[$j] -match '^  注意：') { $ok = $true }; $j++ }
+            if (-not $ok) { $f.Title }
+        })
+        Assert ($missing.Count -eq 0) "每個列出的結論都保留「注意」（$($missing -join ' | ')）"
+        Assert ($mj.lang -eq 'zh-TW') 'memory.json 記錄語言'
         $memEn = Run 'scan-memory.ps1' @('-SessionDir', $memSession, '-SampleSeconds', '0', '-Lang', 'en')
         Assert ($memEn -match '^Memory analysis done' -and $memEn -notmatch '[一-鿿]') '英文輸出沒有中文'
+        Assert (-not [regex]::IsMatch($memEn, $userRe)) '英文文字輸出沒有使用者名稱'
         # health-check 會沿用 30 分鐘內的 memory.json，並把記憶體結論併入
         Run 'health-check.ps1' @('-SessionDir', $memSession, '-CpuSamples', '1', '-EventDays', '1') | Out-Null
         $hm = Read-PccJson (Join-Path $memSession 'health.json')
@@ -445,7 +486,8 @@ try {
         Assert ($mh -match '記憶體分析' -and $mh -match '父程序已結束的程序') '報告呈現記憶體分析與孤兒程序'
     } finally {
         # 只結束這個測試自己建立的程序，並再次以命令列中的標記確認
-        foreach ($tp in @($(if ($leakProc) { $leakProc.Id }), $orphanPid)) {
+        if (-not $cargoPid -and (Test-Path $cargoPidFile)) { $cargoPid = [int]([IO.File]::ReadAllText($cargoPidFile).Trim()) }
+        foreach ($tp in @($(if ($leakProc) { $leakProc.Id }), $orphanPid, $cargoPid)) {
             if (-not $tp) { continue }
             $cp = Get-CimInstance Win32_Process -Filter "ProcessId=$tp" -ErrorAction SilentlyContinue
             if ($cp -and "$($cp.CommandLine)" -like "*$marker*") { Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue }

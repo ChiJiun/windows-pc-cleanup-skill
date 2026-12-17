@@ -178,7 +178,7 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 
 - PowerShell 5.1 strips the double quotes inside `--json '...'` when it starts a program. Use `--json-file` or `--arg` instead.
 - Piping text into a program uses `$OutputEncoding`, which is US-ASCII in 5.1, so non-ASCII characters (for example Chinese folder names) become `?`. Prefer `--json-file` (read as UTF-8) or `--arg`, or set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first.
-- PowerShell decodes a program's output with `[Console]::OutputEncoding`. The tool writes UTF-8, so set `[Console]::OutputEncoding = [Text.Encoding]::UTF8` before capturing it (for example `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`), or non-ASCII text is garbled.
+- PowerShell decodes a program's output with `[Console]::OutputEncoding`. The tool writes UTF-8, so when the console code page is not UTF-8, set `[Console]::OutputEncoding = [Text.Encoding]::UTF8` before capturing it (for example `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`), or non-ASCII text is garbled.
 
 **`pc-cleanup.exe --cli`.** The desktop app accepts the same commands after `--cli` (it must be the first argument). Its release build is a Windows GUI program, so **PowerShell does not wait for it and drops its exit code** when you run it directly or assign its output (`$o = pc-cleanup.exe --cli ...` returns at once with an empty `$o`). Output and exit codes are only reliable when the output is piped (`pc-cleanup.exe --cli list-tools | Out-String`), when you use `Start-Process -Wait -RedirectStandardOutput`, or from programs that start it with redirected output. Agents should use `pc-cleanup-cli.exe`.
 

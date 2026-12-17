@@ -178,7 +178,7 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 
 - PowerShell 5.1 啟動程式時會吃掉 `--json '...'` 裡的雙引號，請改用 `--json-file` 或 `--arg`。
 - 用管線把文字傳給程式時會用 `$OutputEncoding` 編碼，5.1 預設是 US-ASCII，非 ASCII 字元（例如中文資料夾名稱）會變成 `?`。請優先用 `--json-file`（以 UTF-8 讀取）或 `--arg`，或先設定 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`。
-- PowerShell 用 `[Console]::OutputEncoding` 解讀程式的輸出。這個工具輸出 UTF-8，擷取輸出前（例如 `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`）請先設定 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否則中文會變成亂碼。
+- PowerShell 用 `[Console]::OutputEncoding` 解讀程式的輸出。這個工具輸出 UTF-8；主控台字碼頁不是 UTF-8 時，擷取輸出前（例如 `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`）請先設定 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否則中文會變成亂碼。
 
 **`pc-cleanup.exe --cli`。** 桌面版也接受 `--cli` 之後的同一套指令（`--cli` 必須是第一個參數）。它的 release 版是 Windows 視窗程式，所以**直接執行或把輸出指派給變數時，PowerShell 不會等它結束，也拿不到結束代碼**（`$o = pc-cleanup.exe --cli ...` 會立刻返回，`$o` 是空的）。只有把輸出接到管線（`pc-cleanup.exe --cli list-tools | Out-String`）、用 `Start-Process -Wait -RedirectStandardOutput`，或由以導向輸出方式啟動它的程式呼叫時，輸出與結束代碼才可靠。agent 請改用 `pc-cleanup-cli.exe`。
 

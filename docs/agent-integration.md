@@ -8,9 +8,9 @@ There are three ways for an agent to use this tool. Pick the first one your agen
 |---|---|---|
 | **Skill** (PowerShell scripts + instructions) | Claude Code | This repo, installed as a plugin |
 | **MCP server** (`pc-cleanup.exe --mcp`) | Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, VS Code / GitHub Copilot, any stdio MCP client | The desktop app (`pc-cleanup.exe`) |
-| **Command line** (`pc-cleanup.exe --cli`) or the PowerShell scripts | Agents without MCP that can run shell commands | The desktop app, or this repo |
+| **Command line** (`pc-cleanup-cli.exe`) or the PowerShell scripts | Agents without MCP that can run shell commands | `pc-cleanup-cli.exe` from the release, or this repo |
 
-In every route, **anything that changes the computer shows a Windows confirmation dialog on this PC**. The agent can only ask; a person has to click OK. See [Safety](#safety).
+With MCP and the command line, **anything that changes the computer shows a Windows confirmation dialog on this PC**, and a person has to click OK (calling the PowerShell scripts directly has no dialog). See [Safety](#safety) for what the dialog does and does not protect against.
 
 In the examples below, replace `C:\path\to\pc-cleanup.exe` with the real path. The desktop app shows it under **Settings → MCP**, together with a ready-to-paste JSON snippet.
 
@@ -37,7 +37,7 @@ Source: <https://code.claude.com/docs/en/plugin-marketplaces>, <https://code.cla
 claude mcp add --transport stdio --scope user windows-pc-cleanup -- "C:\path\to\pc-cleanup.exe" --mcp
 ```
 
-Everything after `--` is passed to the server unchanged, so `--mcp` reaches `pc-cleanup.exe`. `--scope` is `local` (default, this project only), `project` (written to `.mcp.json` in the project), or `user` (all projects). Check it with `claude mcp list`.
+Everything after `--` is passed to the server unchanged, so `--mcp` reaches `pc-cleanup.exe`. `--scope` is `local` (default, this project only), `project` (written to `.mcp.json` in the project), or `user` (all projects). Both `local` and `user` entries are stored in `~/.claude.json`. Check it with `claude mcp list`.
 
 For a project-scoped `.mcp.json`:
 
@@ -91,7 +91,7 @@ tool_timeout_sec = 900
 
 Single quotes make a TOML literal string, so backslashes need no escaping. Or from a shell: `codex mcp add windows-pc-cleanup -- "C:\path\to\pc-cleanup.exe" --mcp`, then add `tool_timeout_sec` to the generated table.
 
-Source: <https://developers.openai.com/codex/mcp> (redirects to the current Codex MCP page)
+Source: <https://learn.chatgpt.com/docs/extend/mcp?surface=cli> (the old address `developers.openai.com/codex/mcp` redirects here; checked 2026-12)
 
 ## Cursor
 
@@ -109,7 +109,7 @@ Create `.cursor/mcp.json` in a project, or `~/.cursor/mcp.json` for every projec
 }
 ```
 
-Source: <https://cursor.com/docs/context/mcp>
+Source: <https://docs.grok.com/build/agents-window/mcp> (Cursor's documentation; `cursor.com/docs/mcp` currently redirects there; checked 2026-12)
 
 ## VS Code / GitHub Copilot
 
@@ -141,47 +141,54 @@ Any client that can launch a **stdio** MCP server works:
 
 Protocol details for client authors:
 
-- Protocol versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 (initialize handshake). An unsupported version gets the newest one in reply. Requests other than `initialize` and `ping` before `initialize` are refused. A `server/discover` probe from a newer client gets `-32601`, which tells it to fall back to `initialize`.
-- Tools come from the same list as the desktop app, so new tools appear automatically. Tools that can change the computer (they take `apply`) are marked with `destructiveHint: true`.
+- Protocol versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 (initialize handshake). An unsupported version gets the newest one in reply. Requests other than `initialize` and `ping` before `initialize` are refused with `-32600`. A `server/discover` probe from a newer client always gets `-32601` (method not found), before or after `initialize`, which tells it to fall back to `initialize`. A request `id` must be a string or a number; `null` is refused with `-32600`.
+- Tools come from the same list as the desktop app, so new tools appear automatically. Tools that can change the computer (they take `apply`) are marked `readOnlyHint: false, destructiveHint: true`; the others are marked `readOnlyHint: true` (they only read, or write into this app's own session folder).
 - Tool calls run in the background; `ping` and `notifications/cancelled` are still handled while a tool runs. A cancelled call gets no reply, but a PowerShell step that has already started runs to completion.
 - If the call carries `_meta.progressToken`, the server sends `notifications/progress` every 10 seconds while the tool runs. **Allow long timeouts**: `scan_large_items` and `scan_installed_apps` can take several minutes, and `health_check` from 30 seconds to a few minutes.
+- The `[data]` part of a result is cut at 20,000 characters, with a `[data truncated ...]` note; the full result stays in the session folder.
 - stdout carries only newline-delimited JSON-RPC messages.
 
 ## Agents without MCP
 
-### `pc-cleanup.exe --cli`
+### `pc-cleanup-cli.exe` (command line)
 
-The command line mode uses the same tools as MCP and prints one JSON object to stdout. It never opens the app window.
+`pc-cleanup-cli.exe` is a console program that uses the same tools as MCP and prints one JSON object to stdout. It never opens the app window. Download `windows-pc-cleanup-<version>-cli-x64.exe` from the release and rename it, or build it with `cargo build --release --bin pc-cleanup-cli` in `app/src-tauri`.
 
 ```powershell
 # List tools with their input schemas; "mutating": true means the tool can change the computer
-pc-cleanup.exe --cli list-tools --lang en
+pc-cleanup-cli.exe list-tools --lang en
 
 # Read-only tools run right away
-pc-cleanup.exe --cli scan_overview --arg top=5
+pc-cleanup-cli.exe scan_overview --arg top=5
 
-# Arguments as JSON: from stdin (works in every shell), from a file, or inline
-'{"minSizeMB":500}' | pc-cleanup.exe --cli scan_large_items --json -
-pc-cleanup.exe --cli scan_large_items --json-file args.json
-pc-cleanup.exe --cli scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.3+, cmd, Bash
+# Arguments as JSON: from a file, inline, or from stdin
+pc-cleanup-cli.exe scan_large_items --json-file args.json
+pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.3+, cmd, Bash
+'{"minSizeMB":500}' | pc-cleanup-cli.exe scan_large_items --json -
 ```
 
 - `--arg key=value` sets one argument; the value is read as JSON when it parses (`true`, `5`, `["D:\\"]`), otherwise as a string (handy for Windows paths). `--arg` overrides the same key from `--json`.
-- Windows PowerShell 5.1 strips the double quotes inside `--json '...'` when it starts a program, so use `--json -` with a pipe, `--json-file`, or `--arg` there.
-- Each run is a separate process. Tools that work inside a session (everything except `start_session`, `measure_free` and `organize_undo`) start a new session unless you pass `--session <sessionDir>` (from an earlier result) or `--session latest`. For example, `clear_folder` only accepts folders listed by `scan_cleanup_targets` **in the same session**.
-- Output: `{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`, or `{"ok": false, "error", "usage"}` for usage errors.
+- Output: `{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`, or `{"ok": false, "error", "usage"}` for usage errors. `data` is never truncated, so large scans can print a lot.
 - Exit codes: `0` success, `1` the tool failed, `2` bad arguments, `3` the user clicked Cancel in the confirmation dialog.
-- Tools that change the computer still show the confirmation dialog. There is no flag to skip it, and the command waits until someone answers.
+- Tools that change the computer still show the confirmation dialog. There is no flag to skip it, and `pc-cleanup-cli.exe` does not exit until someone answers.
 
-The release build is a Windows GUI program. When an agent runs it with redirected output (the normal case) everything works. When you type it in an interactive terminal, the shell may not wait for it; pipe the output, for example `pc-cleanup.exe --cli list-tools | Out-String` in PowerShell or `... | more` in cmd.
+**Sessions.** Each run is a separate process. Tools that work inside a session (everything except `start_session`, `measure_free` and `organize_undo`) **create a new session folder under `%USERPROFILE%\PCCleanup` on every run** unless you pass `--session <sessionDir>` (the `sessionDir` of an earlier result) or `--session latest`. `clear_folder` / `clean_old_files` only accept folders listed by `scan_cleanup_targets` **in the same session**, so pass the same `--session` to both. `--session latest` picks the newest session folder, which may be one the desktop app left behind; prefer the explicit path.
+
+**Calling it from Windows PowerShell 5.1.** These are PowerShell behaviors, not bugs in the tool:
+
+- PowerShell 5.1 strips the double quotes inside `--json '...'` when it starts a program. Use `--json-file` or `--arg` instead.
+- Piping text into a program uses `$OutputEncoding`, which is US-ASCII in 5.1, so non-ASCII characters (for example Chinese folder names) become `?`. Prefer `--json-file` (read as UTF-8) or `--arg`, or set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first.
+- PowerShell decodes a program's output with `[Console]::OutputEncoding`. The tool writes UTF-8, so set `[Console]::OutputEncoding = [Text.Encoding]::UTF8` before capturing it (for example `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`), or non-ASCII text is garbled.
+
+**`pc-cleanup.exe --cli`.** The desktop app accepts the same commands after `--cli` (it must be the first argument). Its release build is a Windows GUI program, so **PowerShell does not wait for it and drops its exit code** when you run it directly or assign its output (`$o = pc-cleanup.exe --cli ...` returns at once with an empty `$o`). Output and exit codes are only reliable when the output is piped (`pc-cleanup.exe --cli list-tools | Out-String`), when you use `Start-Process -Wait -RedirectStandardOutput`, or from programs that start it with redirected output. Agents should use `pc-cleanup-cli.exe`.
 
 ### PowerShell scripts directly
 
-Agents that can run PowerShell can also call the skill's scripts in `skills/windows-pc-cleanup/scripts/` directly, following [SKILL.md](../skills/windows-pc-cleanup/SKILL.md). Scripts that change files take `-Apply` and do a dry run without it. **This route has no confirmation dialog**; the skill's rule to ask before every change is enforced only by the agent following SKILL.md. Prefer `--cli` or MCP when you want the dialog.
+Agents that can run PowerShell can also call the skill's scripts in `skills/windows-pc-cleanup/scripts/` directly, following [SKILL.md](../skills/windows-pc-cleanup/SKILL.md). Scripts that change files take `-Apply` and do a dry run without it. **This route has no confirmation dialog**; the skill's rule to ask before every change is enforced only by the agent following SKILL.md. Prefer `pc-cleanup-cli.exe` or MCP when you want the dialog.
 
 ## Safety
 
-- **Confirmation dialog:** every call with `apply: true` (in MCP, CLI and the desktop app) shows a Windows dialog with the exact folder or plan. Cancel is the default button. The dialog says whether the request came from an MCP client or the command line. Agents cannot click it for you.
+- **Confirmation dialog:** every call with `apply: true` (in MCP, CLI and the desktop app) shows a Windows dialog with the exact folder or plan. Cancel is the default button. The dialog says whether the request came from an MCP client or the command line. The dialog guards against a model misjudging what to clean; it is **not** a defense against an agent that can run arbitrary commands on this PC, since such an agent could also delete files or drive the screen without this tool.
 - **Scope checks** are enforced in the app, not by the agent: `clear_folder` / `clean_old_files` only accept folders from `scan_cleanup_targets`; organize plans and logs must be inside the session folder.
 - **No redaction in MCP or CLI mode.** The desktop app's chat can mask user names, paths, the computer name and email addresses before sending to a cloud model. That only applies to the built-in chat. **In MCP and CLI mode, tool results (local paths, file names, program lists) are passed unchanged to the MCP client or calling program**, and from there to whatever model it uses. Choose an agent and model you trust with that data.
 - Reports and logs contain local paths and file names. Review them before sharing.

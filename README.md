@@ -36,7 +36,7 @@ Copy the whole `skills/windows-pc-cleanup` folder into `%USERPROFILE%\.claude\sk
 
 ### Other AI agents (MCP / command line)
 
-The desktop app's `pc-cleanup.exe` also works as an MCP server (`pc-cleanup.exe --mcp`) for Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, VS Code / GitHub Copilot and other MCP clients, and as a JSON command line (`pc-cleanup.exe --cli`) for agents without MCP. Setup for each agent, timeouts and the safety notes are in [docs/agent-integration.md](docs/agent-integration.md).
+The desktop app's `pc-cleanup.exe` also works as an MCP server (`pc-cleanup.exe --mcp`) for Claude Desktop, Claude Code, OpenAI Codex CLI, Cursor, VS Code / GitHub Copilot and other MCP clients, and as a console command line (`pc-cleanup-cli.exe`) for agents without MCP. Setup for each agent, timeouts and the safety notes are in [docs/agent-integration.md](docs/agent-integration.md).
 
 Changes always need a click on a Windows confirmation dialog. Tool results in MCP and CLI mode are **not** redacted: local paths and file names go to the MCP client unchanged.
 

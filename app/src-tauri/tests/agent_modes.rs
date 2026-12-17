@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup");
+const CLI_EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup-cli");
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 工作階段根資料夾指到暫存路徑（這裡用到的工具都不建立工作階段，資料夾不必存在）
@@ -148,8 +149,18 @@ fn mcp_negotiates_unsupported_protocol_version() {
     m.close();
 }
 
+/// 主控台版 pc-cleanup-cli.exe（不需要 --cli）
 fn cli(args: &[&str]) -> (Value, i32) {
-    let out = Command::new(EXE).arg("--cli").args(args).args(["--lang", "en"]).env("PCC_SESSIONS_ROOT", temp_sessions()).stdin(Stdio::null()).output().unwrap();
+    run_json(Command::new(CLI_EXE).args(args))
+}
+
+/// 桌面版 pc-cleanup.exe --cli
+fn gui_cli(args: &[&str]) -> (Value, i32) {
+    run_json(Command::new(EXE).arg("--cli").args(args))
+}
+
+fn run_json(cmd: &mut Command) -> (Value, i32) {
+    let out = cmd.args(["--lang", "en"]).env("PCC_SESSIONS_ROOT", temp_sessions()).stdin(Stdio::null()).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("CLI stdout is not JSON ({e}): {text}"));
     (v, out.status.code().unwrap())
@@ -179,4 +190,31 @@ fn cli_lists_the_same_tools_as_mcp_and_runs_read_only_tools() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["ok"], true);
     assert_eq!(v["tool"], "measure_free");
+}
+
+#[test]
+fn both_cli_entry_points_agree_and_misplaced_cli_flag_is_an_error() {
+    let (a, code_a) = cli(&["list-tools"]);
+    let (b, code_b) = gui_cli(&["list-tools"]);
+    assert_eq!((code_a, code_b), (0, 0));
+    assert_eq!(a["tools"], b["tools"]);
+    // pc-cleanup-cli.exe 也接受開頭多一個 --cli
+    let (_, code) = run_json(Command::new(CLI_EXE).args(["--cli", "list-tools"]).stdin(Stdio::null()));
+    assert_eq!(code, 0);
+    // --cli 不是第一個參數：不能開啟桌面版，要回參數錯誤
+    let out = Command::new(EXE).args(["--lang", "en", "--cli", "list-tools"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+}
+
+/// pc-cleanup-cli.exe 必須是主控台程式（PE subsystem = 3），shell 才會等它結束並取得結束代碼
+#[test]
+fn cli_executable_is_a_console_program() {
+    let b = std::fs::read(CLI_EXE).unwrap();
+    let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&b[pe..pe + 4], b"PE\0\0");
+    // optional header 從 pe+24 開始，Subsystem 欄位在 optional header 的第 68 個位元組（PE32 與 PE32+ 相同）
+    let subsystem = u16::from_le_bytes(b[pe + 24 + 68..pe + 24 + 70].try_into().unwrap());
+    assert_eq!(subsystem, 3, "IMAGE_SUBSYSTEM_WINDOWS_CUI");
 }

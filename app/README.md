@@ -7,7 +7,7 @@ A Windows desktop app (Tauri 2 + React) built on the same PowerShell scripts as 
 - **Works without AI**: the Cleanup wizard runs scan → select → confirm → clean → report on its own.
 - **Bring your own model**: the AI assistant tab talks to Anthropic Claude, OpenAI, Google Gemini, xAI Grok, Ollama, LM Studio, or any OpenAI-compatible endpoint. API keys are stored in Windows Credential Manager, never in a file.
 - **MCP server**: `pc-cleanup.exe --mcp` exposes the same tools over stdio to MCP clients such as Claude Desktop, Claude Code, Cursor, LM Studio, and Gemini CLI. Settings → MCP shows a config snippet to paste.
-- **Command line**: `pc-cleanup.exe --cli list-tools` / `pc-cleanup.exe --cli <tool> --json -` runs the same tools without a window and prints JSON, for agents without MCP. Setup for each agent: [docs/agent-integration.md](../docs/agent-integration.md).
+- **Command line**: `pc-cleanup-cli.exe list-tools` / `pc-cleanup-cli.exe <tool> --json-file args.json` (a console program built from the same crate) runs the same tools without a window and prints JSON, for agents without MCP. `pc-cleanup.exe --cli ...` also works, but PowerShell does not wait for the GUI build or keep its exit code. Setup for each agent: [docs/agent-integration.md](../docs/agent-integration.md).
 - **One-click connect** (Settings): *Sign in with OpenRouter* (browser sign-in, OAuth PKCE; one account covers Claude, GPT, Gemini and Grok, billed to your OpenRouter credits), *Add to Claude Desktop* (writes the MCP entry into `claude_desktop_config.json` after a confirmation dialog and a backup, so you can use your own Claude subscription there), and *Detect local models* (Ollama, LM Studio). Claude Pro/Max subscriptions cannot be used directly by third-party apps; Anthropic's terms only allow that inside Anthropic's own apps, which is why the Claude Desktop route exists.
 
 ## Safety model
@@ -34,7 +34,7 @@ cd src-tauri && cargo test
 
 ## Release
 
-Push a tag such as `app-v0.1.0`. `.github/workflows/release-app.yml` builds the portable exe and the installer, writes `SHA256SUMS.txt`, and creates a **draft** release for a maintainer to review and publish.
+Push a tag such as `app-v0.1.0`. `.github/workflows/release-app.yml` builds the portable exe, the console CLI (`pc-cleanup-cli.exe`) and the installer, writes `SHA256SUMS.txt`, and creates a **draft** release for a maintainer to review and publish.
 
 ## Code signing
 
@@ -53,7 +53,7 @@ Set your account names in `src/funding.ts` (desktop app) and `.github/FUNDING.ym
 - **不接 AI 也能用**：「清理精靈」可以獨立完成「掃描 → 勾選 → 確認 → 清理 → 報告」。
 - **自選模型**：「AI 助理」可以連 Anthropic Claude、OpenAI、Google Gemini、xAI Grok、Ollama、LM Studio，或任何 OpenAI 相容端點。API key 存在 Windows 認證管理員，不會寫進檔案。
 - **MCP server**：`pc-cleanup.exe --mcp` 會以 stdio 提供同一套工具，給 Claude Desktop、Claude Code、Cursor、LM Studio、Gemini CLI 等 MCP 用戶端使用。「設定 → MCP」有可以直接貼上的設定片段。
-- **命令列**：`pc-cleanup.exe --cli list-tools`／`pc-cleanup.exe --cli <工具名> --json -` 不開視窗執行同一套工具並輸出 JSON，給不支援 MCP 的 agent 使用。各 agent 的設定方式見 [docs/agent-integration.zh-TW.md](../docs/agent-integration.zh-TW.md)。
+- **命令列**：`pc-cleanup-cli.exe list-tools`／`pc-cleanup-cli.exe <工具名> --json-file args.json`（同一個 crate 建置的主控台程式）不開視窗執行同一套工具並輸出 JSON，給不支援 MCP 的 agent 使用。`pc-cleanup.exe --cli ...` 也能用，但 PowerShell 不會等視窗版結束，也拿不到結束代碼。各 agent 的設定方式見 [docs/agent-integration.zh-TW.md](../docs/agent-integration.zh-TW.md)。
 - **一鍵連結**（設定頁）：
   - 「用 OpenRouter 登入」：在瀏覽器登入（OAuth PKCE），一個帳號就能用 Claude、GPT、Gemini、Grok，費用由 OpenRouter 額度支付。
   - 「加入 Claude Desktop」：跳確認視窗並備份後，把 MCP 項目寫進 `claude_desktop_config.json`，讓你用自己的 Claude 訂閱。
@@ -76,7 +76,7 @@ Set your account names in `src/funding.ts` (desktop app) and `.github/FUNDING.ym
 ### 發佈
 
 推送 `app-v0.1.0` 這類標籤後，`.github/workflows/release-app.yml` 會：
-1. 建置免安裝版 exe 與安裝檔。
+1. 建置免安裝版 exe、主控台版 CLI（`pc-cleanup-cli.exe`）與安裝檔。
 2. 產生 `SHA256SUMS.txt`。
 3. 建立**草稿** Release，由維護者檢查後再發佈。
 

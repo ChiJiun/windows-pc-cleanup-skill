@@ -8,9 +8,9 @@ agent 有三種方式可以使用這個工具，選你的 agent 支援的第一�
 |---|---|---|
 | **Skill**（PowerShell 腳本＋說明） | Claude Code | 這個 repo，以 plugin 安裝 |
 | **MCP server**（`pc-cleanup.exe --mcp`） | Claude Desktop、Claude Code、OpenAI Codex CLI、Cursor、VS Code／GitHub Copilot，以及任何 stdio MCP 用戶端 | 桌面版（`pc-cleanup.exe`） |
-| **命令列**（`pc-cleanup.exe --cli`）或直接呼叫 PowerShell 腳本 | 不支援 MCP、但能執行指令的 agent | 桌面版，或這個 repo |
+| **命令列**（`pc-cleanup-cli.exe`）或直接呼叫 PowerShell 腳本 | 不支援 MCP、但能執行指令的 agent | Release 中的 `pc-cleanup-cli.exe`，或這個 repo |
 
-不論哪一種方式，**會改動電腦的動作都會在這台電腦跳出 Windows 確認視窗**。agent 只能提出要求，要由人按下「確定」才會執行。見[安全說明](#安全說明)。
+透過 MCP 與命令列時，**會改動電腦的動作都會在這台電腦跳出 Windows 確認視窗**，要由人按下「確定」才會執行（直接呼叫 PowerShell 腳本沒有確認視窗）。確認視窗能防什麼、不能防什麼，見[安全說明](#安全說明)。
 
 下面範例中的 `C:\path\to\pc-cleanup.exe` 請換成實際路徑。桌面版的「設定 → MCP」會顯示這個路徑，以及可以直接貼上的 JSON 片段。
 
@@ -37,7 +37,7 @@ agent 有三種方式可以使用這個工具，選你的 agent 支援的第一�
 claude mcp add --transport stdio --scope user windows-pc-cleanup -- "C:\path\to\pc-cleanup.exe" --mcp
 ```
 
-`--` 之後的內容會原封不動交給 server，所以 `--mcp` 會傳給 `pc-cleanup.exe`。`--scope` 可以是 `local`（預設，只有目前專案）、`project`（寫進專案的 `.mcp.json`）或 `user`（所有專案）。用 `claude mcp list` 確認。
+`--` 之後的內容會原封不動交給 server，所以 `--mcp` 會傳給 `pc-cleanup.exe`。`--scope` 可以是 `local`（預設，只有目前專案）、`project`（寫進專案的 `.mcp.json`）或 `user`（所有專案）。`local` 與 `user` 的設定都存在 `~/.claude.json`。用 `claude mcp list` 確認。
 
 專案範圍的 `.mcp.json`：
 
@@ -91,7 +91,7 @@ tool_timeout_sec = 900
 
 單引號是 TOML 的字面字串，反斜線不用跳脫。也可以在終端機執行 `codex mcp add windows-pc-cleanup -- "C:\path\to\pc-cleanup.exe" --mcp`，再到產生的設定區塊補上 `tool_timeout_sec`。
 
-來源：<https://developers.openai.com/codex/mcp>（會轉址到目前的 Codex MCP 說明頁）
+來源：<https://learn.chatgpt.com/docs/extend/mcp?surface=cli>（舊網址 `developers.openai.com/codex/mcp` 會轉址到這裡；2026-12 查證）
 
 ## Cursor
 
@@ -109,7 +109,7 @@ tool_timeout_sec = 900
 }
 ```
 
-來源：<https://cursor.com/docs/context/mcp>
+來源：<https://docs.grok.com/build/agents-window/mcp>（Cursor 的說明文件；`cursor.com/docs/mcp` 目前會轉址到這裡；2026-12 查證）
 
 ## VS Code／GitHub Copilot
 
@@ -141,47 +141,54 @@ tool_timeout_sec = 900
 
 給用戶端開發者的協定細節：
 
-- 支援協定版本 2025-11-25、2025-06-18、2025-03-26、2024-11-05（initialize 交握）。要求不支援的版本時回應最新版本。`initialize` 之前除了 `ping` 以外的要求都會被拒絕。新式用戶端送 `server/discover` 探測時會收到 `-32601`，依規格它會改用 `initialize`。
-- 工具清單和桌面版共用，新增的工具會自動出現。會改動電腦的工具（有 `apply` 參數）標有 `destructiveHint: true`。
+- 支援協定版本 2025-11-25、2025-06-18、2025-03-26、2024-11-05（initialize 交握）。要求不支援的版本時回應最新版本。`initialize` 之前除了 `ping` 以外的要求都會以 `-32600` 拒絕。新式用戶端送 `server/discover` 探測時，不論是否已 `initialize` 都會收到 `-32601`（method not found），依規格它會改用 `initialize`。request 的 `id` 必須是字串或數字，`null` 會以 `-32600` 拒絕。
+- 工具清單和桌面版共用，新增的工具會自動出現。會改動電腦的工具（有 `apply` 參數）標成 `readOnlyHint: false, destructiveHint: true`；其他工具標成 `readOnlyHint: true`（只讀取，或只寫入本程式自己的工作階段資料夾）。
 - 工具在背景執行；執行期間仍會回應 `ping` 與處理 `notifications/cancelled`。被取消的呼叫不會收到回應，但已經開始的 PowerShell 步驟會執行完畢。
 - 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
+- 結果中的 `[data]` 超過 20,000 字元會截斷並加上 `[data truncated ...]` 說明；完整結果留在工作階段資料夾。
 - stdout 只會輸出以換行分隔的 JSON-RPC 訊息。
 
 ## 不支援 MCP 的 agent
 
-### `pc-cleanup.exe --cli`
+### `pc-cleanup-cli.exe`（命令列）
 
-命令列模式和 MCP 用同一套工具，輸出一個 JSON 物件到 stdout，不會開啟程式視窗。
+`pc-cleanup-cli.exe` 是主控台程式，和 MCP 用同一套工具，輸出一個 JSON 物件到 stdout，不會開啟程式視窗。可以從 Release 下載 `windows-pc-cleanup-<版本>-cli-x64.exe` 後改名，或在 `app/src-tauri` 執行 `cargo build --release --bin pc-cleanup-cli` 自行建置。
 
 ```powershell
 # 列出工具與參數 schema；"mutating": true 代表會改動電腦
-pc-cleanup.exe --cli list-tools --lang zh-TW
+pc-cleanup-cli.exe list-tools --lang zh-TW
 
 # 唯讀工具直接執行
-pc-cleanup.exe --cli scan_overview --arg top=5
+pc-cleanup-cli.exe scan_overview --arg top=5
 
-# 用 JSON 傳參數：從 stdin（所有 shell 都適用）、從檔案，或直接寫在指令裡
-'{"minSizeMB":500}' | pc-cleanup.exe --cli scan_large_items --json -
-pc-cleanup.exe --cli scan_large_items --json-file args.json
-pc-cleanup.exe --cli scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.3 以上、cmd、Bash
+# 用 JSON 傳參數：從檔案、直接寫在指令裡，或從 stdin
+pc-cleanup-cli.exe scan_large_items --json-file args.json
+pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.3 以上、cmd、Bash
+'{"minSizeMB":500}' | pc-cleanup-cli.exe scan_large_items --json -
 ```
 
 - `--arg 鍵=值` 設定一個參數；值能解析成 JSON 就用 JSON（`true`、`5`、`["D:\\"]`），否則當成字串（方便傳 Windows 路徑）。`--arg` 會覆蓋 `--json` 裡同名的參數。
-- Windows PowerShell 5.1 啟動程式時會吃掉 `--json '...'` 裡的雙引號，請改用管線加 `--json -`、`--json-file` 或 `--arg`。
-- 每次執行都是獨立的程序。需要工作階段的工具（除了 `start_session`、`measure_free`、`organize_undo` 以外都需要）會建立新的工作階段，除非加上 `--session <sessionDir>`（前一次結果中的路徑）或 `--session latest`。例如 `clear_folder` 只接受**同一個工作階段**中 `scan_cleanup_targets` 列出的資料夾。
-- 輸出：`{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`；參數錯誤時是 `{"ok": false, "error", "usage"}`。
+- 輸出：`{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`；參數錯誤時是 `{"ok": false, "error", "usage"}`。`data` 不會截斷，大型掃描的輸出可能很長。
 - 結束代碼：`0` 成功、`1` 工具執行失敗、`2` 參數錯誤、`3` 使用者在確認視窗按了取消。
-- 會改動電腦的工具一樣會跳確認視窗，沒有任何旗標可以略過；指令會等到有人回應才結束。
+- 會改動電腦的工具一樣會跳確認視窗，沒有任何旗標可以略過；`pc-cleanup-cli.exe` 會等到有人回應才結束。
 
-release 版是 Windows 視窗程式。agent 以導向輸出的方式執行（一般情況）時沒有問題；在互動式終端機直接輸入時，shell 可能不會等它結束，請把輸出接到管線，例如 PowerShell 用 `pc-cleanup.exe --cli list-tools | Out-String`，cmd 用 `... | more`。
+**工作階段。** 每次執行都是獨立的程序。需要工作階段的工具（除了 `start_session`、`measure_free`、`organize_undo` 以外都需要）**每次執行都會在 `%USERPROFILE%\PCCleanup` 底下建立新的工作階段資料夾**，除非加上 `--session <sessionDir>`（前一次結果中的 `sessionDir`）或 `--session latest`。`clear_folder`／`clean_old_files` 只接受**同一個工作階段**中 `scan_cleanup_targets` 列出的資料夾，所以兩次呼叫要帶同一個 `--session`。`--session latest` 會選最新的工作階段資料夾，可能是桌面版留下的；建議用明確路徑。
+
+**從 Windows PowerShell 5.1 呼叫時。** 以下是 PowerShell 本身的行為，不是這個工具的問題：
+
+- PowerShell 5.1 啟動程式時會吃掉 `--json '...'` 裡的雙引號，請改用 `--json-file` 或 `--arg`。
+- 用管線把文字傳給程式時會用 `$OutputEncoding` 編碼，5.1 預設是 US-ASCII，非 ASCII 字元（例如中文資料夾名稱）會變成 `?`。請優先用 `--json-file`（以 UTF-8 讀取）或 `--arg`，或先設定 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`。
+- PowerShell 用 `[Console]::OutputEncoding` 解讀程式的輸出。這個工具輸出 UTF-8，擷取輸出前（例如 `$r = pc-cleanup-cli.exe list-tools | ConvertFrom-Json`）請先設定 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否則中文會變成亂碼。
+
+**`pc-cleanup.exe --cli`。** 桌面版也接受 `--cli` 之後的同一套指令（`--cli` 必須是第一個參數）。它的 release 版是 Windows 視窗程式，所以**直接執行或把輸出指派給變數時，PowerShell 不會等它結束，也拿不到結束代碼**（`$o = pc-cleanup.exe --cli ...` 會立刻返回，`$o` 是空的）。只有把輸出接到管線（`pc-cleanup.exe --cli list-tools | Out-String`）、用 `Start-Process -Wait -RedirectStandardOutput`，或由以導向輸出方式啟動它的程式呼叫時，輸出與結束代碼才可靠。agent 請改用 `pc-cleanup-cli.exe`。
 
 ### 直接呼叫 PowerShell 腳本
 
-能執行 PowerShell 的 agent 也可以依照 [SKILL.zh-TW.md](../skills/windows-pc-cleanup/SKILL.zh-TW.md)，直接呼叫 `skills/windows-pc-cleanup/scripts/` 裡的腳本。會改動檔案的腳本要加 `-Apply` 才會執行，否則只試跑。**這條路沒有確認視窗**，「每次改動前先詢問」只靠 agent 遵守 SKILL.md。需要確認視窗時請用 `--cli` 或 MCP。
+能執行 PowerShell 的 agent 也可以依照 [SKILL.zh-TW.md](../skills/windows-pc-cleanup/SKILL.zh-TW.md)，直接呼叫 `skills/windows-pc-cleanup/scripts/` 裡的腳本。會改動檔案的腳本要加 `-Apply` 才會執行，否則只試跑。**這條路沒有確認視窗**，「每次改動前先詢問」只靠 agent 遵守 SKILL.md。需要確認視窗時請用 `pc-cleanup-cli.exe` 或 MCP。
 
 ## 安全說明
 
-- **確認視窗**：MCP、CLI 與桌面版中每個 `apply: true` 的呼叫，都會跳出 Windows 確認視窗，列出實際的資料夾或計畫；預設按鈕是「取消」。視窗會註明要求來自 MCP 用戶端或命令列。agent 無法代替你按下。
+- **確認視窗**：MCP、CLI 與桌面版中每個 `apply: true` 的呼叫，都會跳出 Windows 確認視窗，列出實際的資料夾或計畫；預設按鈕是「取消」。視窗會註明要求來自 MCP 用戶端或命令列。確認視窗防的是模型誤判要清理的東西，**不能**防範能在這台電腦任意執行指令的 agent：那樣的 agent 不透過這個工具也能刪檔或操作畫面。
 - **範圍檢查**由程式強制，不依賴 agent：`clear_folder`／`clean_old_files` 只接受 `scan_cleanup_targets` 列出的資料夾；整理計畫與紀錄必須在工作階段資料夾內。
 - **MCP 與 CLI 模式不會遮蔽。** 桌面版的 AI 聊天在送到雲端模型前，可以遮蔽使用者名稱、路徑、電腦名稱與電子郵件地址；這只在內建聊天中生效。**MCP 與 CLI 模式下，工具結果（本機路徑、檔名、程式清單）會原樣交給 MCP 用戶端或呼叫的程式**，再由它送給它使用的模型。請選擇你信任、可以處理這些資料的 agent 與模型。
 - 報告與紀錄含有本機路徑與檔名，分享前請先檢查。

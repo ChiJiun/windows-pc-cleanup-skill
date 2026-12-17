@@ -230,6 +230,11 @@ pub fn run_cli(args: &[String]) -> i32 {
     cli::run(&headless_core(args), args)
 }
 
+/// 參數擺放錯誤時：輸出 JSON 錯誤並回傳結束代碼 2（不載入設定、不開視窗）
+pub fn cli_usage_error(message: &str) -> i32 {
+    cli::print_usage_error(message)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

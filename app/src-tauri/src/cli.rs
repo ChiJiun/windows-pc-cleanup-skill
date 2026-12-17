@@ -1,4 +1,6 @@
-//! `pc-cleanup.exe --cli ...`：不開視窗的命令列模式，給不支援 MCP 的 agent 或腳本使用。結果一律以 JSON 輸出到 stdout。
+//! 命令列模式，給不支援 MCP 的 agent 或腳本使用。結果一律以 JSON 輸出到 stdout。
+//! 入口有兩個：主控台版 `pc-cleanup-cli.exe ...`（建議；shell 會等它結束並取得結束代碼），
+//! 以及桌面版 `pc-cleanup.exe --cli ...`（release 是視窗程式，PowerShell 直接呼叫時不等待、拿不到結束代碼）。
 //!
 //! ```text
 //! pc-cleanup.exe --cli list-tools [--lang en|zh-TW]
@@ -23,7 +25,7 @@ pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_CANCELLED: i32 = 3;
 
-const USAGE: &str = "usage: pc-cleanup.exe --cli list-tools | --cli <tool> [--json '<object>' | --json - | --json-file <path>] [--arg key=value ...] [--session <dir>|latest] [--lang en|zh-TW]";
+const USAGE: &str = "usage: pc-cleanup-cli.exe list-tools | pc-cleanup-cli.exe <tool> [--json '<object>' | --json - | --json-file <path>] [--arg key=value ...] [--session <dir>|latest] [--lang en|zh-TW]";
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Parsed {
@@ -198,12 +200,23 @@ fn attach_parent_console() {
     }
 }
 
+fn print(out: &Value) {
+    let text = serde_json::to_string_pretty(out).unwrap_or_else(|_| "{\"ok\":false}".into());
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{text}").and_then(|_| stdout.flush());
+}
+
 pub fn run(core: &Core, argv: &[String]) -> i32 {
     attach_parent_console();
     let (out, code) = execute(core, argv, &mut std::io::stdin());
-    let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{\"ok\":false}".into());
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{text}").and_then(|_| stdout.flush());
+    print(&out);
+    code
+}
+
+pub fn print_usage_error(message: &str) -> i32 {
+    attach_parent_console();
+    let (out, code) = usage_error(message);
+    print(&out);
     code
 }
 

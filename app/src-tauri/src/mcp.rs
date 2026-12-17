@@ -5,7 +5,7 @@
 //! - tools/call 在背景執行緒依序執行，讀取迴圈可以繼續回應 ping 與取消通知；
 //!   用戶端有給 progressToken 時，長時間工具每隔一段時間送出 notifications/progress。
 //! - 只實作以 initialize 交握的協定版本（2025-11-25 以前）。新式（2026-07-28 起）用戶端會先送 server/discover，
-//!   這裡回 -32601，依規格它們會改用 initialize。
+//!   這裡不論是否已 initialize 都回 -32601（method not found），依規格它們會改用 initialize。
 
 use crate::confirm::Origin;
 use crate::tools::{self, Core};
@@ -24,6 +24,9 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 單一工具結果放進 MCP 回應時，data（JSON）最多保留的字元數
 const MAX_DATA_CHARS: usize = 20_000;
+
+/// 新式用戶端的探測方法；本 server 不支援，固定回 method not found
+const DISCOVER: &str = "server/discover";
 
 fn instructions(lang: &str) -> &'static str {
     if lang == "en" {
@@ -46,11 +49,13 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
     tools::specs()
         .iter()
         .map(|t| {
-            let mut v = json!({ "name": t.name, "description": t.description(lang), "inputSchema": t.schema });
-            if is_mutating(&t.schema) {
-                v["annotations"] = json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false });
-            }
-            v
+            // 沒有 apply 參數的工具不會刪除或搬移使用者檔案（只讀取，或寫入本程式自己的工作階段資料夾）
+            let annotations = if is_mutating(&t.schema) {
+                json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false })
+            } else {
+                json!({ "readOnlyHint": true, "openWorldHint": false })
+            };
+            json!({ "name": t.name, "description": t.description(lang), "inputSchema": t.schema, "annotations": annotations })
         })
         .collect()
 }
@@ -62,9 +67,13 @@ fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
         Ok(Ok(r)) => {
             let mut text = r.output.clone();
             if !r.data.is_null() {
-                let data: String = r.data.to_string().chars().take(MAX_DATA_CHARS).collect();
+                let full = r.data.to_string();
+                let data: String = full.chars().take(MAX_DATA_CHARS).collect();
                 text.push_str("\n\n[data]\n");
                 text.push_str(&data);
+                if data.len() < full.len() {
+                    text.push_str(&format!("\n[data truncated: showing the first {MAX_DATA_CHARS} of {} characters; the full result is in the session folder]", full.chars().count()));
+                }
             }
             json!({ "content": [{ "type": "text", "text": text }], "isError": !r.ok })
         }
@@ -100,7 +109,9 @@ struct Server {
     core: Core,
     out: Out,
     initialized: AtomicBool,
-    /// 用戶端取消的 request id（以 JSON 字串表示，區分 1 和 "1"）
+    /// 已排隊或執行中的 tools/call request id（以 JSON 字串表示，區分 1 和 "1"）
+    pending: Mutex<HashSet<String>>,
+    /// 用戶端取消、而且還在 pending 裡的 request id；回應或略過後移除
     cancelled: Mutex<HashSet<String>>,
     /// stdin 已關閉：排隊中的工具不再執行
     closing: AtomicBool,
@@ -108,7 +119,7 @@ struct Server {
 
 impl Server {
     fn new(core: Core, out: Box<dyn Write + Send>) -> Self {
-        Server { core, out: Arc::new(Mutex::new(out)), initialized: AtomicBool::new(false), cancelled: Mutex::new(HashSet::new()), closing: AtomicBool::new(false) }
+        Server { core, out: Arc::new(Mutex::new(out)), initialized: AtomicBool::new(false), pending: Mutex::new(HashSet::new()), cancelled: Mutex::new(HashSet::new()), closing: AtomicBool::new(false) }
     }
 
     /// 整行寫出並 flush；多個執行緒共用同一個 stdout，鎖住才不會交錯
@@ -121,11 +132,36 @@ impl Server {
         self.cancelled.lock().map(|c| c.contains(&id.to_string())).unwrap_or(false)
     }
 
+    /// 只記錄還在排隊或執行中的呼叫；已完成或不存在的 id 不記，避免集合無限增長
+    fn cancel(&self, id: &Value) {
+        let key = id.to_string();
+        if self.pending.lock().map(|p| p.contains(&key)).unwrap_or(false)
+            && let Ok(mut c) = self.cancelled.lock()
+        {
+            c.insert(key);
+        }
+    }
+
+    /// 呼叫結束（回應或略過）後清掉記錄
+    fn finish(&self, id: &Value) {
+        let key = id.to_string();
+        if let Ok(mut p) = self.pending.lock() {
+            p.remove(&key);
+        }
+        if let Ok(mut c) = self.cancelled.lock() {
+            c.remove(&key);
+        }
+    }
+
     fn dispatch(&self, msg: &Value) -> Dispatch {
         let Some(obj) = msg.as_object() else {
             return Dispatch::Reply(error(&Value::Null, -32600, "invalid request"));
         };
         let id = obj.get("id").cloned();
+        // MCP 規定 request id 不能是 null（JSON-RPC 的 id 也只能是字串或數字）
+        if id.as_ref().is_some_and(|i| !(i.is_string() || i.is_number())) {
+            return Dispatch::Reply(error(&Value::Null, -32600, "invalid request: id must be a string or a number"));
+        }
         let Some(method) = obj.get("method").and_then(|m| m.as_str()) else {
             // 用戶端回給我們的 response（這個 server 不會送 request，照理不會出現），不回應
             if obj.contains_key("result") || obj.contains_key("error") {
@@ -138,15 +174,14 @@ impl Server {
         let Some(id) = id else {
             if method == "notifications/cancelled"
                 && let Some(rid) = params.get("requestId")
-                && let Ok(mut c) = self.cancelled.lock()
             {
-                c.insert(rid.to_string());
+                self.cancel(rid);
             }
             return Dispatch::Nothing;
         };
         let lang = self.core.lang();
         // initialize 之前只接受 initialize 與 ping，避免沒交握的用戶端（例如新式用戶端）直接觸發工具
-        if !self.initialized.load(Ordering::SeqCst) && method != "initialize" && method != "ping" {
+        if !self.initialized.load(Ordering::SeqCst) && !matches!(method, "initialize" | "ping" | DISCOVER) {
             return Dispatch::Reply(error(&id, -32600, format!("server not initialized: send initialize first (supported protocol versions: {})", SUPPORTED_PROTOCOLS.join(", "))));
         }
         match method {
@@ -177,6 +212,9 @@ impl Server {
                     Some(_) => return Dispatch::Reply(error(&id, -32602, "arguments must be an object")),
                 };
                 let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).filter(|t| t.is_string() || t.is_number()).cloned();
+                if let Ok(mut p) = self.pending.lock() {
+                    p.insert(id.to_string());
+                }
                 Dispatch::Run(Job { id, name: name.to_string(), args, progress_token })
             }
             "resources/list" => Dispatch::Reply(reply(&id, json!({ "resources": [] }))),
@@ -188,6 +226,7 @@ impl Server {
     /// 執行一個工具；執行期間依 progressToken 定期送出進度通知。被取消的 request 不回應。
     fn run_job(&self, job: Job) {
         if self.is_cancelled(&job.id) || self.closing.load(Ordering::SeqCst) {
+            self.finish(&job.id);
             return;
         }
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -217,6 +256,7 @@ impl Server {
         if !self.is_cancelled(&job.id) {
             self.send(&reply(&job.id, result));
         }
+        self.finish(&job.id);
     }
 
     /// 處理一行輸入。單一訊息的 tools/call 交給背景執行緒；批次（舊版協定）就地依序處理，回應一個陣列。
@@ -234,7 +274,11 @@ impl Server {
                     .iter()
                     .filter_map(|m| match self.dispatch(m) {
                         Dispatch::Reply(r) => Some(r),
-                        Dispatch::Run(job) => Some(reply(&job.id, call_tool(&self.core, &job.name, &job.args))),
+                        Dispatch::Run(job) => {
+                            let r = reply(&job.id, call_tool(&self.core, &job.name, &job.args));
+                            self.finish(&job.id);
+                            Some(r)
+                        }
                         Dispatch::Nothing => None,
                     })
                     .collect();
@@ -342,9 +386,12 @@ mod tests {
         assert_eq!(r["error"]["code"], -32600);
         let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }));
         assert_eq!(r["result"], json!({}));
-        // 新式用戶端的探測：回一般錯誤，讓它改用 initialize
+        // 新式用戶端的探測：initialize 前後都回 method not found，讓它改用 initialize
         let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": 3, "method": "server/discover" }));
-        assert!(r["error"]["code"].is_number());
+        assert_eq!(r["error"]["code"], -32601);
+        reply_of(&s, json!({ "jsonrpc": "2.0", "id": 4, "method": "initialize" }));
+        let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": 5, "method": "server/discover" }));
+        assert_eq!(r["error"]["code"], -32601);
     }
 
     #[test]
@@ -355,6 +402,11 @@ mod tests {
         assert!(matches!(s.dispatch(&json!({ "jsonrpc": "2.0", "id": 5, "result": {} })), Dispatch::Nothing));
         assert_eq!(reply_of(&s, json!({ "jsonrpc": "2.0", "id": 6 }))["error"]["code"], -32600);
         assert_eq!(reply_of(&s, json!(42))["error"]["code"], -32600);
+        // id 不能是 null 或物件
+        let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }));
+        assert_eq!(r["error"]["code"], -32600);
+        assert!(r["id"].is_null());
+        assert_eq!(reply_of(&s, json!({ "jsonrpc": "2.0", "id": {}, "method": "ping" }))["error"]["code"], -32600);
         let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "no_such_tool" } }));
         assert_eq!(r["error"]["code"], -32602);
         let r = reply_of(&s, json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": { "name": "measure_free", "arguments": [1] } }));
@@ -381,12 +433,19 @@ mod tests {
     fn cancelled_jobs_are_skipped_without_reply() {
         let (s, buf) = server();
         reply_of(&s, json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize" }));
+        // 排隊中的 "a"（不實際執行工具）
+        let Dispatch::Run(job) = s.dispatch(&json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/call", "params": { "name": "measure_free" } })) else { panic!() };
         assert!(matches!(s.dispatch(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": "a" } })), Dispatch::Nothing));
-        // 取消的是字串 "a"，數字 1 不受影響（這裡只確認判斷，不實際執行工具）
+        // 取消的是字串 "a"，數字 1 不受影響；不存在的 id 不會被記錄
+        s.dispatch(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 99 } }));
         assert!(s.is_cancelled(&json!("a")));
         assert!(!s.is_cancelled(&json!(1)));
-        s.run_job(Job { id: json!("a"), name: "measure_free".into(), args: json!({}), progress_token: None });
+        assert!(!s.is_cancelled(&json!(99)));
+        s.run_job(job);
         assert!(buf.lines().is_empty());
+        // 略過後清掉記錄
+        assert!(!s.is_cancelled(&json!("a")));
+        assert!(s.pending.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -394,6 +453,7 @@ mod tests {
         let list = tool_list("en");
         let get = |n: &str| list.iter().find(|t| t["name"] == n).unwrap().clone();
         assert_eq!(get("clear_folder")["annotations"]["destructiveHint"], true);
-        assert!(get("scan_overview").get("annotations").is_none());
+        assert_eq!(get("clear_folder")["annotations"]["readOnlyHint"], false);
+        assert_eq!(get("scan_overview")["annotations"]["readOnlyHint"], true);
     }
 }

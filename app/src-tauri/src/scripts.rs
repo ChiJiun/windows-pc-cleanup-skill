@@ -21,6 +21,7 @@ static FILES: &[(&str, &str, &[u8])] = embed![
     "scripts" / "scan-cleanup-targets.ps1",
     "scripts" / "scan-large-items.ps1",
     "scripts" / "scan-system-items.ps1",
+    "scripts" / "scan-dev-artifacts.ps1",
     "scripts" / "scan-installed-apps.ps1",
     "scripts" / "scan-startup.ps1",
     "scripts" / "health-check.ps1",

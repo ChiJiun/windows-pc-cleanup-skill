@@ -68,7 +68,8 @@ Add-Item 'hiberfil' (Msg '休眠檔（hiberfil.sys）' 'Hibernation file (hiberf
     ([ordered]@{ hibernateEnabled = $hibEnabled; fastStartupEnabled = $fastStartup })
 foreach ($d in Get-PccDriveSnapshot) {
     foreach ($f in @(Get-DirFile "$($d.Drive)\" 'pagefile.sys') + @(Get-DirFile "$($d.Drive)\" 'swapfile.sys')) {
-        Add-Item ($f.Name.ToLowerInvariant() -replace '\.sys$', '') $(if ($f.Name -ieq 'pagefile.sys') { Msg "分頁檔（$($d.Drive)\pagefile.sys）" "Page file ($($d.Drive)\pagefile.sys)" } else { Msg "交換檔（$($d.Drive)\swapfile.sys）" "Swap file ($($d.Drive)\swapfile.sys)" }) $f.FullName $f.Length 'ok' 'reported' `
+        # 多顆磁碟都可能有分頁檔，Id 加上磁碟代號（pagefile-c、swapfile-d）才不會重複
+        Add-Item (($f.Name.ToLowerInvariant() -replace '\.sys$', '') + '-' + $d.Drive.Substring(0, 1).ToLowerInvariant()) $(if ($f.Name -ieq 'pagefile.sys') { Msg "分頁檔（$($d.Drive)\pagefile.sys）" "Page file ($($d.Drive)\pagefile.sys)" } else { Msg "交換檔（$($d.Drive)\swapfile.sys）" "Swap file ($($d.Drive)\swapfile.sys)" }) $f.FullName $f.Length 'ok' 'reported' `
             (Msg '不要刪除。大小由 Windows 自動管理；真的要調整，請在「系統內容 > 進階 > 效能 設定 > 進階 > 虛擬記憶體」修改，一般建議維持「自動管理」。' 'Do not delete it. Windows manages its size automatically; if you must change it, use System Properties > Advanced > Performance Settings > Advanced > Virtual memory. Keeping "Automatically manage" is generally recommended.') `
             (Msg '分頁檔太小或關閉時，記憶體用完會讓程式當掉，也無法產生當機傾印。' 'A page file that is too small or disabled can make programs crash when memory runs out and prevents crash dumps.')
     }
@@ -143,7 +144,7 @@ Add-Item 'thumbcache' (Msg '縮圖快取（thumbcache_*.db）' 'Thumbnail cache 
     (Msg "$storageSteps，勾選「縮圖」；或用磁碟清理的「縮圖」。" "$storageSteps, select ""Thumbnails""; or Disk Cleanup > Thumbnails.") `
     (Msg '檔案總管開啟時檔案被占用，Windows 內建清理會處理；之後瀏覽圖片資料夾時會重新產生，第一次會比較慢。' 'The files are locked while File Explorer runs; the built-in cleanup handles that. Thumbnails are regenerated when you browse picture folders, which is slower the first time.')
 
-$known = @($items | Where-Object { $null -ne $_.Bytes -and $_.Id -notin 'pagefile', 'swapfile' })
+$known = @($items | Where-Object { $null -ne $_.Bytes -and $_.Id -notmatch '^(pagefile|swapfile)(-|$)' })
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     isAdmin = $isAdmin

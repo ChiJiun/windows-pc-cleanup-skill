@@ -33,6 +33,7 @@ export type ToolName =
   | "scan_large_items"
   | "scan_system_items"
   | "scan_installed_apps"
+  | "scan_dev_artifacts"
   | "scan_startup"
   | "health_check"
   | "measure_free"

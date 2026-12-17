@@ -59,6 +59,23 @@ Sources for the official methods: [Delete previous version of Windows](https://s
 - Last used: UserAssist (no admin) only records launches from Start, the desktop or File Explorer for the current user; Prefetch (admin) records every run but keeps only recent entries; `FolderLastWrite` is when the program or its updater last wrote there. "No record" does not mean "never used".
 - Removal is always the user's choice through Settings > Apps > Installed apps or the official uninstaller. Store apps are not in this list.
 
+## Build artifacts and AI workspaces (`scan-dev-artifacts.ps1`)
+
+Never cleaned automatically (not in the `clear-folder` / `clean-old-files` allow list). Items marked `InUse` must not be touched. Every item in `dev-artifacts.json` carries `Method` and `CheckBefore`. Build artifacts are listed only outside git repositories; inside repositories and worktrees `scan-git-projects.ps1` judges them together with the repository state.
+
+| Item | Level | Recommended method | Notes |
+|---|---|---|---|
+| Rust `target` (next to `Cargo.toml`, or containing `CACHEDIR.TAG` / `.rustc_info.json`) | A | `cargo clean` in the project, or delete it with cargo, rust-analyzer and the IDE closed | Each git worktree and experiment folder gets its own multi-GB `target`; a shared `CARGO_TARGET_DIR` avoids that (projects then share one build lock). Check `target\release` for binaries you still need |
+| `node_modules` (outermost only) | A with a lockfile, otherwise B | Delete, then `npm ci` / `pnpm install` / `yarn install` | Without a lockfile the rebuild may get different versions. `node_modules` inside AppData, `~\.vscode` and similar program folders belong to programs and are not listed |
+| Python `.venv` / `venv` (has `pyvenv.cfg`) | B | `pip freeze > requirements.txt` first, then delete; rebuild with `python -m venv` | Without a requirements or lock file the same versions may not be restorable |
+| `__pycache__`, `.pytest_cache`, `.mypy_cache` | A | Delete | Recreated on the next run |
+| `.next`, `.nuxt`, `.turbo` (next to `package.json`), project `.gradle` | A | Delete with the dev server / Gradle daemon stopped (`gradlew --stop`) | The next build is slower |
+| `build`, `dist` (next to a project file) | B | Delete after checking for releases or installers you need | Folders with these names without a project file are never listed |
+| Claude Code temp sessions (`%TEMP%\claude\<project>\<session id>`) | B | Delete one ended session folder at a time | Title and project come from `customTitle` / `aiTitle` and `cwd` in `~\.claude\projects\<project>\<session id>.jsonl`. A session counts as in use if a process references it or its temp or transcript was written recently |
+| Codex tasks (`Documents\Codex\<date>\<task>`) | B | Delete the task folder after moving anything needed from `outputs` | `work` often holds large intermediate images |
+| Claude / ChatGPT / Codex Store-app caches (`Packages\<app>\LocalCache\...\Cache`, `Code Cache`, `GPUCache`, ...) | A | Close the app, then delete the cache contents | Only folders that actually exist and are at least 50 MB are listed. The same caches under `AppData\Roaming` / `AppData\Local` are found by `scan-app-data.ps1` |
+| Large images and archives (`.img`, `.iso`, `.vhd(x)`, `.vmdk`, `.qcow2`, `.wim`, `.zip` / `.7z` ≥ 1 GB) | B | Delete or move to an external drive once no longer needed | Size is the actual allocation (`GetCompressedFileSizeW`); a sparse image's nominal size is in `Extra.nominalBytes`. WSL, Docker, Hyper-V, attached and exclusively opened virtual disks are listed in `excludedImages` and must not be deleted. Usually too big for the Recycle Bin: **permanent deletion, confirm separately** |
+
 ## Known pitfalls
 
 - **Junctions / symbolic links**: users often move large folders to drive D and leave a junction on drive C. The size measured through the C: path is actually on D:, and cleaning it frees space on D:. `scan-cleanup-targets.ps1` flags the actual location, and `Get-PccDirStats` does not follow junctions in subfolders.

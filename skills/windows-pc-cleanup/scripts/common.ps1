@@ -110,6 +110,8 @@ public class PccBucket { public string Parent; public string Path; public bool L
 public class PccWalkResult {
     public string Root; public long Bytes; public long Files; public long Dirs; public int Errors; public int SkippedLinks;
     public long CloudOnlyBytes; public long CloudOnlyFiles; public long OldBytes; public long OldFiles; public double Seconds;
+    // 本機檔案中最新的修改時間（沒有檔案或時間超出範圍時為 DateTime.MinValue）
+    public long NewestFileTime; public DateTime NewestWrite = DateTime.MinValue;
     public List<string> DeniedSamples = new List<string>();
     public List<PccBigFile> BigFiles = new List<PccBigFile>();
     public List<PccBucket> Buckets = new List<PccBucket>();
@@ -173,6 +175,7 @@ public static class PccWalker {
             for (int i = 0; i < n; i++) ts[i].Join();
         }
         res.Seconds = (DateTime.UtcNow - t0).TotalSeconds;
+        if (res.NewestFileTime > 0) res.NewestWrite = SafeFileTime(res.NewestFileTime);
         return res;
     }
 
@@ -190,7 +193,7 @@ public static class PccWalker {
         PccBucket Bucket(int i) { lock (res.Buckets) { return res.Buckets[i]; } }
 
         public void Run() {
-            long bytes = 0, files = 0, dirs = 0, cloudB = 0, cloudF = 0, oldB = 0, oldF = 0; int errors = 0, links = 0;
+            long bytes = 0, files = 0, dirs = 0, cloudB = 0, cloudF = 0, oldB = 0, oldF = 0, newest = 0; int errors = 0, links = 0;
             List<KeyValuePair<string, int[]>> kids = new List<KeyValuePair<string, int[]>>();
             while (true) {
                 KeyValuePair<string, int[]> cur;
@@ -229,6 +232,7 @@ public static class PccWalker {
                             dirBytes += len; dirFiles++;
                             long wt = ((long)(uint)d.Written.dwHighDateTime << 32) | (uint)d.Written.dwLowDateTime;
                             if (wt < oldCut) { oldB += len; oldF++; }
+                            if (wt > newest) newest = wt;
                             if (minBig > 0 && len >= minBig) {
                                 PccBigFile f = new PccBigFile(); f.Path = full; f.Bytes = len;
                                 f.LastWrite = SafeFileTime(wt);
@@ -253,6 +257,7 @@ public static class PccWalker {
             lock (res) {
                 res.Bytes += bytes; res.Files += files; res.Dirs += dirs; res.Errors += errors; res.SkippedLinks += links;
                 res.CloudOnlyBytes += cloudB; res.CloudOnlyFiles += cloudF; res.OldBytes += oldB; res.OldFiles += oldF;
+                if (newest > res.NewestFileTime) res.NewestFileTime = newest;
             }
         }
     }

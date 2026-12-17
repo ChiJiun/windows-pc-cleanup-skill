@@ -59,6 +59,23 @@
 - 最後使用：UserAssist（不需管理員）只記錄目前使用者從開始功能表、桌面或檔案總管啟動的程式；Prefetch（需要管理員）記錄所有執行方式但只保留最近的紀錄；`FolderLastWrite` 只是程式或更新程式最後寫入的時間。「無紀錄」不等於「沒用過」。
 - 要不要移除一律由使用者決定，用「設定 > 應用程式 > 已安裝的應用程式」或官方解除安裝程式處理。Microsoft Store 應用程式不在這份清單裡。
 
+## 開發產物與 AI 工作區（`scan-dev-artifacts.ps1`）
+
+一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。建置產物只列 git 專案以外的；git 專案與 worktree 裡的由 `scan-git-projects.ps1` 連同專案狀態一起判斷。
+
+| 項目 | 等級 | 建議做法 | 注意事項 |
+|---|---|---|---|
+| Rust `target`（旁邊有 `Cargo.toml`，或內含 `CACHEDIR.TAG`／`.rustc_info.json`） | A | 在專案執行 `cargo clean`，或關閉 cargo、rust-analyzer 與 IDE 後刪除 | 每個 git worktree、實驗資料夾都會各自產生數 GB 的 `target`；設定共用的 `CARGO_TARGET_DIR` 可以避免（代價是共用同一個建置鎖）。先確認 `target\release` 沒有還要用的執行檔 |
+| `node_modules`（只算最外層） | 有 lockfile 為 A，否則 B | 刪除後用 `npm ci`／`pnpm install`／`yarn install` 重建 | 沒有 lockfile 時重建出來的版本可能不同。AppData、`~\.vscode` 等程式資料夾裡的 `node_modules` 是程式的一部分，不會列出 |
+| Python `.venv`／`venv`（有 `pyvenv.cfg`） | B | 先 `pip freeze > requirements.txt` 再刪；用 `python -m venv` 重建 | 沒有 requirements 或 lock 檔時，可能裝不回同樣的版本 |
+| `__pycache__`、`.pytest_cache`、`.mypy_cache` | A | 直接刪除 | 下次執行會重建 |
+| `.next`、`.nuxt`、`.turbo`（旁邊有 `package.json`）、專案的 `.gradle` | A | 停止 dev server／Gradle daemon（`gradlew --stop`）後刪除 | 下次建置比較慢 |
+| `build`、`dist`（旁邊有專案檔） | B | 確認沒有要保留的發行檔或安裝檔後刪除 | 沒有專案檔佐證的同名資料夾一律不列出 |
+| Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中 |
+| Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔 |
+| Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。`AppData\Roaming`／`AppData\Local` 裡的同類快取由 `scan-app-data.ps1` 找出 |
+| 大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、1 GB 以上的 `.zip`／`.7z`） | B | 確認不再需要後刪除，或搬到外接硬碟 | 大小是實際佔用（`GetCompressedFileSizeW`），稀疏檔的名目大小在 `Extra.nominalBytes`。WSL、Docker、Hyper-V、掛載中或被獨占開啟的虛擬磁碟列在 `excludedImages`，不能刪。通常大到放不進資源回收筒：**永久刪除，要另外確認** |
+
 ## 已知陷阱
 
 - **Junction／符號連結**：使用者常把大資料夾搬到 D 槽，在 C 槽留下 junction。從 C 槽路徑量到的大小其實在 D 槽，清掉釋放的也是 D 槽。`scan-cleanup-targets.ps1` 會標出實際位置，`Get-PccDirStats` 不會跟隨子層 junction。

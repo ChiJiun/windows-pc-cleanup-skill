@@ -74,7 +74,7 @@
 | Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中 |
 | Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔 |
 | Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。`AppData\Roaming`／`AppData\Local` 裡的同類快取由 `scan-app-data.ps1` 找出 |
-| 大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、1 GB 以上的 `.zip`／`.7z`） | B | 確認不再需要後刪除，或搬到外接硬碟 | 大小是實際佔用（`GetCompressedFileSizeW`），稀疏檔的名目大小在 `Extra.nominalBytes`。WSL、Docker、Hyper-V、掛載中或被獨占開啟的虛擬磁碟列在 `excludedImages`，不能刪。通常大到放不進資源回收筒：**永久刪除，要另外確認** |
+| 大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、1 GB 以上的 `.zip`／`.7z`） | B | 確認不再需要後刪除，或搬到外接硬碟 | 大小是實際佔用（`GetCompressedFileSizeW`），稀疏檔的名目大小在 `Extra.nominalBytes`。WSL（含交換檔）、Docker、Hyper-V、Windows 容器、Claude 桌面版虛擬機、掛載中或被獨占開啟的虛擬磁碟列在 `excludedImages`，不能刪。通常大到放不進資源回收筒：**永久刪除，要另外確認** |
 
 ## 已知陷阱
 

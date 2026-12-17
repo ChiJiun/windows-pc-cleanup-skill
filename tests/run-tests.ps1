@@ -408,6 +408,10 @@ try {
     $py = Join-Path $dev 'code\py'; New-Item -ItemType Directory -Path (Join-Path $py '.venv'), (Join-Path $py '__pycache__') | Out-Null; 'home = x' | Set-Content (Join-Path $py '.venv\pyvenv.cfg'); 'x' | Set-Content (Join-Path $py '__pycache__\m.pyc')
     # 使用者自己的 build、target 資料夾（沒有專案檔佐證）不能被當成建置產物
     $userDirs = Join-Path $dev 'code\Users\fake\Documents'; New-Item -ItemType Directory -Path (Join-Path $userDirs 'build'), (Join-Path $userDirs 'target') | Out-Null; 'keep' | Set-Content (Join-Path $userDirs 'build\notes.txt')
+    # Python 安裝與 conda 環境裡的 __pycache__ 是安裝的一部分，不列出
+    $pyHome = Join-Path $dev 'code\pyhome'; $condaEnv = Join-Path $dev 'code\condaenv'
+    New-Item -ItemType Directory -Path (Join-Path $pyHome 'Lib\__pycache__'), (Join-Path $condaEnv 'conda-meta'), (Join-Path $condaEnv 'pkgs\__pycache__') | Out-Null
+    '' | Set-Content (Join-Path $pyHome 'python.exe'); 'x' | Set-Content (Join-Path $pyHome 'Lib\__pycache__\a.pyc'); 'x' | Set-Content (Join-Path $condaEnv 'pkgs\__pycache__\b.pyc')
     # 稀疏映像：名目 200 MB，實際幾乎不佔空間
     $img = Join-Path $dev 'code\images\usb.img'; New-Item -ItemType Directory -Path (Split-Path $img) | Out-Null
     $fs = [IO.File]::Create($img); $fs.Close(); & fsutil sparse setflag $img | Out-Null
@@ -456,6 +460,7 @@ try {
     Assert ((& $get (Join-Path $py '.venv')).Kind -eq 'python-venv' -and (& $get (Join-Path $py '__pycache__')).Kind -eq 'pycache') '找到 venv 與 __pycache__'
     Assert ((& $get (Join-Path $web 'dist')).Kind -eq 'build-output') '有 package.json 的 dist 被列為建置輸出'
     Assert (-not (& $get (Join-Path $userDirs 'build')) -and -not (& $get (Join-Path $userDirs 'target'))) '沒有專案檔佐證的 build／target 不列出'
+    Assert (-not (& $get (Join-Path $pyHome 'Lib\__pycache__')) -and -not (& $get (Join-Path $condaEnv 'pkgs\__pycache__'))) 'Python 安裝與 conda 環境裡的 __pycache__ 不列出'
     $im = & $get $img
     Assert ($im -and $im.Extra.nominalBytes -eq 200MB -and $im.Bytes -lt 10MB -and $im.Extra.sparse) "稀疏映像分開名目大小與實際佔用（實際 $($im.Bytes)）"
     $cs = & $get (Join-Path $ctemp "abcdef0123456789\$sidOld")

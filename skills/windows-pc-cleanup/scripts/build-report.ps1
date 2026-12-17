@@ -214,7 +214,7 @@ if ($dev -and $dev.PSObject.Properties['items']) {
         A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>" -f (Enc $devCat["$($d.Category)"]), $what, (Enc (Sz $d.Bytes)), (Enc $d.Risk), (Enc $d.LastWrite), $how)
     }
     A '</tbody></table></div>'
-    if (@($dev.excludedImages).Count) { A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $(@($dev.excludedImages).Count) 個正在使用的虛擬磁碟（WSL、Docker、掛載中等）未列入，不要刪除。" "$(@($dev.excludedImages).Count) virtual disks in use (WSL, Docker, attached, ...) were left out; do not delete them."))) }
+    if (@($dev.excludedImages).Count) { A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $(@($dev.excludedImages).Count) 個正在使用或由程式管理的虛擬磁碟（WSL、Docker、掛載中等）未列入，不要手動刪除。" "$(@($dev.excludedImages).Count) virtual disks in use or managed by a program (WSL, Docker, attached, ...) were left out; do not delete them by hand."))) }
 }
 if ($startup) {
     $nEn =@($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count

@@ -41,6 +41,7 @@ using System.Text;
 using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
 public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; }
 public class PccDevFile { public string Path; public long Bytes; public DateTime LastWrite; public uint Attr; }
+public class PccDevSize { public string Path; public long Bytes; public long Files; public long RecentBytes; public int Errors; public DateTime NewestWrite = DateTime.MinValue; }
 public class PccDevScan {
     public string Root; public long Dirs; public int Errors; public int SkippedLinks; public long DepthLimited; public long ToolZoneSkipped; public long InGitRepoSkipped; public double Seconds;
     public List<PccDevHit> Hits = new List<PccDevHit>();
@@ -64,7 +65,9 @@ public static class PccDevWalker {
     [DllImport("kernel32.dll")]
     static extern bool FindClose(IntPtr h);
     const uint DIR = 0x10, REPARSE = 0x400, OFFLINE = 0x1000, RECALL_ON_DATA = 0x400000, NAME_SURROGATE = 0x20000000;
-    public const int F_CARGO = 1, F_PKG = 2, F_PYPROJ = 4, F_SETUP = 8, F_GRADLE = 16, F_CMAKE = 32, F_CACHETAG = 64, F_RUSTC = 128, F_PYVENV = 256, F_LOCK = 512, F_GITDIR = 1024, F_GITFILE = 2048, F_PYREQ = 4096;
+    public const int F_CARGO = 1, F_PKG = 2, F_PYPROJ = 4, F_SETUP = 8, F_GRADLE = 16, F_CMAKE = 32, F_CACHETAG = 64, F_RUSTC = 128, F_PYVENV = 256, F_LOCK = 512, F_GITDIR = 1024, F_GITFILE = 2048, F_PYREQ = 4096, F_PYHOME = 8192;
+    // 不論在哪裡，名稱就表示是工具或程式自己管理的位置（Python 套件目錄、編輯器與工具鏈的使用者資料夾），裡面的 __pycache__、node_modules 不列為建置產物
+    static readonly HashSet<string> ZoneNames = new HashSet<string>(new string[] { "site-packages", "dist-packages", ".vscode", ".vscode-insiders", ".vscode-server", ".cursor", ".windsurf", ".cargo", ".rustup", ".nvm", "anaconda3", "miniconda3", "miniforge3", "_npx", "_cacache" }, StringComparer.OrdinalIgnoreCase);
 
     static string Long(string p) {
         if (p.StartsWith(@"\\?\")) return p;
@@ -92,6 +95,7 @@ public static class PccDevWalker {
             case "pyvenv.cfg": return F_PYVENV;
             case "package-lock.json": case "npm-shrinkwrap.json": case "pnpm-lock.yaml": case "yarn.lock": case "bun.lockb": case "bun.lock": return F_LOCK;
             case "requirements.txt": case "poetry.lock": case "uv.lock": case "pipfile.lock": case "pdm.lock": return F_PYREQ;
+            case "python.exe": return F_PYHOME;
         }
         return 0;
     }
@@ -122,6 +126,58 @@ public static class PccDevWalker {
         if ((of & F_RUSTC) != 0 || ((of & F_CACHETAG) != 0 && l == "target")) return "rust-target";
         if ((of & F_CACHETAG) != 0) return "cachedir-tag";
         return null;
+    }
+
+    // 一次量測多個資料夾（每個資料夾單執行緒，多個資料夾平行）：大小、檔案數、最近寫入的大小、最新修改時間。
+    // 找到的產物可能有數千個（例如到處都有 __pycache__），逐一從 PowerShell 呼叫 Invoke-PccWalk 太慢。
+    // 規則與 PccWalker 相同：不跟隨 junction／符號連結，只在雲端的檔案（OFFLINE、RECALL_ON_DATA）不計入大小。
+    public static PccDevSize[] Measure(string[] paths, DateTime recentCut, int threads) {
+        PccDevSize[] res = new PccDevSize[paths.Length];
+        long cut = recentCut.ToFileTime();
+        int next = -1;
+        System.Threading.ThreadStart work = delegate {
+            while (true) {
+                int i = System.Threading.Interlocked.Increment(ref next);
+                if (i >= paths.Length) break;
+                res[i] = MeasureOne(paths[i], cut);
+            }
+        };
+        int n = Math.Max(1, Math.Min(threads, 32));
+        System.Threading.Thread[] ts = new System.Threading.Thread[n];
+        for (int t = 0; t < n; t++) { ts[t] = new System.Threading.Thread(work, 256 * 1024); ts[t].IsBackground = true; ts[t].Start(); }
+        for (int t = 0; t < n; t++) ts[t].Join();
+        return res;
+    }
+    static PccDevSize MeasureOne(string root, long cut) {
+        PccDevSize s = new PccDevSize(); s.Path = root;
+        long newest = 0;
+        Stack<string> st = new Stack<string>(); st.Push(Trim(root));
+        while (st.Count > 0) {
+            string dir = st.Pop();
+            FindData d;
+            IntPtr h = FindFirstFileExW(Long(dir + @"\*"), 1, out d, 0, IntPtr.Zero, 2);
+            if (h == new IntPtr(-1)) { if (Marshal.GetLastWin32Error() != 2) s.Errors++; continue; }
+            try {
+                do {
+                    string name = d.Name;
+                    if (name == "." || name == "..") continue;
+                    if ((d.Attr & DIR) != 0) {
+                        if ((d.Attr & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) continue;
+                        st.Push(dir + @"\" + name);
+                        continue;
+                    }
+                    if ((d.Attr & (OFFLINE | RECALL_ON_DATA)) != 0) continue;
+                    long len = ((long)d.SizeHigh << 32) | d.SizeLow;
+                    long wt = ((long)(uint)d.Written.dwHighDateTime << 32) | (uint)d.Written.dwLowDateTime;
+                    s.Bytes += len; s.Files++;
+                    if (wt >= cut) s.RecentBytes += len;
+                    if (wt > newest) newest = wt;
+                } while (FindNextFileW(h, out d));
+            } catch (Exception) { s.Errors++; }
+            finally { FindClose(h); }
+        }
+        if (newest > 0) s.NewestWrite = SafeFileTime(newest);
+        return s;
     }
 
     class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; }
@@ -209,6 +265,7 @@ public static class PccDevWalker {
                                 if ((a & DIR) != 0) {
                                     if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; continue; }
                                     if (name == ".git") { own |= F_GITDIR; continue; }
+                                    if (name == "conda-meta") own |= F_PYHOME;
                                     subs.Add(name);
                                     continue;
                                 }
@@ -237,7 +294,8 @@ public static class PccDevWalker {
                             foreach (string sub in subs) {
                                 string full = cur.Path + @"\" + sub;
                                 if (sk.Contains(full)) continue;
-                                bool z = ZoneOf(full, cur.Zone);
+                                // Python 安裝或 conda 環境（有 python.exe 或 conda-meta）底下、以及 ZoneNames 的資料夾：工具自己管理
+                                bool z = ZoneOf(full, cur.Zone || (own & F_PYHOME) != 0 || ZoneNames.Contains(sub));
                                 string nk = NameKind(sub);
                                 if (nk != null) { if (z) zoneSkipped++; else if (inRepo && !repos) repoSkipped++; else Hit(full, nk, own, 0); continue; }
                                 if (!z) { string pk = ParentKind(sub, own); if (pk != null) { if (inRepo && !repos) repoSkipped++; else Hit(full, pk, own, 0); continue; } }
@@ -350,7 +408,7 @@ if ($claudeTemp) { $skip.Add($claudeTemp) }
 foreach ($c in $codexRoots) { $skip.Add($c) }
 # 程式或工具自己管理的位置：裡面的 node_modules、venv 是程式的一部分（VS Code 擴充功能、npm 全域套件、pipx 等），刪了會壞
 $U = $env:USERPROFILE
-$zone = @($env:APPDATA, $env:LOCALAPPDATA) + @('.vscode', '.vscode-insiders', '.vscode-server', '.cursor', '.windsurf', '.nvm', '.rustup', '.cargo', 'go', '.m2', '.gradle', '.conda', 'anaconda3', 'miniconda3', '.pyenv', '.local', 'scoop', '.bun', '.deno', '.npm', '.codex', '.claude' | ForEach-Object { Join-Path $U $_ }) | Where-Object { $_ }
+$zone = @($env:APPDATA, $env:LOCALAPPDATA) + @('.vscode', '.vscode-insiders', '.vscode-server', '.cursor', '.windsurf', '.nvm', '.rustup', '.cargo', 'go', '.m2', '.gradle', '.conda', 'anaconda3', 'miniconda3', '.pyenv', '.local', 'scoop', '.bun', '.deno', '.npm', '.codex', '.claude', '.cache' | ForEach-Object { Join-Path $U $_ }) | Where-Object { $_ }
 $zoneExit = @($env:TEMP, $env:TMP) | Where-Object { $_ } | ForEach-Object { Resolve-PccRealPath $_ } | Where-Object { $_ }
 
 Write-Verbose ("[{0:N1}s] 程序快照" -f ((Get-Date) - $t0).TotalSeconds)
@@ -419,12 +477,13 @@ $kindInfo = @{
 
 Write-Verbose ("[{0:N1}s] 建置產物" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 建置產物 ----
-$hits = @($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique
+$hits = @(@($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique)
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}
 $allForTotal = New-Object System.Collections.Generic.List[object]
-foreach ($h in $hits) {
-    $s = Invoke-PccWalk -Root $h.Path -OlderThan $recentCut -Threads 4
+$sizes = if ($hits.Count) { [PccDevWalker]::Measure([string[]]@($hits | ForEach-Object { $_.Path }), $recentCut, $Threads) } else { @() }
+for ($hi = 0; $hi -lt $hits.Count; $hi++) {
+    $h = $hits[$hi]; $s = $sizes[$hi]
     $info = $kindInfo[$h.Kind]
     # 所屬專案：上層資料夾。只靠資料夾本身判斷的 cargo target（例如共用的 CARGO_TARGET_DIR）與 CACHEDIR.TAG 沒有對應的專案
     $project = Split-Path $h.Path -Parent
@@ -438,7 +497,7 @@ foreach ($h in $hits) {
         continue
     }
     $reasons = @(Get-PccUsers -Path $h.Path -Project $project)
-    $recent = ([int64]$s.Bytes - [int64]$s.OldBytes) -gt 0
+    $recent = [int64]$s.RecentBytes -gt 0
     if ($recent) { $reasons += (Msg "最近 $RecentHours 小時內有寫入" "written in the last $RecentHours hours") }
     $allForTotal[$allForTotal.Count - 1].InUse = [bool]$reasons.Count
     $extra = [ordered]@{}
@@ -576,7 +635,12 @@ Write-Verbose ("[{0:N1}s] 大型映像與封存" -f ((Get-Date) - $t0).TotalSeco
 $wslDisks = @{}
 foreach ($k in @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue)) {
     $bp = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue)
-    if ($bp -and $bp.BasePath) { $wslDisks[(Get-PccNorm (Join-Path ($bp.BasePath -replace '^\\\\\?\\', '') 'ext4.vhdx'))] = "$($bp.DistributionName)" }
+    if ($bp -and $bp.BasePath) {
+        # BasePath 可能是 junction（例如搬到其他磁碟後留下的連結），實際位置也要排除
+        $base = $bp.BasePath -replace '^\\\\\?\\', ''
+        $vhd = if ($bp.VhdFileName) { $bp.VhdFileName } else { 'ext4.vhdx' }
+        foreach ($b in @($base, (Resolve-PccRealPath $base)) | Where-Object { $_ }) { $wslDisks[(Get-PccNorm (Join-Path $b $vhd))] = "$($bp.DistributionName)" }
+    }
 }
 $attached = @{}
 try { foreach ($d in @(Get-CimInstance -Namespace 'root\Microsoft\Windows\Storage' -ClassName MSFT_Disk -ErrorAction Stop)) { if ($d.Location -and $d.Location -match '\.(vhdx?|iso)$') { $attached[(Get-PccNorm $d.Location)] = $true } } } catch { }
@@ -591,6 +655,9 @@ foreach ($f in $bigFiles) {
     if ($wslDisks.ContainsKey($np)) { $reason = Msg "WSL 發行版「$($wslDisks[$np])」的虛擬磁碟（要縮小請見 cleanup-catalog 的 WSL 項目）" "virtual disk of WSL distribution ""$($wslDisks[$np])"" (to shrink it see the WSL entry in cleanup-catalog)" }
     elseif ($np -match '\\docker\\' -and $ext -in '.vhdx', '.vhd') { $reason = Msg 'Docker Desktop 的虛擬磁碟（用 Docker 的清理功能處理）' 'Docker Desktop virtual disk (use Docker''s own cleanup)' }
     elseif ($np -match '\\programdata\\microsoft\\windows\\virtual hard disks\\') { $reason = Msg 'Hyper-V 虛擬機的磁碟（用 Hyper-V 管理員處理）' 'Hyper-V VM disk (manage it in Hyper-V Manager)' }
+    elseif ($np -match '\\programdata\\microsoft\\windows\\containers\\') { $reason = Msg 'Windows 容器／沙箱的磁碟（由 Windows 管理）' 'Windows container / Sandbox disk (managed by Windows)' }
+    elseif ($np -match '\\swap\.vhdx$') { $reason = Msg 'WSL 2 的交換檔（WSL 執行時自動建立與管理）' 'WSL 2 swap file (created and managed by WSL)' }
+    elseif ($np -match '\\claude\\vm_bundles\\') { $reason = Msg 'Claude 桌面版的虛擬機映像（由 Claude 管理，不要手動刪除）' 'Claude desktop app VM image (managed by Claude; do not delete by hand)' }
     elseif ($attached.ContainsKey($np)) { $reason = Msg '目前掛載中的虛擬磁碟' 'virtual disk currently attached' }
     elseif ($ext -in '.vhdx', '.vhd', '.vmdk', '.qcow2' -and [PccDevNative]::LockState($f.Path) -eq 1) { $reason = Msg '被其他程式獨占開啟（虛擬機或系統正在使用）' 'opened exclusively by another program (a VM or the system is using it)' }
     if ($reason) { $excluded.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; AllocatedBytes = [int64]$alloc; Reason = $reason }); continue }
@@ -643,7 +710,7 @@ $result = [ordered]@{
         (Msg '全部只讀取：沒有刪除、搬移或修改任何檔案，也沒有執行 npm、cargo、git 等工具。' 'Read-only: nothing was deleted, moved or changed, and no npm, cargo, git or similar tool was run.'),
         (Msg '合計只算最外層的項目（例如 Codex 任務裡的映像不重複相加）。' 'Totals count only the outermost items (an image inside a Codex task is not added twice).'),
         (Msg 'git 專案與 worktree 裡的建置產物（inGitRepoSkipped 是略過的數量）與 worktree 本身由 scan-git-projects.ps1 判斷，這裡不列出。' 'Build artifacts inside git repositories and worktrees (inGitRepoSkipped is how many were skipped), and the worktrees themselves, are judged by scan-git-projects.ps1 and not listed here.'),
-        (Msg 'AppData、~\.vscode、~\.cargo 等程式自己管理的位置裡的 node_modules、venv 是程式的一部分，不列出。' 'node_modules and venvs inside locations managed by programs (AppData, ~\.vscode, ~\.cargo, ...) are part of those programs and are not listed.'),
+        (Msg 'AppData、.vscode、.cargo、site-packages、Python 安裝與 conda 環境等程式自己管理的位置裡的 node_modules、venv、__pycache__ 是程式的一部分，不列出。' 'node_modules, venvs and __pycache__ inside locations managed by programs (AppData, .vscode, .cargo, site-packages, Python installs, conda environments, ...) are part of those programs and are not listed.'),
         (Msg '「使用中」是根據程序的工作目錄、執行檔、命令列與最近的寫入時間推測；讀不到工作目錄的程序（其他使用者、32 位元、受保護程序）不會被偵測到。' '"In use" is inferred from process working directories, executables, command lines and recent writes; processes whose working directory cannot be read (other users, 32-bit, protected) are not detected.'),
         (Msg 'Data Deduplication（重複資料刪除）磁碟區上的大小是邏輯大小，會高估實際佔用。' 'Sizes on Data Deduplication volumes are logical sizes and overstate actual usage.')
     )
@@ -678,7 +745,7 @@ foreach ($k in $catNames.Keys) {
     }
 }
 if ($result.smallItems.Count) { Add-PccLine ''; Add-PccLine ((Msg "小於 $MinItemMB MB 未逐項列出：" "Not listed individually (under $MinItemMB MB): ") + ((@($result.smallItems | ForEach-Object { "$($_.Label) $($_.Count) / $(Format-PccSize $_.Bytes)" })) -join $sep)) }
-if ($excluded.Count) { Add-PccLine ''; Add-PccLine (Msg "排除的虛擬磁碟（正在使用，不要刪除）：$($excluded.Count) 個，$(Format-PccSize (Get-PccSum $excluded))" "Excluded virtual disks (in use, do not delete): $($excluded.Count), $(Format-PccSize (Get-PccSum $excluded))"); foreach ($e in ($excluded | Select-Object -First 5)) { Add-PccLine ("  {0,10}  {1}  {2}" -f (Format-PccSize $e.Bytes), $e.Path, $e.Reason) } }
+if ($excluded.Count) { Add-PccLine ''; Add-PccLine (Msg "排除的虛擬磁碟（正在使用或由程式管理，不要手動刪除）：$($excluded.Count) 個，$(Format-PccSize (Get-PccSum $excluded))" "Excluded virtual disks (in use or managed by a program; do not delete by hand):$($excluded.Count), $(Format-PccSize (Get-PccSum $excluded))"); foreach ($e in ($excluded | Select-Object -First 5)) { Add-PccLine ("  {0,10}  {1}  {2}" -f (Format-PccSize $e.Bytes), $e.Path, $e.Reason) } }
 Add-PccLine ''
 Add-PccLine (Msg '每一項的建議做法與「刪除前要先確認的事」在 dev-artifacts.json 的 Method、CheckBefore。這些項目桌面版不會自動清理。' 'The suggested method and checklist for each item are in Method and CheckBefore in dev-artifacts.json. The desktop app never cleans these automatically.') -Force
 if ($omitted) { $lines.Add((Msg "…另有 $omitted 行未顯示，完整清單見 dev-artifacts.json" "...$omitted more lines not shown; see dev-artifacts.json for the full list")) }

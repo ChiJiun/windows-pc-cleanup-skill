@@ -35,6 +35,7 @@ export type ToolName =
   | "scan_installed_apps"
   | "scan_startup"
   | "health_check"
+  | "scan_memory"
   | "measure_free"
   | "clear_folder"
   | "clean_old_files"

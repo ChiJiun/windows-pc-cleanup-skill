@@ -326,6 +326,59 @@ try {
     Assert (@($hc.performanceSettings | Where-Object { -not $_.Advice -or $_.Status -notin 'ok', 'notice', 'unknown' }).Count -eq 0) '每一項都有白話建議與狀態'
     Assert (@($hc.findings | Where-Object { $_.Severity -notin 'critical', 'warn', 'info' }).Count -eq 0) 'findings 嚴重度合法'
 
+    Write-Host '== scan-memory：洩漏與孤兒偵測（只結束測試自己建立的程序） =='
+    $memCode = @(Get-Content -LiteralPath (Join-Path $scripts 'scan-memory.ps1') -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
+    $memHits = @($memCode | Where-Object { $_ -match $danger -or $_ -match '\.Kill\(|Stop-Process|taskkill|Set-Content|Out-File|Add-Content' })
+    Assert ($memHits.Count -eq 0) "scan-memory.ps1 沒有結束程序、刪除或寫檔的指令（$($memHits -join ' | ')）"
+    $marker = 'pcc-mem-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 100; `$i++) { [void]`$l.Add((New-Object byte[] (4MB))); Start-Sleep -Milliseconds 200 }; Start-Sleep 60 # $marker-leak"
+    $orphanPidFile = Join-Path $work 'orphan-pid.txt'
+    $parentCmd = "`$c = Start-Process -FilePath '$ps' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120 # $marker-orphan' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$orphanPidFile', [string]`$c.Id)"
+    $leakProc = $null; $orphanPid = $null
+    try {
+        $leakProc = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', $leakCmd -WindowStyle Hidden -PassThru
+        $parentProc = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', $parentCmd -WindowStyle Hidden -PassThru
+        $parentProc.WaitForExit(30000) | Out-Null
+        if (Test-Path $orphanPidFile) { $orphanPid = [int]([IO.File]::ReadAllText($orphanPidFile).Trim()) }
+        Assert ($parentProc.HasExited -and $orphanPid) "測試用的父程序已結束、孤兒子程序已建立（PID $orphanPid）"
+        Start-Sleep -Milliseconds 1500
+        $memSession = Join-Path $work 'mem-session'
+        $memOut = Run 'scan-memory.ps1' @('-SessionDir', $memSession, '-SampleSeconds', '6')
+        $mj = Read-PccJson (Join-Path $memSession 'memory.json')
+        Assert ($null -ne $mj -and $mj.system.commitLimitBytes -gt 0 -and $mj.system.ramTotalBytes -gt 0) 'memory.json 有系統層數據'
+        Assert ($memOut.Length -le 5000) "文字輸出在 5000 字內（$($memOut.Length)）"
+        Assert ($memOut -match '^記憶體分析完成') '文字輸出以結論開頭'
+        $leakRow = @($mj.growing | Where-Object { $_.Pid -eq $leakProc.Id })
+        Assert ($leakRow.Count -eq 1 -and $leakRow[0].PrivateGrowing -and $leakRow[0].PrivateMBPerMin -gt 0) "偵測到持續成長的測試程序（PID $($leakProc.Id)）"
+        Assert (@($mj.findings | Where-Object Kind -eq 'leak').Count -eq 1) '有洩漏的結論'
+        $orphanRow = @($mj.orphans | Where-Object { $_.Pid -eq $orphanPid })
+        Assert ($orphanRow.Count -eq 1 -and $orphanRow[0].Start) "偵測到父程序已結束的測試程序並附啟動時間（PID $orphanPid）"
+        Assert (@($mj.findings | Where-Object Kind -eq 'orphans').Count -eq 1) '有孤兒程序的結論'
+        Assert (@($mj.findings | Where-Object { $_.Severity -notin 'critical', 'warn', 'info' -or -not $_.Title -or -not $_.Advice -or -not $_.UserAction }).Count -eq 0) '每個結論都有嚴重度、標題、建議與使用者要做的事'
+        Assert (@($mj.apps).Count -gt 0 -and @($mj.byName).Count -gt 0) '有依應用程式與依程式名稱的彙總'
+        Assert ($null -ne $mj.wsl -and $null -ne $mj.wsl.wslconfig) '有 WSL 區段'
+        $memJsonText = [IO.File]::ReadAllText((Join-Path $memSession 'memory.json'))
+        Assert (-not $env:USERPROFILE -or $memJsonText.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -lt 0) 'memory.json 中的使用者資料夾已換成 %USERPROFILE%'
+        $memEn = Run 'scan-memory.ps1' @('-SessionDir', $memSession, '-SampleSeconds', '0', '-Lang', 'en')
+        Assert ($memEn -match '^Memory analysis done' -and $memEn -notmatch '[一-鿿]') '英文輸出沒有中文'
+        # health-check 會沿用 30 分鐘內的 memory.json，並把記憶體結論併入
+        Run 'health-check.ps1' @('-SessionDir', $memSession, '-CpuSamples', '1', '-EventDays', '1') | Out-Null
+        $hm = Read-PccJson (Join-Path $memSession 'health.json')
+        $memTitles = @((Read-PccJson (Join-Path $memSession 'memory.json')).findings | ForEach-Object Title)
+        Assert ($memTitles.Count -eq 0 -or @($hm.findings | Where-Object { $memTitles -contains $_.Title }).Count -eq $memTitles.Count) 'health-check 併入記憶體結論'
+        Run 'build-report.ps1' @('-SessionDir', $memSession) | Out-Null
+        $mh = [IO.File]::ReadAllText((Join-Path $memSession 'report.html'), [Text.Encoding]::UTF8)
+        Assert ($mh -match '記憶體分析' -and $mh -match '父程序已結束的程序') '報告呈現記憶體分析與孤兒程序'
+    } finally {
+        # 只結束這個測試自己建立的程序，並再次以命令列中的標記確認
+        foreach ($tp in @($(if ($leakProc) { $leakProc.Id }), $orphanPid)) {
+            if (-not $tp) { continue }
+            $cp = Get-CimInstance Win32_Process -Filter "ProcessId=$tp" -ErrorAction SilentlyContinue
+            if ($cp -and "$($cp.CommandLine)" -like "*$marker*") { Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    Assert (-not (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { "$($_.CommandLine)" -like "*$marker*" -and "$($_.CommandLine)" -notlike '*Get-CimInstance*' })) '測試建立的程序都已清掉'
+
     Write-Host '== 報告呈現新的掃描結果 =='
     $repSession = Join-Path $work 'rep-session'; New-Item -ItemType Directory -Path $repSession | Out-Null
     Save-PccJson ([ordered]@{ items = @([ordered]@{ Id = 'windows-old'; Name = 'Windows.old <b>'; Path = 'C:\Windows.old'; Bytes = 5GB; Status = 'ok'; Measure = 'measured'; Risk = 'C'; Method = '設定 > 系統 > 儲存空間'; Note = ''; AdminSteps = '' },

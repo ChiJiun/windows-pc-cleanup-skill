@@ -404,7 +404,8 @@ try {
     $memHits = @($memCode | Where-Object { $_ -match $danger -or $_ -match '\.Kill\(|Stop-Process|taskkill|Set-Content|Out-File|Add-Content' })
     Assert ($memHits.Count -eq 0) "scan-memory.ps1 沒有結束程序、刪除或寫檔的指令（$($memHits -join ' | ')）"
     $marker = 'pcc-mem-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 100; `$i++) { [void]`$l.Add((New-Object byte[] (4MB))); Start-Sleep -Milliseconds 200 }; Start-Sleep 60 # $marker-leak"
+    # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）
+    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 10; `$j++) { [void]`$l.Add((New-Object System.Threading.ManualResetEvent `$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
     $orphanPidFile = Join-Path $work 'orphan-pid.txt'
     $parentCmd = "`$c = Start-Process -FilePath '$ps' -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120 # $marker-orphan' -WindowStyle Hidden -PassThru; [IO.File]::WriteAllText('$orphanPidFile', [string]`$c.Id)"
     $leakProc = $null; $orphanPid = $null
@@ -422,7 +423,7 @@ try {
         Assert ($memOut.Length -le 5000) "文字輸出在 5000 字內（$($memOut.Length)）"
         Assert ($memOut -match '^記憶體分析完成') '文字輸出以結論開頭'
         $leakRow = @($mj.growing | Where-Object { $_.Pid -eq $leakProc.Id })
-        Assert ($leakRow.Count -eq 1 -and $leakRow[0].PrivateGrowing -and $leakRow[0].PrivateMBPerMin -gt 0) "偵測到持續成長的測試程序（PID $($leakProc.Id)）"
+        Assert ($leakRow.Count -eq 1 -and $leakRow[0].HandlesGrowing -and $leakRow[0].HandlesPerMin -gt 0) "偵測到 Handle 持續成長的測試程序（PID $($leakProc.Id)）"
         Assert (@($mj.findings | Where-Object Kind -eq 'leak').Count -eq 1) '有洩漏的結論'
         $orphanRow = @($mj.orphans | Where-Object { $_.Pid -eq $orphanPid })
         Assert ($orphanRow.Count -eq 1 -and $orphanRow[0].Start) "偵測到父程序已結束的測試程序並附啟動時間（PID $orphanPid）"

@@ -21,5 +21,5 @@ What this skill does differently:
 - Focuses on Windows and handles Windows-specific pitfalls such as junctions, hard links, UIPI, and PowerShell 5.1 encoding.
 - Combines cleanup, file organization, and hardware/software health checks in one workflow, ending with a traceable HTML report.
 - Finds cleanable space by general rules (cache folder names, versioned siblings, gitignore plus project file) rather than a hand-kept list for every app.
-- Checks git repositories against freshly fetched remotes before calling anything removable, and never deletes a repository by script.
+- Checks git repositories against their remotes (offline by default; freshly fetched with `-Fetch`) before calling anything removable, never runs commands from a repository's own git config, and never deletes a repository by script.
 - Every script that changes the computer runs as a dry run by default, and every action is written to `actions.jsonl` along with how to undo it.

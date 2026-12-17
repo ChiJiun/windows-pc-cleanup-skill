@@ -110,9 +110,11 @@ if (Test-Path -LiteralPath $dotCache) {
 }
 
 # ---- 2. 舊版本殘留 ----
-$verRe1 = '^(?<stem>.+?)[-_ ]?v?(?<ver>\d+(?:\.\d+)+)(?<tail>-[A-Za-z][\w-]*)?$'
+# 名稱前段（stem）必須以非數字、非「.」結尾，否則純版本號的資料夾（1.9.0、13.0.1）會把開頭的數字當成名稱，被分錯組、比錯大小
+$verRe1 = '^(?:(?<stem>.*?[^\d.])[-_ ]?)?v?(?<ver>\d+(?:\.\d+)+)(?<tail>-[A-Za-z][\w-]*)?$'
 $verRe2 = '^(?<stem>.+[-_])(?<ver>\d{3,})$'
-function ConvertTo-VersionKey([string]$V) { (@($V.Split('.') | ForEach-Object { $_.PadLeft(10, '0') }) -join '.') }
+# 每一段數字補零到同樣長度後依字元序比較：1.10 > 1.9、1.2.1 > 1.2、13.0.1 > 1.9.0
+function ConvertTo-VersionKey([string]$V) { (@($V.Split('.') | ForEach-Object { $_.TrimStart('0').PadLeft(20, '0') }) -join '.') }
 $parents = New-Object System.Collections.Generic.List[string]
 $dotRoots = @(Get-ChildItem -LiteralPath $U -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith('.') -and $_.Name -notin '.ssh', '.gnupg', '.git' -and -not (Test-PccReparsePoint $_) } | ForEach-Object { $_.FullName })
 foreach ($root in @($L, $R, (Join-Path $L 'Programs')) + $dotRoots | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) {

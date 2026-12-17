@@ -1,13 +1,15 @@
 ﻿# 唯讀：找出電腦上的 git 專案與 worktree，用 git 判斷有沒有推送、合併，是否需要保留。
-# 預設會對每個遠端執行 git fetch（不帶 --prune，不改動任何分支），讓判斷依據最新的遠端狀態；
-# fetch 不會跳出帳密視窗或等待輸入，失敗或逾時就改用上次 fetch 的資料並在結果中標示。加 -NoFetch 可完全不連網。
+# 預設不連網，判斷依上次 fetch 的資料（主資料夾因此一律保留）。加 -Fetch 才會對每個遠端執行 git fetch
+# （不帶 --prune、不改動任何分支、不觸發自動 gc／maintenance），讓判斷依據最新的遠端狀態；fetch 會更新 .git 裡的遠端追蹤分支。
+# fetch 不會跳出帳密視窗或等待輸入，失敗或逾時就改用上次 fetch 的資料並在結果中標示。
+# repo 自己設定裡會執行指令的項目（core.fsmonitor、filter、hook、認證程式、ssh 指令等）不會執行，見 common.ps1 的 Get-PccGitGuard。
 # 本腳本只讀取與量測，不刪除任何東西。清理專案產物用 clean-project-artifacts.ps1，移除 worktree 用 remove-worktree.ps1，兩者都要確認後才會動作。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
     # 要找專案的位置；預設是使用者資料夾，以及每顆本機固定磁碟的根目錄（略過 Windows、Program Files、ProgramData、Users）
     [string[]]$Roots,
     [int]$MaxDepth = 8,
-    [switch]$NoFetch,
+    [switch]$Fetch,
     [int]$FetchTimeoutSeconds = 60,
     # 最後一次提交與檔案修改都在這幾天內，就視為「最近還在用」而建議保留
     [int]$RecentDays = 30,
@@ -65,7 +67,8 @@ $reasonText = @{
     'branches-unpushed'  = (Msg '其他本機分支有提交還沒推送' 'other local branches have commits not pushed')
     'no-remote'          = (Msg '沒有設定遠端，這裡是唯一的一份' 'has no remote, so this is the only copy')
     'fetch-failed'       = (Msg '無法連線到遠端確認，結果依上次 fetch 的資料' 'could not reach the remote to confirm; based on the last fetch')
-    'fetch-skipped'      = (Msg '沒有 fetch（-NoFetch），結果依上次 fetch 的資料' 'not fetched (-NoFetch); based on the last fetch')
+    'fetch-skipped'      = (Msg '沒有 fetch（未加 -Fetch），結果依上次 fetch 的資料' 'not fetched (no -Fetch); based on the last fetch')
+    'links'              = (Msg '資料夾裡有 junction 或符號連結；移除時可能連同連結指向的外部資料一起刪掉' 'contains junctions or symbolic links; removing it could delete the data they point to')
     'linked-worktrees'   = (Msg '還有其他 worktree 依附在這個專案' 'other worktrees depend on this repository')
     'detached-unique'    = (Msg 'HEAD 不在任何分支上，且有其他地方沒有的提交' 'HEAD is detached and has commits that exist nowhere else')
     'locked'             = (Msg 'worktree 被鎖定（git worktree lock）' 'the worktree is locked (git worktree lock)')
@@ -138,17 +141,22 @@ foreach ($g in $groups.Values) {
     $remoteNames = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('remote') -TimeoutSeconds 15).Out
     $remotes = New-Object System.Collections.Generic.List[object]
     $excludeArgs = New-Object System.Collections.Generic.List[string]
-    $fetchStatus = if (-not $remoteNames.Count) { 'no-remote' } elseif ($NoFetch) { 'skipped' } else { 'ok' }
+    $fetchStatus = if (-not $remoteNames.Count) { 'no-remote' } elseif (-not $Fetch) { 'skipped' } else { 'ok' }
+    # fetch 會用到 repo 設定裡的認證程式、ssh 指令等：先取得覆寫參數，讀不到就不 fetch
+    $netGuard = if ($Fetch -and $remoteNames.Count) { Get-PccGitGuard -Repo $runIn } else { $null }
     foreach ($rn in $remoteNames) {
         $url = (Invoke-PccGit -Repo $runIn -Arguments @('remote', 'get-url', $rn) -TimeoutSeconds 15).Out
         $st = 'skipped'; $err = ''
-        if (-not $NoFetch) {
-            $f = Invoke-PccGit -Repo $runIn -Arguments @('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', $rn) -TimeoutSeconds $FetchTimeoutSeconds
+        if ($Fetch -and -not $netGuard.Ok) { $st = 'failed'; $err = $netGuard.Error; $fetchStatus = 'failed' }
+        elseif ($Fetch) {
+            # repo 設定裡的 uploadpack 會在本機執行（本機路徑的遠端），改用標準的 git-upload-pack
+            $up = if ($netGuard.UploadPackRemotes -contains $rn) { @('--upload-pack=git-upload-pack') } else { @() }
+            $f = Invoke-PccGit -Repo $runIn -Config $netGuard.Config -ExtraEnv $netGuard.Env -Arguments (@('fetch', '--quiet', '--no-tags', '--no-recurse-submodules') + $up + @($rn)) -TimeoutSeconds $FetchTimeoutSeconds
             $st = if ($f.TimedOut) { 'timeout' } elseif ($f.Code -eq 0) { 'ok' } else { 'failed' }
             if ($st -ne 'ok') { $err = (($f.Err -split "`n") | Where-Object { $_ } | Select-Object -First 1); $fetchStatus = 'failed' }
             else {
                 # 遠端已刪除、但本機還留著的追蹤分支不能當成「已推送」的依據：用 ls-remote 取得遠端現有的分支，排除其他的
-                $ls = Invoke-PccGit -Repo $runIn -Arguments @('ls-remote', '--heads', $rn) -TimeoutSeconds $FetchTimeoutSeconds
+                $ls = Invoke-PccGit -Repo $runIn -Config $netGuard.Config -ExtraEnv $netGuard.Env -Arguments (@('ls-remote', '--heads') + $up + @($rn)) -TimeoutSeconds $FetchTimeoutSeconds
                 if ($ls.Code -eq 0) {
                     $live = @{}
                     foreach ($l in (Get-PccGitLines $ls.Out)) { if ($l -match 'refs/heads/(.+)$') { $live[$Matches[1]] = $true } }
@@ -205,7 +213,7 @@ foreach ($g in $groups.Values) {
         $reasons = New-Object System.Collections.Generic.List[string]
         $info = [ordered]@{
             Path = $w.Path; IsMain = $isMain; Exists = $exists; Branch = $w.Branch; Detached = $w.Detached; Locked = $w.Locked; Prunable = $w.Prunable
-            LastCommit = ''; LastWrite = ''; Modified = 0; Untracked = 0; IgnoredLocal = @(); HeadUnpushed = -1; HeadMerged = $false
+            LastCommit = ''; LastWrite = ''; Modified = 0; Untracked = 0; IgnoredLocal = @(); Links = @(); HeadUnpushed = -1; HeadMerged = $false
             Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0; Verdict = ''; Tier = ''; Reasons = @(); ReasonText = @()
         }
         if (-not $exists) {
@@ -216,6 +224,9 @@ foreach ($g in $groups.Values) {
             # .git 另外量：剛才的 fetch 會更新裡面的檔案，不能拿來判斷「最近有沒有在用」
             $dotGit = Join-Path $w.Path '.git'
             $walk = Invoke-PccWalk -Root $w.Path -Skip (@($nested) + $dotGit) -OlderThan $recentCut
+            # 走訪不跟進連結，也不會進入找專案時略過的資料夾（例如 node_modules）：在這裡補查連結與藏在裡面的其他 git 專案
+            $innerGit = @($walk.GitMarkers | Where-Object { $_ -ne $dotGit })
+            $info.Links = @($walk.LinkSamples | Select-Object -First 5)
             $info.Bytes = [int64]$walk.Bytes
             if (Test-Path -LiteralPath $dotGit -PathType Container) { $info.Bytes += [int64](Invoke-PccWalk -Root $dotGit).Bytes }
             $recentChange = ($walk.Bytes -gt $walk.OldBytes)
@@ -232,7 +243,12 @@ foreach ($g in $groups.Values) {
                 if (-not $state.Ok) { $reasons.Add('git-error') }
                 $info.Modified = $state.Modified; $info.Untracked = $state.Untracked
                 $info.IgnoredLocal = @($state.IgnoredLocal | Select-Object -First 20)
-                $arts = foreach ($a in $state.ArtifactDirs) { [pscustomobject]@{ Path = $a.Path; Kind = $a.Kind; Bytes = [int64](Invoke-PccWalk -Root $a.Path).Bytes } }
+                $arts = foreach ($a in $state.ArtifactDirs) {
+                    $aw = Invoke-PccWalk -Root $a.Path
+                    # 裡面有其他 git 專案（.git）的產物資料夾不能清，也不列出
+                    if ($aw.GitMarkers.Count) { continue }
+                    [pscustomobject]@{ Path = $a.Path; Kind = $a.Kind; Bytes = [int64]$aw.Bytes }
+                }
                 $info.Artifacts = @($arts | Where-Object { $_.Bytes -ge ([int64]$MinArtifactMB * 1MB) } | Sort-Object Bytes -Descending)
                 $info.ArtifactBytes = [int64]0; foreach ($a in $info.Artifacts) { $info.ArtifactBytes += $a.Bytes }
                 if ($info.Modified) { $reasons.Add('modified') }
@@ -241,7 +257,9 @@ foreach ($g in $groups.Values) {
             }
             if ($w.Locked) { $reasons.Add('locked') }
             # 刪除這個資料夾會連同裡面的其他專案或 worktree 一起刪掉
-            if ($nested.Count) { $reasons.Add('nested-repos') }
+            if ($nested.Count -or $innerGit.Count) { $reasons.Add('nested-repos') }
+            # git worktree remove 會跟進 junction 刪掉外部的資料，有連結就不判為可移除
+            if ($walk.SkippedLinks -gt 0) { $reasons.Add('links') }
             if ($isSub) { $reasons.Add('submodule') }
             if ($isMain) {
                 # 刪除主資料夾等於刪掉整個 repo：所有分支、stash 都會一起消失
@@ -295,7 +313,7 @@ $sumOf = { param($list, $prop) $s = [int64]0; foreach ($x in $list) { $s += [int
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     gitFound = $true; gitVersion = $gitVersion
-    fetch = [ordered]@{ enabled = (-not $NoFetch); timeoutSeconds = $FetchTimeoutSeconds }
+    fetch = [ordered]@{ enabled = [bool]$Fetch; timeoutSeconds = $FetchTimeoutSeconds }
     recentDays = $RecentDays
     roots = @($rootInfo)
     durationSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)

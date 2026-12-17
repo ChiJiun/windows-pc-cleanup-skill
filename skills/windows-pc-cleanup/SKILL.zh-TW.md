@@ -13,7 +13,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 
 ## 最高原則（每一步都適用）
 
-1. **先看、後問、再動。** 掃描一律唯讀。任何刪除、搬移、解除安裝、結束程序、改設定之前，都要先把「要做什麼、影響多大、能不能還原」講清楚，等使用者明確同意。前一輪的同意不能延伸到下一批。
+1. **先看、後問、再動。** 掃描一律唯讀（唯一會連網的 `scan-git-projects.ps1 -Fetch` 只更新 `.git` 裡的遠端追蹤分支，使用者同意後才用）。任何刪除、搬移、解除安裝、結束程序、改設定之前，都要先把「要做什麼、影響多大、能不能還原」講清楚，等使用者明確同意。前一輪的同意不能延伸到下一批。
 2. **預設試跑。** `clean-old-files.ps1`、`clear-folder.ps1`、`organize-apply.ps1`、`organize-undo.ps1` 不加 `-Apply` 只會列出結果。先跑一次試跑，把數字給使用者看，同意後才加 `-Apply`。
 3. **能進資源回收筒就不要永久刪除。** 永久刪除使用者資料（清空資源回收筒、刪虛擬機、`unregistervm --delete`、不經資源回收筒刪除使用者檔案）要另外單獨確認，並明講「無法復原」。
    - **唯一的例外是 A 類的暫存與快取**（Temp 舊檔、應用程式快取、套件管理器快取）：它們會自動重建、沒有還原價值，送資源回收筒只會拖慢速度又占空間，所以 `clean-old-files.ps1`（未加 `-Recycle`）和 `clear-folder.ps1` 會直接刪除。詢問 A 類時必須明講「這些會直接刪除、不進資源回收筒」，使用者同意 A 類即視為同意這一點；沒講就不算同意。
@@ -65,7 +65,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
 | `scan-installed-apps.ps1` | 已安裝程式（Uninstall 登錄機碼：HKLM 64／32 位元與 HKCU）：發行者、版本、安裝日期、估計與實測大小、位置、有沒有 `UninstallString`、最後使用的線索 | 只列出，不解除安裝。約 2～4 分鐘（主要花在量測安裝資料夾大小；加 `-SkipFolderSize` 不到 1 分鐘） |
 | `scan-app-data.ps1` | 用**通則**找空間，不需要逐一記住每個程式：依名稱找快取資料夾（`AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`ShaderCache`、`DXCache`、`Cache`…，以及 `~\.cache` 底下每個工具的資料夾）；同一層有較新版本、而且 90 天沒有任何檔案變動的舊版本（例如 `IntelliJIdea2026.3` 旁的 `IntelliJIdea2024.1`、`chromium-1140` 旁的 `chromium-1091`）；大型資料夾（`~\.ollama`、`~\.android`、`AppData` 裡的大資料夾）與其中多少比例很久沒動 | 在 `scan-cleanup-targets.ps1` 之後執行，已列過的位置不會重複列。已知程式在 `Hint` 附上官方清理方式（Playwright、JetBrains、Ollama、DirectX 著色器快取、編輯器擴充功能、Android、Docker、LM Studio、Hugging Face）。項目是 A 類（瀏覽器核心與顯示卡快取）或 B 類 |
-| `scan-git-projects.ps1` | 使用者資料夾與各磁碟根目錄底下所有 git 專案與 worktree：每個資料夾的內容有沒有推送（**先對每個遠端 fetch**，關閉帳密提示並有逾時）、有沒有合併進預設分支、有沒有未提交／未追蹤／stash／只存在本機的被忽略檔案，並給出判斷：`keep`、`keep-artifacts-ok`、`removable` 或 `prune` 與原因。也列出被 gitignore 排除、且和專案檔相符的專案產物（`node_modules`、`target`、`.venv`、`bin`／`obj`…） | fetch 只更新遠端追蹤分支（不加 `--prune`、不合併）。加 `-NoFetch` 完全不連網，`-Roots` 只掃專案所在位置。連不到遠端時會標示並改用上次 fetch 的資料 |
+| `scan-git-projects.ps1` | 使用者資料夾與各磁碟根目錄底下所有 git 專案與 worktree：每個資料夾的內容有沒有推送（預設不連網，依上次 fetch 的資料；加 `-Fetch` 會**先對每個遠端 fetch**，關閉帳密提示並有逾時）、有沒有合併進預設分支、有沒有未提交／未追蹤／stash／只存在本機的被忽略檔案，並給出判斷：`keep`、`keep-artifacts-ok`、`removable` 或 `prune` 與原因。也列出被 gitignore 排除、且和專案檔相符的專案產物（`node_modules`、`target`、`.venv`、`bin`／`obj`…） | 預設不連網，所以主資料夾一律 `keep`（`fetch-skipped`）。使用者同意後加 `-Fetch`：只更新遠端追蹤分支（不加 `--prune`、不合併、不觸發自動 gc／maintenance）。專案自己設定裡會執行的指令（`core.fsmonitor`、filter、hook、認證程式、`core.sshCommand`、`uploadpack`）不會執行。資料夾裡有 junction／符號連結，或被忽略的資料夾裡藏有其他 git 專案時，一律不判為 `removable`。`-Roots` 只掃專案所在位置。連不到遠端時會標示並改用上次 fetch 的資料 |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
 
 `scan-system-items.ps1` 另外回報 Compact OS 是否開啟（`compact-os`，附系統磁碟剩餘空間）；這是可以建議的設定，不是要刪除的東西。
@@ -93,9 +93,9 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 - 套件管理器：`conda clean --all -y`、`npm cache clean --force`、`pip cache purge`、`uv cache clean`、`pnpm store prune`、`docker builder prune -f`。執行前後各跑一次 `measure-free.ps1`，再用 `log-action.ps1` 記錄實測差值。
 - 找可以移除的軟體：`scan-installed-apps.ps1` 依大小列出程式、安裝日期與最後使用的線索。要說明線索的可靠程度：UserAssist 只記錄從開始功能表、桌面或檔案總管啟動的程式；Prefetch 需要系統管理員；資料夾修改時間只能參考。「無紀錄」不等於「沒用過」。和其他程式共用或位在其他程式資料夾裡的（Office 各元件、Steam 資料夾裡的遊戲）會標出來，避免大小重複相加。
 - 軟體：一律用官方解除安裝程式（登錄檔的 `UninstallString`），不要直接刪程式資料夾。GUI 解除安裝程式要請使用者自己點完；完成後再檢查殘留（程式資料夾、`AppData`、開始功能表捷徑、開機啟動項），殘留的清除也要記錄。
-- 專案產物：`clean-project-artifacts.ps1 -Path <資料夾>` 先預覽，使用者同意後加 `-Apply`。只有在資料夾名稱與同層的專案檔相符（例如 `package.json` 旁的 `node_modules`）、位在 git 專案裡、被 gitignore 排除、裡面沒有被追蹤的檔案、不是連結時才會刪。刪除是永久的（產物通常太大，資源回收筒放不下）；紀錄會寫明怎麼重新產生（`npm install`、`cargo build`…）。
-- git worktree：`remove-worktree.ps1 -Path <worktree>` 先預覽，`-Apply` 才執行 `git worktree remove`（不加 `--force`）。專案的主資料夾、被鎖定的 worktree、有未提交／未追蹤／只存在本機的被忽略檔案，或 HEAD 不在分支上且有其他地方沒有的提交，都會拒絕。分支會保留。資料夾已經不在的 worktree 用 `remove-worktree.ps1 -Repo <專案> -Prune`（再加 `-Apply`）。
-- 整個專案絕對不用腳本刪除。就算 `scan-git-projects.ps1` 判斷為 `removable`（全部已推送、沒有只在本機的東西、最近沒有動），也要把原因給使用者看，由使用者自己一個一個刪（送資源回收筒）。有未推送、未提交、stash、只存在本機的被忽略檔案，或 fetch 失敗而無法確認的，一律是 `keep`。
+- 專案產物：`clean-project-artifacts.ps1 -Path <資料夾>` 先預覽，使用者同意後加 `-Apply`。只有在資料夾名稱與同層的專案檔相符（例如 `package.json` 旁的 `node_modules`）、位在 git 專案裡、被 gitignore 排除、裡面沒有被追蹤的檔案、裡面沒有其他 git 專案（任何深度的 `.git`）、不是連結時才會刪。刪除是永久的（產物通常太大，資源回收筒放不下）；紀錄會寫明怎麼重新產生（`npm install`、`cargo build`…）。
+- git worktree：`remove-worktree.ps1 -Path <worktree>` 先預覽，`-Apply` 才執行 `git worktree remove`（不加 `--force`）。專案的主資料夾、被鎖定的 worktree、有未提交／未追蹤／只存在本機的被忽略檔案，HEAD 不在分支上且有其他地方沒有的提交、裡面有 junction／符號連結（`git worktree remove` 會跟進連結刪掉它指向的資料）、裡面有其他 git 專案，或有只在雲端的檔案，都會拒絕。預覽會列出會一起刪掉的被忽略項目（專案產物，以及 `logs`、`out`、`tmp`、`.idea`、`.vs`…）與大小，要給使用者看。分支會保留。資料夾已經不在的 worktree 用 `remove-worktree.ps1 -Repo <專案> -Prune`（再加 `-Apply`）。
+- 整個專案絕對不用腳本刪除。就算 `scan-git-projects.ps1` 判斷為 `removable`（全部已推送、沒有只在本機的東西、最近沒有動），也要把原因給使用者看，由使用者自己一個一個刪（送資源回收筒）。有未推送、未提交、stash、只存在本機的被忽略檔案、含連結或其他專案，或 fetch 失敗、沒有 fetch 而無法確認的，一律是 `keep`。
 - `scan-app-data.ps1` 找到的舊版本與一般快取：優先用 `Hint` 裡程式自己的方法（例如 `npx playwright uninstall`、`ollama rm <模型>`、JetBrains 的「說明 > Delete Leftover IDE Directories」、用磁碟清理清 DirectX 著色器快取）。沒有的話先關閉程式（看 `RunningApps`）再用 `clear-folder.ps1`。模型庫等大型資料夾不要手動刪。
 - 虛擬機：先用 `VBoxManage showvminfo` 確認是關機狀態，再 `VBoxManage unregistervm <名稱> --delete`。這是永久刪除。
 - 資源回收筒：只有使用者明確同意「永久刪除」才清空。

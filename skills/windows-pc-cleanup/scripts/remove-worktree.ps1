@@ -1,6 +1,7 @@
 ﻿# 移除 git worktree（不是主資料夾）。預設只預覽，加 -Apply 才會執行。
 # -Path：移除一個 worktree。只在它乾淨時才移除：沒有未提交的修改、沒有未追蹤的檔案、沒有被忽略但只存在本機的檔案（例如 .env）、
-#        沒有被鎖定、HEAD 不在分支上時也沒有其他地方沒有的提交。用 git worktree remove（不加 --force），分支本身會保留。
+#        沒有被鎖定、HEAD 不在分支上時也沒有其他地方沒有的提交；裡面也不能有 junction／符號連結、其他 git 專案（任何深度的 .git）
+#        或只在雲端的檔案。用 git worktree remove（不加 --force），分支本身會保留。預覽會列出會一起刪掉的被忽略項目與大小。
 # -Repo 加 -Prune：資料夾已經不在的 worktree，只清掉 git 裡留下的紀錄（git worktree prune）。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
@@ -63,7 +64,16 @@ if ($me.Locked) { Stop-With (Msg 'worktree 被鎖定（git worktree lock），�
 
 $state = Get-PccWorktreeState -Path $full
 if (-not $state.Ok) { Stop-With ((Msg '無法讀取 git 狀態：' 'could not read git status: ') + $state.Error) $full }
+# 走訪整個 worktree（不跟進連結）。git worktree remove 會跟進 junction 刪掉外部的資料，也會刪掉被忽略資料夾裡的其他 git 專案，所以先檢查
+$walk = Invoke-PccWalk -Root $full
 $problems = @()
+if ($walk.SkippedLinks -gt 0) {
+    $ls = @($walk.LinkSamples | Select-Object -First 3) -join ', '
+    $problems += (Msg "有 $($walk.SkippedLinks) 個 junction 或符號連結（例如 $ls），git worktree remove 會跟進連結刪掉它指向的資料；請先自行移除這些連結" "it has $($walk.SkippedLinks) junctions or symbolic links (for example $ls); git worktree remove follows them and deletes the data they point to, so remove the links yourself first")
+}
+$innerGit = @($walk.GitMarkers | Where-Object { $_ -ne (Join-Path $full '.git') })
+if ($innerGit.Count) { $problems += (Msg "裡面有其他 git 專案：$(@($innerGit | Select-Object -First 3) -join ', ')" "it contains other git repositories: $(@($innerGit | Select-Object -First 3) -join ', ')") }
+if ($walk.CloudOnlyFiles -gt 0) { $problems += (Msg '有只在雲端的檔案（例如 OneDrive）' 'it has cloud-only files (for example OneDrive)') }
 if ($state.Modified) { $problems += (Msg "$($state.Modified) 個檔案有未提交的修改" "$($state.Modified) files have uncommitted changes") }
 if ($state.Untracked) { $problems += (Msg "$($state.Untracked) 個未追蹤的項目" "$($state.Untracked) untracked items") }
 if ($state.IgnoredLocal.Count) { $problems += (Msg "被忽略但只存在本機的檔案：$(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')" "ignored files that exist only here: $(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')") }
@@ -73,24 +83,38 @@ if ($me.Detached) {
 }
 if ($problems.Count) { Stop-With ($problems -join (Msg '；' '; ')) $full }
 
-$bytes = [int64](Invoke-PccWalk -Root $full).Bytes
+$bytes = [int64]$walk.Bytes
 $unpushed = Invoke-PccGit -Repo $full -Arguments @('rev-list', '--count', 'HEAD', '--not', '--remotes') -TimeoutSeconds 30
 $branchNote = if ($me.Branch) {
     $n = if ($unpushed.Code -eq 0) { [int]$unpushed.Out } else { -1 }
     if ($n -gt 0) { Msg "分支 $($me.Branch) 會保留（有 $n 個提交還沒推送，仍在分支上）" "branch $($me.Branch) is kept (it has $n commits not pushed yet; they stay on the branch)" } else { Msg "分支 $($me.Branch) 會保留" "branch $($me.Branch) is kept" }
 } else { Msg 'HEAD 不在分支上（提交都已在其他分支或遠端）' 'HEAD is detached (its commits are on other branches or remotes)' }
-$artNote = if ($state.ArtifactDirs.Count) { Msg "，連同被忽略的產物：$(@($state.ArtifactDirs | ForEach-Object { Split-Path $_.Path -Leaf }) -join ', ')" ", including ignored artifacts: $(@($state.ArtifactDirs | ForEach-Object { Split-Path $_.Path -Leaf }) -join ', ')" } else { '' }
+# 被忽略、會跟著 worktree 一起刪掉的項目：專案產物，以及 logs、out、tmp、.idea、.vs 這類視為可重新產生的項目。逐項列出大小給使用者確認
+$extras = @(
+    foreach ($a in $state.ArtifactDirs) { [pscustomobject]@{ Rel = $a.Path.Substring($full.Length).TrimStart('\'); Label = $a.Kind; Bytes = [int64](Invoke-PccWalk -Root $a.Path).Bytes } }
+    foreach ($x in $state.Rebuildable) {
+        $b = if ($x.IsDir) { [int64](Invoke-PccWalk -Root $x.Path).Bytes } else { [int64](Get-Item -LiteralPath $x.Path -Force -ErrorAction SilentlyContinue).Length }
+        [pscustomobject]@{ Rel = $x.Rel.TrimEnd('/'); Label = (Msg '被忽略，視為可重新產生' 'ignored, treated as rebuildable'); Bytes = $b }
+    }
+)
+$extraLines = @($extras | ForEach-Object { "  {0,10}  {1}  ({2})" -f (Format-PccSize $_.Bytes), $_.Rel, $_.Label })
+$artNote = if ($extras.Count) { Msg "，含 $($extras.Count) 個被忽略的項目（見下方）" ", including $($extras.Count) ignored items (listed below)" } else { '' }
 if (-not $Apply) {
     Msg "[預覽] 會移除 worktree $full（$(Format-PccSize $bytes)$artNote）；$branchNote。" "[Preview] would remove worktree $full ($(Format-PccSize $bytes)$artNote); $branchNote."
+    if ($extras.Count) { Msg '以下被 .gitignore 排除的項目會一起刪除，不會進資源回收筒：' 'These git-ignored items are deleted with it and do not go to the Recycle Bin:'; $extraLines }
     Msg '這是預覽，沒有改動任何東西。確認後加 -Apply 執行。' 'This was a preview; nothing was changed. Add -Apply after confirming.'
     $global:LASTEXITCODE = 0; exit 0
 }
 # 從主資料夾執行，避免在要刪除的資料夾裡執行指令
 $runIn = if ($mainWt -and (Test-Path -LiteralPath $mainWt.Path)) { $mainWt.Path } else { $full }
-$r = Invoke-PccGit -Repo $runIn -Arguments @('worktree', 'remove', $full) -TimeoutSeconds 300
+# git worktree remove 內部會執行 git status：用同樣的覆寫參數，不執行 repo 設定裡的 filter 等指令
+$guard = Get-PccGitGuard -Repo $full
+if (-not $guard.Ok) { Stop-With ((Msg '無法讀取 git 設定：' 'could not read git config: ') + $guard.Error) $full }
+$r = Invoke-PccGit -Repo $runIn -Config $guard.Config -Arguments @('worktree', 'remove', $full) -TimeoutSeconds 300
 $undo = if ($me.Branch) { "git -C `"$runIn`" worktree add `"$full`" $($me.Branch)" } else { '' }
 if ($r.Code -eq 0) {
-    Write-PccAction -SessionDir $SessionDir -Category 'git-worktree' -Action 'worktree-remove' -Target $full -Command "git worktree remove `"$full`"" -BytesFreed $bytes -Result 'done' -Reversible $(if ($undo) { 'yes' } else { 'no' }) -UndoHint $undo -Evidence 'clean; not locked' -Note $branchNote
+    $ev = 'clean; not locked; no links; no nested repositories' + $(if ($extras.Count) { '; ignored items removed: ' + (@($extras | ForEach-Object { "$($_.Rel) ($($_.Bytes))" }) -join ', ') } else { '' })
+    Write-PccAction -SessionDir $SessionDir -Category 'git-worktree' -Action 'worktree-remove' -Target $full -Command "git worktree remove `"$full`"" -BytesFreed $bytes -Result 'done' -Reversible $(if ($undo) { 'yes' } else { 'no' }) -UndoHint $undo -Evidence $ev -Note $branchNote
     Msg "已移除 worktree $full；$branchNote。" "Removed worktree $full; $branchNote."
     $global:LASTEXITCODE = 0
 } else {

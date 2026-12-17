@@ -14,7 +14,8 @@ English | [繁體中文](zh-TW/safety-rules.md)
 | Changing settings (startup, scheduled tasks, registry, power plan, services) | The original value, the new value, and how to change it back |
 | Moving user files | Show a preview list first; call out sensitive files separately |
 | Actions that need administrator rights | Hand them to the user to do, with steps |
-| Removing a git worktree or project artifacts | The verdict and its reasons from `scan-git-projects.ps1`, the size, that the branch is kept (worktree) or how to rebuild (artifacts), and that artifact deletion is permanent |
+| Removing a git worktree or project artifacts | The verdict and its reasons from `scan-git-projects.ps1`, the size, the git-ignored items the worktree preview says are deleted with it, that the branch is kept (worktree) or how to rebuild (artifacts), and that the deletion is permanent |
+| Fetching git remotes (`scan-git-projects.ps1 -Fetch`) | It goes online and updates remote-tracking refs inside each repository's `.git` (no branch, file or setting changes) |
 
 Approval covers only what was asked at that moment. For example, approving "Category A" does not approve Category B, and approving deletion of the TEST1 VM does not approve deleting any other VM.
 
@@ -30,7 +31,9 @@ Approval covers only what was asked at that moment. For example, approving "Cate
 - Report estimates to make the numbers look better; report only measured values, and label any estimate as such.
 - Clean temp data or processes of AI tools, IDEs, or dev servers that are currently running.
 - Delete a whole git repository by script, or remove a worktree with `--force`. A repository marked `removable` is still deleted by the user.
-- Treat a repository as safe to delete when it has uncommitted, untracked or stashed changes, unpushed commits, no remote, gitignored files that exist only there (such as `.env`), or when the fetch failed. Those are always `keep`.
+- Treat a repository as safe to delete when it has uncommitted, untracked or stashed changes, unpushed commits, no remote, gitignored files that exist only there (such as `.env`), or when the fetch failed or was skipped. Those are always `keep`.
+- Remove a worktree that contains junctions, symbolic links or another git repository, or delete a project artifact folder that contains a `.git`.
+- Run commands named in a repository's own git config (fsmonitor, filters, hooks, credential helpers, ssh command, uploadpack) while scanning or removing; see `cleanup-catalog.md`.
 - Change git's safety settings (for example `safe.directory`) to read a repository git refuses.
 
 ## Dry runs and logging

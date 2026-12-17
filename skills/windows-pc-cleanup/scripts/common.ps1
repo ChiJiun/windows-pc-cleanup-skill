@@ -111,6 +111,10 @@ public class PccWalkResult {
     public string Root; public long Bytes; public long Files; public long Dirs; public int Errors; public int SkippedLinks;
     public long CloudOnlyBytes; public long CloudOnlyFiles; public long OldBytes; public long OldFiles; public double Seconds;
     public List<string> DeniedSamples = new List<string>();
+    // LinkSamples：略過的 junction／資料夾符號連結（最多 20 個）。GitMarkers：走訪途中看到的 .git（檔案或資料夾，最多 50 個），
+    // 用來找出放在 node_modules 等被忽略資料夾裡的其他 git 專案。
+    public List<string> LinkSamples = new List<string>();
+    public List<string> GitMarkers = new List<string>();
     public List<PccBigFile> BigFiles = new List<PccBigFile>();
     public List<PccBucket> Buckets = new List<PccBucket>();
 }
@@ -218,8 +222,10 @@ public static class PccWalker {
                             if (name == "." || name == "..") continue;
                             uint a = d.Attr;
                             string full = dir + @"\" + name;
+                            bool isLink = (a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0;
+                            if (!isLink && String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase)) { lock (res.GitMarkers) { if (res.GitMarkers.Count < 50) res.GitMarkers.Add(full); } }
                             if ((a & DIR) != 0) {
-                                if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; continue; }
+                                if (isLink) { links++; lock (res.LinkSamples) { if (res.LinkSamples.Count < 20) res.LinkSamples.Add(full); } continue; }
                                 if (sk.Contains(full)) continue;
                                 kids.Add(new KeyValuePair<string, int[]>(full, isParent ? Add(bk, NewBucket(dir, full, false)) : bk));
                                 continue;
@@ -680,14 +686,24 @@ function Find-PccNamedItems {
 }
 
 # ---- 執行 git ----
+# 不存在的 hooks 資料夾：每次執行都把 core.hooksPath 指到這裡，讓 repo 裡的 hook（例如 fetch 時的 reference-transaction）不會執行。
+# 放在 Windows 資料夾底下並帶亂數，一般權限無法事先建立。
+$script:PccNoHooksDir = Join-Path $env:SystemRoot ('pcc-no-hooks-' + [guid]::NewGuid().ToString('N'))
 function Invoke-PccGit {
     # 在指定的 repo 執行一個 git 指令，回傳 Code、Out、Err、TimedOut。不會等待鍵盤輸入：
     # 關閉 git 的帳密提示與 Git Credential Manager 的互動視窗，標準輸入直接關閉；逾時會結束整個程序樹（含 ssh、認證程式）。
     # 不會改變 git 的安全設定（例如 safe.directory），遇到「dubious ownership」等錯誤原樣回傳。
-    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutSeconds = 30)
+    # 一律關閉會從 repo 設定執行指令、或在背景改寫 repo 的功能：core.fsmonitor、hook、簽章驗證（gpg）、askpass、ext:: 傳輸、
+    # 自動 gc／maintenance，並設 GIT_OPTIONAL_LOCKS=0（git status 不會順手改寫 index）。
+    # 這些覆寫會經由 GIT_CONFIG_PARAMETERS 傳給 git 自己啟動的子程序（例如 git worktree remove 內部的 git status、git stash list 內部的 git log）。
+    # Config：額外的 -c 參數（Get-PccGitGuard 產生，用來覆寫 repo 設定裡的 filter、認證程式、ssh 指令等）。ExtraEnv：額外的環境變數。
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutSeconds = 30, [string[]]$Config = @(), [hashtable]$ExtraEnv = @{})
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $git) { return [pscustomobject]@{ Code = -1; Out = ''; Err = 'git not found'; TimedOut = $false } }
-    $all = @('-C', $Repo, '-c', 'core.quotepath=off', '-c', 'credential.interactive=never', '-c', 'color.ui=false') + $Arguments
+    $safe = @('--no-pager', '-C', $Repo, '-c', 'core.quotepath=off', '-c', 'credential.interactive=never', '-c', 'color.ui=false',
+        '-c', 'core.fsmonitor=false', '-c', "core.hooksPath=$script:PccNoHooksDir", '-c', 'log.showSignature=false', '-c', 'core.askPass=',
+        '-c', 'protocol.ext.allow=never', '-c', 'status.showUntrackedFiles=normal', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false')
+    $all = $safe + @($Config) + $Arguments
     # Windows PowerShell 5.1 沒有 ArgumentList，自己依 Windows 命令列規則加引號
     $quoted = foreach ($a in $all) {
         if ($a -eq '') { '""' }
@@ -702,9 +718,11 @@ function Invoke-PccGit {
     $utf8 = New-Object System.Text.UTF8Encoding $false
     $psi.StandardOutputEncoding = $utf8; $psi.StandardErrorEncoding = $utf8
     $psi.WorkingDirectory = $env:SystemRoot
-    foreach ($kv in @{ GIT_TERMINAL_PROMPT = '0'; GCM_INTERACTIVE = 'never'; GIT_ASKPASS = ''; SSH_ASKPASS = ''; GIT_SSH_COMMAND = $(if ($env:GIT_SSH_COMMAND) { $env:GIT_SSH_COMMAND } else { 'ssh -o BatchMode=yes' }); LC_ALL = 'C'; LANG = 'C' }.GetEnumerator()) {
+    # 使用者自己的 GIT_SSH_COMMAND／GIT_SSH／core.sshCommand 不覆寫；ssh 的非互動選項由 Get-PccGitGuard 視情況加在 Env
+    foreach ($kv in @{ GIT_TERMINAL_PROMPT = '0'; GCM_INTERACTIVE = 'never'; GIT_ASKPASS = ''; SSH_ASKPASS = ''; GIT_OPTIONAL_LOCKS = '0'; LC_ALL = 'C'; LANG = 'C' }.GetEnumerator()) {
         $psi.EnvironmentVariables[$kv.Key] = $kv.Value
     }
+    foreach ($k in @($ExtraEnv.Keys)) { $psi.EnvironmentVariables[$k] = [string]$ExtraEnv[$k] }
     try { $p = [System.Diagnostics.Process]::Start($psi) } catch { return [pscustomobject]@{ Code = -1; Out = ''; Err = $_.Exception.Message; TimedOut = $false } }
     try { $p.StandardInput.Close() } catch { }
     $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
@@ -723,6 +741,73 @@ function Invoke-PccGit {
 }
 
 function Get-PccGitLines([string]$Text) { @("$Text" -split "`r?`n" | Where-Object { $_ -ne '' }) }
+
+function Get-PccGitGuard {
+    # repo 自己的設定（local／worktree 範圍，含它 include 的檔案）可能來自別人（例如下載解壓縮的專案），裡面會執行指令的鍵一律不採用：
+    # 改回系統或使用者全域設定（system／global，使用者自己的）的值，沒有就設成不執行任何東西的值。回傳 Config（給 Invoke-PccGit 的 -c 參數）與 Env。
+    #   filter.<名稱>.clean／smudge／process：git status 比對檔案內容時會執行（clean）
+    #   core.alternateRefsCommand：fetch 時會執行
+    #   credential.helper、credential.<網址>.helper：fetch 需要帳密時會執行（清單：先清空再補回全域設定的值）
+    #   core.sshCommand：ssh 遠端 fetch 時會執行
+    #   remote.<名稱>.uploadpack：本機路徑的遠端 fetch 時會在本機執行；git 只採用第一個值，-c 蓋不掉，
+    #     所以列在 UploadPackRemotes，呼叫端 fetch／ls-remote 這些遠端時要加 --upload-pack=git-upload-pack
+    #   core.gitProxy：git:// 遠端 fetch 時會執行；無法清空，改成這次不允許 git:// 協定
+    # 其他會執行指令的鍵（diff.external、textconv、core.pager、core.editor、gpg.program、merge 驅動程式…）只在本工具不會用到的子指令才會執行，
+    # Invoke-PccGit 另外固定關閉 core.fsmonitor、hook、log.showSignature、core.askPass 與 ext:: 協定。
+    # 讀不到設定（例如 git 太舊，沒有 --show-scope）時 Ok 為 $false，呼叫端不能繼續執行會讀取檔案內容或連網的指令。
+    param([Parameter(Mandatory)][string]$Repo)
+    $r = Invoke-PccGit -Repo $Repo -Arguments @('config', '--list', '--show-scope', '-z') -TimeoutSeconds 30
+    $guard = [pscustomobject]@{ Ok = ($r.Code -eq 0); Error = $r.Err; Config = (New-Object System.Collections.Generic.List[string]); Env = @{}
+        Overridden = (New-Object System.Collections.Generic.List[string]); UploadPackRemotes = (New-Object System.Collections.Generic.List[string]) }
+    if (-not $guard.Ok) { return $guard }
+    $trusted = @{}   # 鍵 -> system／global／command 範圍的值（依讀取順序）
+    $local = New-Object System.Collections.Generic.List[string]
+    $parts = "$($r.Out)" -split "`0"
+    for ($i = 0; $i + 1 -lt $parts.Count; $i += 2) {
+        $scope = $parts[$i]; $entry = $parts[$i + 1]
+        $nl = $entry.IndexOf("`n")
+        $key = if ($nl -ge 0) { $entry.Substring(0, $nl) } else { $entry }
+        $val = if ($nl -ge 0) { $entry.Substring($nl + 1) } else { '' }
+        if ($scope -in 'local', 'worktree') { if (-not $local.Contains($key)) { $local.Add($key) } }
+        else { if (-not $trusted.ContainsKey($key)) { $trusted[$key] = New-Object System.Collections.Generic.List[string] }; $trusted[$key].Add($val) }
+    }
+    $lastTrusted = { param($k) if ($trusted.ContainsKey($k) -and $trusted[$k].Count) { $trusted[$k][$trusted[$k].Count - 1] } else { $null } }
+    foreach ($k in $local) {
+        $lk = $k.ToLowerInvariant()
+        $isCmd = $lk -match '^filter\..+\.(clean|smudge|process)$' -or $lk -eq 'core.alternaterefscommand' -or $lk -match '^credential\.(.+\.)?helper$' -or
+            $lk -eq 'core.sshcommand' -or $lk -match '^remote\..+\.uploadpack$' -or $lk -eq 'core.gitproxy'
+        if (-not $isCmd) { continue }
+        # -c 用第一個「=」分開鍵與值；鍵裡有「=」就無法覆寫，視為讀取失敗
+        if ($k.Contains('=')) { $guard.Ok = $false; $guard.Error = "cannot override config key: $k"; return $guard }
+        $guard.Overridden.Add($k)
+        if ($lk -match '^credential\.(.+\.)?helper$') {
+            # 空值會清空整個清單（含全域設定的），再把全域設定的認證程式依序補回
+            $guard.Config.Add('-c'); $guard.Config.Add("$k=")
+            if ($trusted.ContainsKey($k)) { foreach ($v in $trusted[$k]) { if ($v) { $guard.Config.Add('-c'); $guard.Config.Add("$k=$v") } } }
+        } elseif ($lk -match '^remote\..+\.uploadpack$') {
+            # git 只採用第一個讀到的 uploadpack（後面的 -c 無效），改由呼叫端在 fetch／ls-remote 加 --upload-pack=git-upload-pack
+            $guard.UploadPackRemotes.Add($k.Substring(7, $k.Length - 7 - '.uploadpack'.Length))
+        } elseif ($lk -eq 'core.gitproxy') {
+            $guard.Config.Add('-c'); $guard.Config.Add('protocol.git.allow=never')
+        } elseif ($lk -eq 'core.sshcommand') {
+            # 環境變數 GIT_SSH_COMMAND 優先於設定檔，有設定就不用覆寫
+            if (-not $env:GIT_SSH_COMMAND) {
+                $v = & $lastTrusted $k
+                if (-not $v) { $v = if ($env:GIT_SSH) { '"' + $env:GIT_SSH + '"' } else { 'ssh -o BatchMode=yes' } }
+                $guard.Config.Add('-c'); $guard.Config.Add("$k=$v")
+            }
+        } else {
+            $v = & $lastTrusted $k
+            if ($null -eq $v) { $v = '' }
+            $guard.Config.Add('-c'); $guard.Config.Add("$k=$v")
+        }
+    }
+    # 使用者沒有自己指定 ssh 指令時，才加上 BatchMode（不等待密碼或主機金鑰確認）
+    if (-not $env:GIT_SSH_COMMAND -and -not $env:GIT_SSH -and -not $trusted.ContainsKey('core.sshcommand') -and -not $local.Contains('core.sshcommand')) {
+        $guard.Env['GIT_SSH_COMMAND'] = 'ssh -o BatchMode=yes'
+    }
+    $guard
+}
 
 # 專案產物：資料夾名稱 + 同層必須有的標記檔（參考 kondo 的做法）。標記檔可用萬用字元。
 # 只有在 git 也忽略它（git check-ignore）時才列為可清，所以不會誤刪被版本控制的同名資料夾。
@@ -764,7 +849,10 @@ $script:PccArtifactRules = @(
 )
 function Get-PccArtifactKind {
     # 依名稱與同層的標記檔判斷是不是專案產物；不是時回傳 $null。Dir 是產物資料夾的完整路徑。
+    # junction／符號連結不算產物：它指向的是別處的資料。
     param([string]$Dir)
+    $it = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+    if (-not $it -or -not $it.PSIsContainer -or (Test-PccReparsePoint $it)) { return $null }
     $name = Split-Path $Dir -Leaf; $parent = Split-Path $Dir -Parent
     foreach ($r in $script:PccArtifactRules) {
         if ($r.name -ne $name) { continue }
@@ -778,12 +866,18 @@ function Get-PccArtifactKind {
 # 被 git 忽略、但可以重新產生的常見項目（刪掉不會遺失資料）。其餘被忽略的檔案（例如 .env、本機設定）視為只存在本機的資料。
 $script:PccRebuildableIgnored = '^(dist|out|coverage|\.cache|\.eslintcache|\.nyc_output|\.idea|\.vs|logs?|tmp|\.DS_Store|Thumbs\.db|desktop\.ini|.*\.log|.*\.tsbuildinfo|.*\.pyc|\.coverage|htmlcov|\.ruff_cache|\.hypothesis)/?$'
 function Get-PccWorktreeState {
-    # 用 git status 讀出 worktree 的狀態：已修改、未追蹤、被忽略的本機檔案、被忽略的專案產物資料夾。
+    # 用 git status 讀出 worktree 的狀態：已修改、未追蹤、被忽略的本機檔案、被忽略的專案產物資料夾、被忽略但可重新產生的項目（Rebuildable）。
     # Nested：放在這個資料夾裡的其他專案或 worktree（不算在這個 worktree 裡）。
+    # --untracked-files=normal：repo 設了 status.showUntrackedFiles=no 時也要看到未追蹤的檔案。
+    # --ignore-submodules=all：不進入子模組執行 git status（子模組自己的設定不經過 Get-PccGitGuard）；子模組本身會被當成資料夾裡的其他專案另外檢查。
     param([Parameter(Mandatory)][string]$Path, [string[]]$Nested = @())
-    $st = Invoke-PccGit -Repo $Path -Arguments @('status', '--porcelain=v1', '--ignored', '--no-renames') -TimeoutSeconds 120
-    $state = [pscustomobject]@{ Ok = ($st.Code -eq 0); Error = $st.Err; Modified = 0; Untracked = 0
-        IgnoredLocal = (New-Object System.Collections.Generic.List[string]); ArtifactDirs = (New-Object System.Collections.Generic.List[object]) }
+    $state = [pscustomobject]@{ Ok = $false; Error = ''; Modified = 0; Untracked = 0
+        IgnoredLocal = (New-Object System.Collections.Generic.List[string]); ArtifactDirs = (New-Object System.Collections.Generic.List[object])
+        Rebuildable = (New-Object System.Collections.Generic.List[object]) }
+    $guard = Get-PccGitGuard -Repo $Path
+    if (-not $guard.Ok) { $state.Error = $guard.Error; return $state }
+    $st = Invoke-PccGit -Repo $Path -Config $guard.Config -Arguments @('status', '--porcelain=v1', '--ignored', '--untracked-files=normal', '--ignore-submodules=all', '--no-renames') -TimeoutSeconds 120
+    $state.Ok = ($st.Code -eq 0); $state.Error = $st.Err
     if (-not $state.Ok) { return $state }
     foreach ($l in (Get-PccGitLines $st.Out)) {
         if ($l.Length -lt 4) { continue }
@@ -794,9 +888,13 @@ function Get-PccWorktreeState {
         if (@($Nested | Where-Object { $_ -and (Test-PccUnder $full $_) }).Count) { continue }
         if ($xy -eq '??') { $state.Untracked++; continue }
         $leaf = Split-Path ($rel.TrimEnd('/')) -Leaf
+        $it = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+        # junction／符號連結指向別處的資料，不當成可以重新產生的東西
+        if ($it -and (Test-PccReparsePoint $it)) { $state.IgnoredLocal.Add($rel); continue }
         $kind = if ($rel.EndsWith('/')) { Get-PccArtifactKind $full } else { $null }
         if ($kind) { $state.ArtifactDirs.Add([pscustomobject]@{ Path = $full; Kind = $kind }) }
         elseif ($leaf -notmatch $script:PccRebuildableIgnored) { $state.IgnoredLocal.Add($rel) }
+        else { $state.Rebuildable.Add([pscustomobject]@{ Path = $full; Rel = $rel; IsDir = $rel.EndsWith('/') }) }
     }
     $state
 }

@@ -10,7 +10,7 @@ Docs and script output are available in English and Traditional Chinese (see [La
 
 | Stage | What it does |
 |---|---|
-| Scan (read-only) | Disk and memory overview; temp files and caches for every browser profile, chat apps and developer tools (asks npm / pip / uv / pnpm / go for their real cache paths, detects which drive a junction really points to, and whether a program is using it); large files and folder sizes on every fixed drive including C:; system items such as Windows.old, hibernation / page files, restore points, WinSxS and crash dumps (shown as "admin needed" instead of failing); installed programs with last-used hints; startup items and scheduled tasks; caches, old app versions and large data found by general rules (no per-app list needed); git repositories and worktrees checked against their remotes (fetched first) for unpushed, unmerged or local-only work, with a keep / removable verdict and cleanable project artifacts |
+| Scan (read-only) | Disk and memory overview; temp files and caches for every browser profile, chat apps and developer tools (asks npm / pip / uv / pnpm / go for their real cache paths, detects which drive a junction really points to, and whether a program is using it); large files and folder sizes on every fixed drive including C:; system items such as Windows.old, hibernation / page files, restore points, WinSxS and crash dumps (shown as "admin needed" instead of failing); installed programs with last-used hints; startup items and scheduled tasks; caches, old app versions and large data found by general rules (no per-app list needed); git repositories and worktrees checked against their remotes (offline by default; `-Fetch` fetches first) for unpushed, unmerged or local-only work, with a keep / removable verdict and cleanable project artifacts |
 | Tiered recommendations | Category A: low-risk caches. Category B: your call (VMs, emulators, games, old environments, old app versions, git folders that are fully pushed, project artifacts). Category C: needs admin rights or only you can do it |
 | Cleanup | Dry run → confirm → apply. Uses the Recycle Bin instead of permanent deletion whenever possible. Uses official commands and official uninstallers |
 | File organization | Previews a by-type + by-topic layout, gathers sensitive files in one place and flags them, detects duplicates by SHA256; comes with an undo script |
@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDi
 powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # add -NoFetch to stay offline
+powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # offline; add -Fetch to fetch remotes first
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```

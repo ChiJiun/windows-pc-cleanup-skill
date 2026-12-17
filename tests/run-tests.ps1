@@ -372,7 +372,7 @@ try {
     Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
     Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
 
-    Write-Host '== git 專案與 worktree 掃描（自動 fetch） =='
+    Write-Host '== git 專案與 worktree 掃描（加 -Fetch） =='
     if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
         $gitEnv = @{ GIT_AUTHOR_NAME = 'PCC Test'; GIT_AUTHOR_EMAIL = 'pcc@example.invalid'; GIT_COMMITTER_NAME = 'PCC Test'; GIT_COMMITTER_EMAIL = 'pcc@example.invalid' }
         foreach ($k in $gitEnv.Keys) { Set-Item "env:$k" $gitEnv[$k] }
@@ -380,8 +380,8 @@ try {
         New-Item -ItemType Directory -Path $gRoot, $gRemotes | Out-Null
         # 用實際的長路徑（不是 RUNNER~1 這種短檔名），git 記錄的路徑才會一致
         $gRoot = Get-PccResolved $gRoot; $gRemotes = Get-PccResolved $gRemotes
-        function New-TestRepo([string]$Name, [switch]$NoRemote, [hashtable]$Files = @{ 'README.md' = 'hi' }) {
-            $d = Join-Path $gRoot $Name; New-Item -ItemType Directory -Path $d | Out-Null
+        function New-TestRepo([string]$Name, [switch]$NoRemote, [hashtable]$Files = @{ 'README.md' = 'hi' }, [string]$Root = $gRoot) {
+            $d = Join-Path $Root $Name; New-Item -ItemType Directory -Path $d | Out-Null
             G -C $d -c init.defaultBranch=main init -q | Out-Null
             foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k]) }
             G -C $d add -A | Out-Null; G -C $d commit -q -m init | Out-Null
@@ -417,7 +417,7 @@ try {
 
         $gpSession = Join-Path $work 'gp-session'
         # -RecentDays 0：剛建立的測試專案不會因為「最近才改過」而被建議保留
-        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '0', '-MinArtifactMB', '0', '-FetchTimeoutSeconds', '30')
+        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '0', '-MinArtifactMB', '0', '-Fetch', '-FetchTimeoutSeconds', '30')
         $gp = Read-PccJson (Join-Path $gpSession 'git-projects.json')
         Assert ($null -ne $gp -and $gp.gitFound) "產生 git-projects.json（輸出：$($gpOut.Trim() -replace '\s+', ' ')）"
         $wtBy = @{}; $repoBy = @{}
@@ -443,10 +443,12 @@ try {
         Assert ($wtBy['wtrepo-gone'].Verdict -eq 'prune' -and $wtBy['wtrepo-gone'].Tier -eq 'A') "資料夾不在的 worktree 只清除紀錄（$(Why 'wtrepo-gone')）"
         Assert (@($wtBy.Values | Where-Object { -not $_.ReasonText -and $_.Reasons }).Count -eq 0 -and @($wtBy.Values | Where-Object { @($_.Reasons).Count -ne @($_.ReasonText).Count }).Count -eq 0) '每個原因都有文字說明'
         $gpNf = Join-Path $work 'gp-session-nofetch'
-        Run 'scan-git-projects.ps1' @('-SessionDir', $gpNf, '-Roots', $gClean, '-RecentDays', '0', '-NoFetch', '-Lang', 'en') | Out-Null
+        $fhBefore = (Get-Item -LiteralPath (Join-Path $gClean '.git\FETCH_HEAD') -Force).LastWriteTimeUtc
+        Run 'scan-git-projects.ps1' @('-SessionDir', $gpNf, '-Roots', $gClean, '-RecentDays', '0', '-Lang', 'en') | Out-Null
         $gpN = Read-PccJson (Join-Path $gpNf 'git-projects.json')
         $nfW = @($gpN.repos)[0].Worktrees[0]
-        Assert ($gpN.fetch.enabled -eq $false -and @($nfW.Reasons) -contains 'fetch-skipped' -and $nfW.ReasonText[0] -notmatch '[一-鿿]') "-NoFetch 不連網，結果標示未 fetch 且說明是英文（$(@($nfW.Reasons) -join ', ')）"
+        Assert ($gpN.fetch.enabled -eq $false -and @($gpN.repos)[0].FetchStatus -eq 'skipped' -and @($nfW.Reasons) -contains 'fetch-skipped' -and $nfW.ReasonText[0] -notmatch '[一-鿿]') "預設不 fetch，結果標示未 fetch 且說明是英文（$(@($nfW.Reasons) -join ', ')）"
+        Assert ((Get-Item -LiteralPath (Join-Path $gClean '.git\FETCH_HEAD') -Force).LastWriteTimeUtc -eq $fhBefore) '預設不 fetch：FETCH_HEAD 沒有被改寫'
 
         Write-Host '== 逾時的 git 指令會被結束 =='
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -485,6 +487,87 @@ try {
         Assert ($prPrev -match 'wtrepo-gone' -and (G -C $gWt worktree list --porcelain) -match 'wtrepo-gone') "-Prune 預覽列出要清除的紀錄但不動（$($prPrev.Trim() -replace '\s+', ' ')）"
         Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Repo', $gWt, '-Prune', '-Apply') | Out-Null
         Assert ((G -C $gWt worktree list --porcelain) -notmatch 'wtrepo-gone') '-Prune -Apply 清除資料夾已不在的 worktree 紀錄'
+        Write-Host '== 回歸：junction、showUntrackedFiles=no、repo 設定裡的指令、產物裡的 .git =='
+        $gRoot2 = Join-Path $work 'gitroot2'; New-Item -ItemType Directory -Path $gRoot2 | Out-Null; $gRoot2 = Get-PccResolved $gRoot2
+        # B1：worktree 裡被忽略的 logs 是指向外部資料夾的 junction
+        $lnRepo = New-TestRepo 'linkrepo' -Root $gRoot2
+        $lnWt = Join-Path $gRoot2 'linkrepo-wt'
+        G -C $lnRepo worktree add -q -b linkwt $lnWt | Out-Null
+        [IO.File]::WriteAllText((Join-Path $lnWt '.gitignore'), "logs/`n")
+        G -C $lnWt add -A | Out-Null; G -C $lnWt commit -q -m ignore-logs | Out-Null
+        $outside = Join-Path $work 'outside-data'; New-Item -ItemType Directory -Path $outside | Out-Null
+        [IO.File]::WriteAllText((Join-Path $outside 'keep.txt'), 'precious')
+        New-Item -ItemType Junction -Path (Join-Path $lnWt 'logs') -Target $outside | Out-Null
+        # B2：repo 設了 status.showUntrackedFiles=no，worktree 裡有未追蹤的檔案
+        $huRepo = New-TestRepo 'hideuntracked' -Root $gRoot2
+        G -C $huRepo config status.showUntrackedFiles no | Out-Null
+        $huWt = Join-Path $gRoot2 'hideuntracked-wt'
+        G -C $huRepo worktree add -q -b huwt $huWt | Out-Null
+        [IO.File]::WriteAllText((Join-Path $huWt 'notes.txt'), 'only here')
+        # B3：repo 設定裡的 core.fsmonitor、filter、remote.origin.uploadpack 都會執行指令；掃描（含 -Fetch）不能執行它們
+        $fmRepo = New-TestRepo 'cmdrepo' -Root $gRoot2 -Files @{ 'README.md' = 'hi'; 'a.txt' = 'a'; '.gitattributes' = "*.txt filter=evil`n" }
+        $mkFs = Join-Path $work 'marker-fsmonitor.txt'; $mkFi = Join-Path $work 'marker-filter.txt'; $mkUp = Join-Path $work 'marker-uploadpack.txt'
+        G -C $fmRepo config core.fsmonitor "echo ran > '$($mkFs -replace '\\', '/')'; exit 1 #" | Out-Null
+        G -C $fmRepo config filter.evil.clean "echo ran > '$($mkFi -replace '\\', '/')'; cat" | Out-Null
+        G -C $fmRepo config remote.origin.uploadpack "echo ran > '$($mkUp -replace '\\', '/')'; git-upload-pack" | Out-Null
+        G -C $fmRepo config credential.helper '!echo evil-helper' | Out-Null
+        G -C $fmRepo config core.sshCommand 'evil-ssh' | Out-Null
+        # 改掉修改時間，git status 就得重新讀檔案內容（會用到 clean filter）
+        (Get-Item -LiteralPath (Join-Path $fmRepo 'a.txt')).LastWriteTime = (Get-Date).AddMinutes(-10)
+        # B4：被忽略的 node_modules 裡有另一個只在本機、有提交的 git 專案
+        $naRepo = New-TestRepo 'nestedart' -Root $gRoot2 -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n" }
+        $inner = Join-Path $naRepo 'node_modules\dep'; New-Item -ItemType Directory -Path $inner -Force | Out-Null
+        G -C $inner -c init.defaultBranch=main init -q | Out-Null
+        [IO.File]::WriteAllText((Join-Path $inner 'index.js'), 'local work'); G -C $inner add -A | Out-Null; G -C $inner commit -q -m local-only | Out-Null
+        # 建議 3：乾淨的 worktree，被忽略的 logs 會一起刪掉，預覽要列出
+        $plRepo = New-TestRepo 'plainrepo' -Root $gRoot2
+        $plWt = Join-Path $gRoot2 'plainrepo-wt'
+        G -C $plRepo worktree add -q -b plainwt $plWt | Out-Null
+        [IO.File]::WriteAllText((Join-Path $plWt '.gitignore'), "logs/`n")
+        G -C $plWt add -A | Out-Null; G -C $plWt commit -q -m ignore-logs | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $plWt 'logs') | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $plWt 'logs\app.log'), (New-Object byte[] 3000))
+
+        $rgSession = Join-Path $work 'gp-session-regress'
+        $rgOut = Run 'scan-git-projects.ps1' @('-SessionDir', $rgSession, '-Roots', $gRoot2, '-RecentDays', '0', '-MinArtifactMB', '0', '-Fetch', '-FetchTimeoutSeconds', '30')
+        $rg = Read-PccJson (Join-Path $rgSession 'git-projects.json')
+        $wtBy = @{}; $repoBy = @{}
+        foreach ($r in @($rg.repos)) { $repoBy[(Split-Path $r.MainPath -Leaf)] = $r; foreach ($w in @($r.Worktrees)) { $wtBy[(Split-Path $w.Path -Leaf)] = $w } }
+        Assert ($null -ne $rg -and $wtBy.ContainsKey('linkrepo-wt')) "回歸掃描產生結果（輸出：$($rgOut.Trim() -replace '\s+', ' ')）"
+        Assert ($wtBy['linkrepo-wt'].Verdict -ne 'removable' -and (HasReason 'linkrepo-wt' 'links')) "B1：worktree 裡有 junction 時不判為可移除（$(Why 'linkrepo-wt')）"
+        Assert ($wtBy['hideuntracked-wt'].Verdict -ne 'removable' -and (HasReason 'hideuntracked-wt' 'untracked')) "B2：showUntrackedFiles=no 時仍看得到未追蹤的檔案（$(Why 'hideuntracked-wt')）"
+        Assert (-not (Test-Path -LiteralPath $mkFs)) 'B3：掃描不會執行 repo 設定的 core.fsmonitor'
+        Assert (-not (Test-Path -LiteralPath $mkFi)) 'B3：掃描不會執行 repo 設定的 filter（clean）'
+        Assert (-not (Test-Path -LiteralPath $mkUp) -and $repoBy['cmdrepo'].FetchStatus -eq 'ok') "B3：-Fetch 不會執行 repo 設定的 remote.origin.uploadpack，fetch 仍成功（$($repoBy['cmdrepo'].FetchStatus)）"
+        Assert ($wtBy['nestedart'].Verdict -ne 'removable' -and (HasReason 'nestedart' 'nested-repos') -and @($wtBy['nestedart'].Artifacts).Count -eq 0) "B4：產物資料夾裡有 .git 時主資料夾不判為可移除、產物不列出（$(Why 'nestedart')）"
+        Assert ($repoBy['plainrepo'].FetchStatus -eq 'ok' -and $wtBy['plainrepo-wt'].Verdict -eq 'removable') "對照：沒有問題的 worktree 仍判為可移除（$(Why 'plainrepo-wt')）"
+
+        $savedSsh = $env:GIT_SSH_COMMAND; $savedGitSsh = $env:GIT_SSH
+        try {
+            $env:GIT_SSH_COMMAND = $null; $env:GIT_SSH = $null
+            $gd = Get-PccGitGuard -Repo $fmRepo
+            $cfg = @($gd.Config)
+            Assert ($gd.Ok -and $cfg -contains 'credential.helper=' -and -not ($cfg -match 'evil-(helper|ssh)')) "B3：repo 設定的認證程式與 ssh 指令被覆寫（$($cfg -join ' ')）"
+            Assert (@($cfg | Where-Object { $_ -like 'core.sshcommand=*' }).Count -eq 1 -and @($cfg | Where-Object { $_ -like 'filter.evil.clean=*' }).Count -eq 1) 'B3：覆寫 core.sshCommand 與 filter.evil.clean'
+            $globalSsh = "$((Invoke-PccGit -Repo $work -Arguments @('config', '--global', '--get', 'core.sshCommand')).Out)$((Invoke-PccGit -Repo $work -Arguments @('config', '--system', '--get', 'core.sshCommand')).Out)"
+            $gd0 = Get-PccGitGuard -Repo $gClean
+            Assert ($globalSsh -or $gd0.Env['GIT_SSH_COMMAND'] -eq 'ssh -o BatchMode=yes') '建議 2：使用者沒有指定 ssh 指令時才加 BatchMode'
+            $env:GIT_SSH_COMMAND = 'my-own-ssh'
+            $gd1 = Get-PccGitGuard -Repo $gClean
+            Assert (-not $gd1.Env.ContainsKey('GIT_SSH_COMMAND')) '建議 2：不覆寫使用者自己的 GIT_SSH_COMMAND'
+        } finally { $env:GIT_SSH_COMMAND = $savedSsh; $env:GIT_SSH = $savedGitSsh }
+
+        $rwLink = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $lnWt, '-Apply')
+        Assert ((Test-Path -LiteralPath (Join-Path $outside 'keep.txt')) -and (Test-Path -LiteralPath $lnWt) -and $rwLink -match 'junction') "B1：有 junction 的 worktree 拒絕移除，外部資料還在（$($rwLink.Trim() -replace '\s+', ' ')）"
+        $rwHu = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $huWt, '-Apply')
+        Assert ((Test-Path -LiteralPath (Join-Path $huWt 'notes.txt')) -and $rwHu -match '未追蹤') "B2：showUntrackedFiles=no 時仍拒絕移除有未追蹤檔案的 worktree（$($rwHu.Trim() -replace '\s+', ' ')）"
+        $caNa = Run 'clean-project-artifacts.ps1' @('-SessionDir', $rgSession, '-Path', (Join-Path $naRepo 'node_modules'), '-Apply')
+        Assert ((Test-Path -LiteralPath (Join-Path $inner '.git')) -and (Test-Path -LiteralPath (Join-Path $inner 'index.js')) -and $caNa -match '其他 git 專案') "B4：產物資料夾裡有 .git 時不刪（$($caNa.Trim() -replace '\s+', ' ')）"
+        $rwPl = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $plWt)
+        Assert ((Test-Path -LiteralPath $plWt) -and $rwPl -match 'logs' -and $rwPl -match '3 KB' -and $rwPl -match '可重新產生') "建議 3：預覽列出會一起刪掉的被忽略資料夾與大小（$($rwPl.Trim() -replace '\s+', ' ')）"
+        Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $plWt, '-Apply') | Out-Null
+        Assert (-not (Test-Path -LiteralPath $plWt)) '對照：沒有問題的 worktree 加 -Apply 會移除'
+        Assert (-not (Test-Path -LiteralPath $mkFs) -and -not (Test-Path -LiteralPath $mkFi) -and -not (Test-Path -LiteralPath $mkUp)) 'B3：全部做完後仍沒有任何標記檔'
         foreach ($k in $gitEnv.Keys) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
     } else { Write-Host '  （略過：這台電腦沒有 git）' }
 
@@ -505,6 +588,8 @@ try {
     New-FakeFile (Join-Path $fL 'ms-playwright\chromium-1140\chrome.dll') 2048
     New-FakeFile (Join-Path $fL 'FakeTool\tool-1.2.0\recent.txt') 2048
     New-FakeFile (Join-Path $fL 'FakeTool\tool-1.3.0\a.txt') 2048
+    New-FakeFile (Join-Path $fL 'FakeVer\1.9.0\a.txt') 2048 400
+    New-FakeFile (Join-Path $fL 'FakeVer\13.0.1\a.txt') 2048
     New-FakeFile (Join-Path $fp '.cache\pip\http\c.bin') 2048
     New-Item -ItemType Directory -Path $fT -Force | Out-Null
     $saved = @{}; foreach ($k in 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP') { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
@@ -523,6 +608,8 @@ try {
     $ovNames = @($ad.oldVersions | ForEach-Object { Split-Path $_.Path -Leaf })
     Assert ($ovNames -contains 'IntelliJIdea2024.1' -and $ovNames -contains 'chromium-1091') "很久沒動的舊版本被列出（$($ovNames -join ', ')）"
     Assert ($ovNames -notcontains 'IntelliJIdea2026.3' -and $ovNames -notcontains 'chromium-1140' -and $ovNames -notcontains 'tool-1.2.0') '最新版本與最近還有變動的舊版本不列'
+    $fv = @($ad.oldVersions | Where-Object { $_.Path -like '*\FakeVer\*' })
+    Assert ($fv.Count -eq 1 -and (Split-Path $fv[0].Path -Leaf) -eq '1.9.0' -and $fv[0].NewestVersion -eq '13.0.1') "建議 4：純數字版本號依數值比較（13.0.1 比 1.9.0 新）（$(@($fv | ForEach-Object { "$($_.Version)->$($_.NewestVersion)" }) -join ', ')）"
     Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'chromium-1091' -and $_.Hint -match 'playwright' }).Count -eq 1) '已知程式附上官方清理方式（Playwright）'
     Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'IntelliJIdea2024.1' -and $_.Hint -match 'Leftover' }).Count -eq 1) '已知程式附上官方清理方式（JetBrains）'
     Assert (@($ad.caches + $ad.oldVersions + $ad.largeData | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '通則找到的項目只有 A、B 類'

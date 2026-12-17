@@ -85,7 +85,8 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 - 每個項目執行前，再確認一次相關程式沒有在執行；執行中就跳過並記錄 `skipped`。
 - Temp：`clean-old-files.ps1 -Path $env:TEMP -OlderThanDays 7 -ExcludeTopLevel claude -Apply`（先不加 `-Apply` 試跑）。會直接刪除、不進資源回收筒（見最高原則第 3 條的例外）。
-- 快取資料夾：`clear-folder.ps1 -Path <路徑> -ProcessNames <程式> -Apply`。同樣直接刪除。
+- 快取資料夾：`clear-folder.ps1 -Path <路徑> -ProcessNames <程式> -Apply`。同樣直接刪除。資料夾裡的 junction 與符號連結只會刪除連結本身，不會碰到它指向的資料。
+- 這兩支腳本會拒絕系統與程式資料夾、磁碟根目錄、使用者資料夾本身、整個 `AppData`／`Local`／`Roaming`／`LocalLow`、`PCCleanup` 工作階段資料夾，以及（沒加 `-Recycle` 時）文件、桌面、下載、圖片、OneDrive 等個人資料夾。判斷用的是最終實際位置。被拒絕時不要想辦法繞過，告訴使用者，改用資源回收筒或請使用者手動處理。
 - 套件管理器：`conda clean --all -y`、`npm cache clean --force`、`pip cache purge`、`uv cache clean`、`pnpm store prune`、`docker builder prune -f`。執行前後各跑一次 `measure-free.ps1`，再用 `log-action.ps1` 記錄實測差值。
 - 找可以移除的軟體：`scan-installed-apps.ps1` 依大小列出程式、安裝日期與最後使用的線索。要說明線索的可靠程度：UserAssist 只記錄從開始功能表、桌面或檔案總管啟動的程式；Prefetch 需要系統管理員；資料夾修改時間只能參考。「無紀錄」不等於「沒用過」。和其他程式共用或位在其他程式資料夾裡的（Office 各元件、Steam 資料夾裡的遊戲）會標出來，避免大小重複相加。
 - 軟體：一律用官方解除安裝程式（登錄檔的 `UninstallString`），不要直接刪程式資料夾。GUI 解除安裝程式要請使用者自己點完；完成後再檢查殘留（程式資料夾、`AppData`、開始功能表捷徑、開機啟動項），殘留的清除也要記錄。
@@ -95,6 +96,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 ### 4. 檔案整理（例如 Downloads）
 
 1. `organize-plan.ps1 -Root <資料夾>` 產生計畫 CSV（不搬任何東西）。沒有指定 `-RulesFile` 時依語言自動選擇規則檔：`zh-TW` 用 `assets/organize-rules.default.json`（中文資料夾名稱），`en` 用 `assets/organize-rules.en.json`（英文資料夾名稱）。可複製一份修改後用 `-RulesFile` 指定。
+   - 還在下載的檔案（`.crdownload`、`.part`、`.partial`、`.opdownload`、`.download`、`.tmp`、`.!ut`、`.bc!`、`.aria2`）和 10 分鐘內修改過的檔案、資料夾不會列入計畫（會印出數量）。時間用 `-MinAgeMinutes` 調整，副檔名用規則檔的 `inProgress.extensions` 調整。
    - 腳本會拒絕整理磁碟根目錄、使用者資料夾本身或上層、系統與程式資料夾、預設使用者設定檔、`.ssh`／`.gnupg`、`AppData`（只允許 Temp 底下的子資料夾），因為子資料夾會被整批搬走。判斷用的是最終實際位置（經過 junction、symlink、短檔名、本機系統管理共用之後），解析不出實際位置也會拒絕。只有使用者明確要求、而且了解風險時才加 `-AllowUnsafeRoot`。
 2. 先跟使用者確認整理方式（依類型、類型＋主題、類型＋年份），以及安裝檔、重複檔、已解壓縮的壓縮檔、子資料夾各要怎麼處理。
 3. 把預覽給使用者看：各資料夾數量、每個主題分到哪些檔案、要移除哪些檔案和原因。分錯的就調整規則重產計畫。**敏感檔要特別點出來。**

@@ -535,6 +535,9 @@ const en: Record<MsgKey, string> = {
 
 const dicts: Record<Lang, Record<MsgKey, string>> = { "zh-TW": zh, en };
 
+/** 所有訊息的鍵（測試用來檢查兩種語言的佔位符一致） */
+export const MESSAGE_KEYS = Object.keys(zh) as MsgKey[];
+
 export type TFunc = (key: MsgKey, vars?: Record<string, string | number>) => string;
 
 export function translate(lang: Lang, key: MsgKey, vars?: Record<string, string | number>): string {

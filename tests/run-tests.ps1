@@ -32,6 +32,16 @@ try {
     Assert ($null -ne $rules -and $rules.topics.Count -gt 0) '預設整理規則是合法 JSON'
     foreach ($t in $rules.topics) { try { [void]('x' -match $t.pattern); $ok = $true } catch { $ok = $false }; Assert $ok "主題「$($t.name)」的 pattern 是合法正規表示式" }
 
+    Write-Host '== 版本號一致 =='
+    $versions = [ordered]@{
+        'common.ps1'      = $script:PccVersion
+        'plugin.json'     = (Read-PccJson (Join-Path $repo '.claude-plugin\plugin.json')).version
+        'package.json'    = (Read-PccJson (Join-Path $repo 'app\package.json')).version
+        'tauri.conf.json' = (Read-PccJson (Join-Path $repo 'app\src-tauri\tauri.conf.json')).version
+        'Cargo.toml'      = $(if ((Get-Content -LiteralPath (Join-Path $repo 'app\src-tauri\Cargo.toml') -Raw) -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] })
+    }
+    Assert (@($versions.Values | Select-Object -Unique).Count -eq 1 -and $versions['common.ps1']) "skill、外掛與桌面版的版本號一致（$(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')）"
+
     Write-Host '== Get-PccDirStats 不跟隨 junction =='
     $real = Join-Path $work 'real'; $scan = Join-Path $work 'scan'
     New-Item -ItemType Directory -Path $real, $scan | Out-Null
@@ -75,6 +85,54 @@ try {
     Run 'clear-folder.ps1' @('-SessionDir', $session, '-Path', $cache, '-Apply') | Out-Null
     Assert ((Test-Path $cache) -and -not (Test-Path (Join-Path $cache 'a.tmp'))) '清空內容但保留資料夾'
 
+    Write-Host '== clear-folder 不跟進 junction，唯讀檔也能清 =='
+    $outside = Join-Path $work 'outside'; New-Item -ItemType Directory -Path $outside | Out-Null
+    'keep' | Set-Content (Join-Path $outside 'precious.txt')
+    $jcache = Join-Path $work 'jcache'; New-Item -ItemType Directory -Path (Join-Path $jcache 'sub') | Out-Null
+    'x' | Set-Content (Join-Path $jcache 'sub\a.tmp')
+    $roFile = Join-Path $jcache 'readonly.tmp'; 'r' | Set-Content $roFile; (Get-Item $roFile).IsReadOnly = $true
+    New-Item -ItemType Junction -Path (Join-Path $jcache 'link') -Target $outside | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $jcache 'sub\deep-link') -Target $outside | Out-Null
+    Run 'clear-folder.ps1' @('-SessionDir', $session, '-Path', $jcache, '-Apply') | Out-Null
+    Assert (Test-Path (Join-Path $outside 'precious.txt')) 'junction 指向的內容沒有被刪除（第一層與深層的 junction）'
+    Assert ((Test-Path $jcache) -and @(Get-ChildItem -LiteralPath $jcache -Force).Count -eq 0) '快取內容（含 junction 本身與唯讀檔）都清空'
+    $treeDir = Join-Path $work 'tree'; New-Item -ItemType Directory -Path (Join-Path $treeDir 'a\b') | Out-Null
+    'x' | Set-Content (Join-Path $treeDir 'a\b\c.txt')
+    New-Item -ItemType Junction -Path (Join-Path $treeDir 'a\link') -Target $outside | Out-Null
+    Remove-PccTree -Path $treeDir
+    Assert ((-not (Test-Path $treeDir)) -and (Test-Path (Join-Path $outside 'precious.txt'))) 'Remove-PccTree 刪除整個資料夾但不碰 junction 的目標'
+
+    Write-Host '== 危險位置判斷（整理、永久刪除、送資源回收筒） =='
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $chromeCache = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Cache'
+    Assert ($null -eq (Get-PccUnsafeReason $chromeCache 'Delete')) '可以清 AppData 底下某個程式的快取'
+    Assert ($null -eq (Get-PccUnsafeReason $env:TEMP 'Delete')) '可以清 Temp'
+    Assert ($null -eq (Get-PccUnsafeReason (Join-Path $env:SystemRoot 'Temp') 'Delete')) '可以清 Windows\Temp'
+    Assert ([bool](Get-PccUnsafeReason (Join-Path $env:SystemRoot 'System32') 'Delete')) '不能清 Windows 的其他資料夾'
+    Assert ([bool](Get-PccUnsafeReason $env:LOCALAPPDATA 'Delete')) '不能清整個 AppData\Local'
+    Assert ([bool](Get-PccUnsafeReason (Join-Path $env:USERPROFILE 'AppData') 'Recycle')) '送資源回收筒也不能整個 AppData'
+    Assert ([bool](Get-PccUnsafeReason (Join-Path $env:USERPROFILE 'PCCleanup\x') 'Delete')) '不能清工作階段紀錄資料夾'
+    Assert ([bool](Get-PccUnsafeReason $env:ProgramFiles 'Recycle')) '不能清 Program Files'
+    if ($docs) {
+        Assert ([bool](Get-PccUnsafeReason (Join-Path $docs 'old') 'Delete')) '不能永久刪除文件資料夾裡的檔案'
+        Assert ($null -eq (Get-PccUnsafeReason (Join-Path $docs 'old') 'Recycle')) '文件資料夾可以送資源回收筒'
+        Assert ($null -eq (Get-PccUnsafeReason $docs 'Organize')) '文件資料夾可以整理'
+    }
+
+    Write-Host '== 刪除腳本拒絕危險位置（只試跑，不加 -Apply） =='
+    Assert ((Run 'clean-old-files.ps1' @('-SessionDir', $session, '-Path', $env:USERPROFILE)) -match '拒絕清理') 'clean-old-files 拒絕使用者資料夾'
+    Assert ((Run 'clean-old-files.ps1' @('-SessionDir', $session, '-Path', ($env:SystemDrive + '\'))) -match '拒絕清理') 'clean-old-files 拒絕磁碟根目錄'
+    Assert ((Run 'clear-folder.ps1' @('-SessionDir', $session, '-Path', $env:LOCALAPPDATA)) -match '拒絕清理') 'clear-folder 拒絕整個 AppData\Local'
+    Assert ((Run 'clear-folder.ps1' @('-SessionDir', $session, '-Path', $env:ProgramFiles)) -match '拒絕清理') 'clear-folder 拒絕 Program Files'
+    if ($docs -and (Test-Path -LiteralPath $docs)) {
+        Assert ((Run 'clean-old-files.ps1' @('-SessionDir', $session, '-Path', $docs)) -match '拒絕清理') 'clean-old-files 拒絕文件資料夾'
+        Assert ((Run 'clean-old-files.ps1' @('-SessionDir', $session, '-Path', $docs, '-Recycle')) -notmatch '拒絕清理') 'clean-old-files -Recycle 可以試跑文件資料夾'
+        $toDocs = Join-Path $work 'to-docs'
+        New-Item -ItemType Junction -Path $toDocs -Target $docs | Out-Null
+        try { Assert ((Run 'clear-folder.ps1' @('-SessionDir', $session, '-Path', $toDocs)) -match '拒絕清理') 'clear-folder 拒絕指向文件資料夾的 junction' }
+        finally { [IO.Directory]::Delete($toDocs, $false) }  # 只刪連結本身，不碰目標
+    } else { Write-Host '  SKIP  沒有文件資料夾' }
+
     Write-Host '== 檔案整理：計畫 → 執行（隔離）→ 還原 =='
     $dl = Join-Path $work 'Downloads'; New-Item -ItemType Directory -Path $dl | Out-Null
     'same' | Set-Content (Join-Path $dl 'report.pdf'); 'same' | Set-Content (Join-Path $dl 'report (1).pdf')
@@ -85,7 +143,7 @@ try {
     'n' | Set-Content (Join-Path $dl 'project\readme.txt')
     $before = @(Get-ChildItem $dl -Recurse -Force | ForEach-Object { $_.FullName.Substring($dl.Length) } | Sort-Object)
 
-    Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $dl) | Out-Null
+    Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $dl, '-MinAgeMinutes', '0') | Out-Null
     $planFile = (Get-ChildItem $session -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName
     $plan = @(Import-Csv $planFile)
     $byName = @{}; foreach ($p in $plan) { $byName[(Split-Path $p.Source -Leaf)] = $p }
@@ -160,13 +218,28 @@ try {
     Assert ((Test-Path $env:USERPROFILE) -and -not (Test-Path $toProfile)) '測試用 junction 已移除，目標完好'
     Assert (@(Get-ChildItem $session -Filter 'organize-plan-*.csv').Count -eq $planCount) '被拒絕時沒有產生計畫'
     Assert ($byName['report (1).pdf'].Keep -like '*\report.pdf') '重複檔的計畫記下保留的那份'
-    Assert ($byName['openai-recovery-codes.txt'] -and ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $dl)) -notmatch 'openai-recovery')) '輸出不印出敏感檔名'
+    Assert ($byName['openai-recovery-codes.txt'] -and ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $dl, '-MinAgeMinutes', '0')) -notmatch 'openai-recovery')) '輸出不印出敏感檔名'
+
+    Write-Host '== 整理計畫略過下載中與剛修改的項目 =='
+    $busy = Join-Path $work 'busy'; New-Item -ItemType Directory -Path $busy | Out-Null
+    foreach ($n in 'movie.mp4.crdownload', 'big.iso.part', 'fresh.pdf', 'old.pdf') { 'x' | Set-Content (Join-Path $busy $n) }
+    New-Item -ItemType Directory -Path (Join-Path $busy 'fresh-folder'), (Join-Path $busy 'old-folder') | Out-Null
+    foreach ($n in 'movie.mp4.crdownload', 'big.iso.part', 'old.pdf', 'old-folder') { (Get-Item -LiteralPath (Join-Path $busy $n)).LastWriteTime = (Get-Date).AddDays(-1) }
+    $busySession = Join-Path $work 'busy-session'
+    $busyOut = Run 'organize-plan.ps1' @('-SessionDir', $busySession, '-Root', $busy)
+    $busyPlan = @(Import-Csv (Get-ChildItem $busySession -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName | ForEach-Object { Split-Path $_.Source -Leaf })
+    Assert ($busyPlan.Count -eq 2 -and $busyPlan -contains 'old.pdf' -and $busyPlan -contains 'old-folder') "只列入舊檔與舊資料夾（計畫：$($busyPlan -join ', ')）"
+    Assert ($busyOut -match '略過 4 個') '輸出說明略過了幾個項目'
+    $busySession0 = Join-Path $work 'busy-session0'
+    Run 'organize-plan.ps1' @('-SessionDir', $busySession0, '-Root', $busy, '-MinAgeMinutes', '0') | Out-Null
+    $busyPlan0 = @(Import-Csv (Get-ChildItem $busySession0 -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName | ForEach-Object { Split-Path $_.Source -Leaf })
+    Assert ($busyPlan0 -contains 'fresh.pdf' -and $busyPlan0 -notcontains 'big.iso.part' -and $busyPlan0 -notcontains 'movie.mp4.crdownload') '-MinAgeMinutes 0 不看修改時間，但下載中的副檔名仍略過'
 
     Write-Host '== 重複檔：保留的那份被改動時略過 =='
     $dup = Join-Path $work 'dup'; New-Item -ItemType Directory -Path $dup | Out-Null
     'same' | Set-Content (Join-Path $dup 'a.txt'); 'same' | Set-Content (Join-Path $dup 'a (1).txt')
     $dupSession = Join-Path $work 'dup-session'
-    Run 'organize-plan.ps1' @('-SessionDir', $dupSession, '-Root', $dup) | Out-Null
+    Run 'organize-plan.ps1' @('-SessionDir', $dupSession, '-Root', $dup, '-MinAgeMinutes', '0') | Out-Null
     $dupPlan = (Get-ChildItem $dupSession -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName
     'changed' | Set-Content (Join-Path $dup 'a.txt')
     Run 'organize-apply.ps1' @('-SessionDir', $dupSession, '-Plan', $dupPlan, '-QuarantineDir', (Join-Path $work 'dup-q'), '-Apply') | Out-Null
@@ -426,7 +499,7 @@ try {
     'hw' | Set-Content (Join-Path $dlEn 'HW1_answer.pdf'); 'img' | Set-Content (Join-Path $dlEn 'photo.png')
     'secret' | Set-Content (Join-Path $dlEn 'openai-recovery-codes.txt'); 'x' | Set-Content (Join-Path $dlEn 'random-file.pdf')
     New-Item -ItemType Directory -Path (Join-Path $dlEn 'proj') | Out-Null; 'n' | Set-Content (Join-Path $dlEn 'proj\readme.txt')
-    $enPlanOut = Run 'organize-plan.ps1' @('-SessionDir', $enSession, '-Root', $dlEn, '-Lang', 'en')
+    $enPlanOut = Run 'organize-plan.ps1' @('-SessionDir', $enSession, '-Root', $dlEn, '-MinAgeMinutes', '0', '-Lang', 'en')
     Assert ($enPlanOut -notmatch '[\u4e00-\u9fff]') '英文計畫輸出沒有中文'
     $enPlan = @(Import-Csv (Get-ChildItem $enSession -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName)
     $enBy = @{}; foreach ($p in $enPlan) { $enBy[(Split-Path $p.Source -Leaf)] = $p }
@@ -451,7 +524,7 @@ try {
     $mix = Join-Path $work 'mix'; New-Item -ItemType Directory -Path $mix | Out-Null
     'hw' | Set-Content (Join-Path $mix 'HW2.pdf'); 'img' | Set-Content (Join-Path $mix 'pic.png')
     $mixSession = Join-Path $work 'mix-session'
-    Run 'organize-plan.ps1' @('-SessionDir', $mixSession, '-Root', $mix, '-Lang', 'zh-TW') | Out-Null
+    Run 'organize-plan.ps1' @('-SessionDir', $mixSession, '-Root', $mix, '-MinAgeMinutes', '0', '-Lang', 'zh-TW') | Out-Null
     $mixPlan = (Get-ChildItem $mixSession -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName
     Run 'organize-apply.ps1' @('-SessionDir', $mixSession, '-Plan', $mixPlan, '-QuarantineDir', (Join-Path $work 'mix-q'), '-Apply', '-Lang', 'zh-TW') | Out-Null
     # 自訂名稱的紀錄資料夾（裡面有還原腳本）也不能被搬走
@@ -461,7 +534,7 @@ try {
     # 桌面版建議的隔離資料夾 <root>\_quarantine 也不能被搬走
     New-Item -ItemType Directory -Path (Join-Path $mix '_quarantine') | Out-Null
     $topBefore = @(Get-ChildItem $mix -Directory | ForEach-Object Name)
-    Run 'organize-plan.ps1' @('-SessionDir', $mixSession, '-Root', $mix, '-Lang', 'en') | Out-Null
+    Run 'organize-plan.ps1' @('-SessionDir', $mixSession, '-Root', $mix, '-MinAgeMinutes', '0', '-Lang', 'en') | Out-Null
     $mixPlan2 = @(Get-ChildItem $mixSession -Filter 'organize-plan-*.csv' | Sort-Object LastWriteTime | Select-Object -Last 1)[0].FullName
     $moved = @(Import-Csv $mixPlan2 | ForEach-Object { Split-Path $_.Source -Leaf })
     Assert ($moved.Count -eq 1 -and $moved[0] -eq 'random-folder') "英文重新整理只搬一般子資料夾（第一次整理後的資料夾：$($topBefore -join ', ')；計畫：$($moved -join ', ')）"
@@ -473,7 +546,8 @@ try {
     Assert ($enHtml -match '5\. File organization') '英文報告包含檔案整理統計'
 }
 finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    # 用不跟進 junction 的刪除，測試留下的連結就算沒移除也不會刪到目標
+    try { Remove-PccTree -Path $work } catch { Write-Host "  （暫存資料夾沒有完全刪除：$($_.Exception.Message)）" }
 }
 Write-Host ''
 Write-Host "通過 $script:passes、失敗 $script:failures"

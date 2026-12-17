@@ -61,19 +61,19 @@
 
 ## 開發產物與 AI 工作區（`scan-dev-artifacts.ps1`）
 
-一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。建置產物只列 git 專案以外的；git 專案與 worktree 裡的由 `scan-git-projects.ps1` 連同專案狀態一起判斷。
+一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。有 `scan-git-projects.ps1` 時，建置產物只列 git 專案以外的，git 專案與 worktree 裡的由該腳本連同專案狀態一起判斷；沒有該腳本時全部在這裡列出。
 
 | 項目 | 等級 | 建議做法 | 注意事項 |
 |---|---|---|---|
 | Rust `target`（旁邊有 `Cargo.toml`，或內含 `CACHEDIR.TAG`／`.rustc_info.json`） | A | 在專案執行 `cargo clean`，或關閉 cargo、rust-analyzer 與 IDE 後刪除 | 每個 git worktree、實驗資料夾都會各自產生數 GB 的 `target`；設定共用的 `CARGO_TARGET_DIR` 可以避免（代價是共用同一個建置鎖）。先確認 `target\release` 沒有還要用的執行檔 |
-| `node_modules`（只算最外層） | 有 lockfile 為 A，否則 B | 刪除後用 `npm ci`／`pnpm install`／`yarn install` 重建 | 沒有 lockfile 時重建出來的版本可能不同。AppData、`~\.vscode` 等程式資料夾裡的 `node_modules` 是程式的一部分，不會列出 |
+| `node_modules`（只算最外層） | 有 lockfile 為 A，否則 B | 刪除後用 `npm ci`／`pnpm install`／`yarn install` 重建 | 沒有 lockfile 時重建出來的版本可能不同。AppData、`~\.vscode` 等程式資料夾裡的 `node_modules` 是程式的一部分，不會列出；旁邊沒有 `package.json` 的（例如 Node.js 安裝資料夾）或在 Electron 程式 `resources\app` 裡的也不列。pnpm 的 `node_modules` 大多是指向全域 store 的硬連結，列出的大小會高估實際釋放的空間 |
 | Python `.venv`／`venv`（有 `pyvenv.cfg`） | B | 先 `pip freeze > requirements.txt` 再刪；用 `python -m venv` 重建 | 沒有 requirements 或 lock 檔時，可能裝不回同樣的版本 |
 | `__pycache__`、`.pytest_cache`、`.mypy_cache` | A | 直接刪除 | 下次執行會重建 |
 | `.next`、`.nuxt`、`.turbo`（旁邊有 `package.json`）、專案的 `.gradle` | A | 停止 dev server／Gradle daemon（`gradlew --stop`）後刪除 | 下次建置比較慢 |
 | `build`、`dist`（旁邊有專案檔） | B | 確認沒有要保留的發行檔或安裝檔後刪除 | 沒有專案檔佐證的同名資料夾一律不列出 |
-| Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中 |
-| Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔 |
-| Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。`AppData\Roaming`／`AppData\Local` 裡的同類快取由 `scan-app-data.ps1` 找出 |
+| Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中。`Extra.containsGitRepos` 不是空的，刪除前要確認每個專案都已推送（只在本機的提交刪掉就沒了） |
+| Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔。大小是實際佔用（稀疏映像只算實際配置的空間）。`Extra.containsGitRepos` 的規則同上 |
+| Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。有 `scan-app-data.ps1` 時，`AppData\Roaming`／`AppData\Local` 裡的同類快取由它找出；沒有時這支腳本也會看 `AppData\Roaming\Claude`、`ChatGPT`、`Cursor` |
 | 大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、1 GB 以上的 `.zip`／`.7z`） | B | 確認不再需要後刪除，或搬到外接硬碟 | 大小是實際佔用（`GetCompressedFileSizeW`），稀疏檔的名目大小在 `Extra.nominalBytes`。WSL（含交換檔）、Docker、Hyper-V、Windows 容器、Claude 桌面版虛擬機、掛載中或被獨占開啟的虛擬磁碟列在 `excludedImages`，不能刪。通常大到放不進資源回收筒：**永久刪除，要另外確認** |
 
 ## 已知陷阱

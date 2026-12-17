@@ -217,7 +217,7 @@ if ($dev -and $dev.PSObject.Properties['items']) {
     if (@($dev.excludedImages).Count) { A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $(@($dev.excludedImages).Count) 個正在使用或由程式管理的虛擬磁碟（WSL、Docker、掛載中等）未列入，不要手動刪除。" "$(@($dev.excludedImages).Count) virtual disks in use or managed by a program (WSL, Docker, attached, ...) were left out; do not delete them by hand."))) }
 }
 if ($startup) {
-    $nEn =@($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count
+    $nEn = @($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count
     A ('<p class="note">{0}</p>' -f (Enc (Msg "開機啟動：啟用 $nEn 項、已停用 $nDis 項；登入/開機觸發的非微軟排程工作 $nTask 項。" "Startup: $nEn enabled, $nDis disabled; $nTask non-Microsoft scheduled tasks triggered at logon/boot.")))
 }
 if (-not ($targets -or $large -or $startup -or $sysItems -or $apps -or $dev)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }

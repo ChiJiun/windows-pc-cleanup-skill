@@ -31,6 +31,10 @@ $SessionDir = Get-PccSessionDir $SessionDir
 $t0 = Get-Date
 $recentCut = (Get-Date).AddHours(-$RecentHours)
 $minItem = [int64]$MinItemMB * 1MB
+# 分工的前提是旁邊有 scan-git-projects.ps1、scan-app-data.ps1；沒有時這支腳本自己列出，避免漏掉
+$hasGitProjects = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'scan-git-projects.ps1')
+if (-not $hasGitProjects) { $IncludeGitRepos = $true }
+$hasAppData = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'scan-app-data.ps1')
 
 if (-not ('PccDevWalker' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -40,7 +44,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
 public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; }
-public class PccDevFile { public string Path; public long Bytes; public DateTime LastWrite; public uint Attr; }
+public class PccDevFile { public string Path; public long Bytes; public long Allocated = -1; public DateTime LastWrite; public uint Attr; }
+public class PccDevWs {
+    public string Path; public long Bytes; public long Files; public long RecentBytes; public long SparseSaved; public int Errors; public DateTime NewestWrite = DateTime.MinValue;
+    public List<PccDevFile> Big = new List<PccDevFile>();
+    public List<string> GitRepos = new List<string>();
+    public Dictionary<string, long> Children = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+}
 public class PccDevSize { public string Path; public long Bytes; public long Files; public long RecentBytes; public int Errors; public DateTime NewestWrite = DateTime.MinValue; }
 public class PccDevScan {
     public string Root; public long Dirs; public int Errors; public int SkippedLinks; public long DepthLimited; public long ToolZoneSkipped; public long InGitRepoSkipped; public double Seconds;
@@ -99,7 +109,7 @@ public static class PccDevWalker {
         }
         return 0;
     }
-    // 只看名稱就能判斷的產物
+    // 只看名稱就能判斷的產物（node_modules 另外要求同層有 package.json，見 Walker.Run）
     static string NameKind(string n) {
         switch (n.ToLowerInvariant()) {
             case "node_modules": return "node-modules";
@@ -139,7 +149,9 @@ public static class PccDevWalker {
             while (true) {
                 int i = System.Threading.Interlocked.Increment(ref next);
                 if (i >= paths.Length) break;
-                res[i] = MeasureOne(paths[i], cut);
+                // 例外不能讓執行緒結束（其他資料夾就不會被量測）；失敗的項目記為錯誤、大小 0
+                try { res[i] = MeasureOne(paths[i], cut); }
+                catch (Exception) { PccDevSize f = new PccDevSize(); f.Path = paths[i]; f.Errors = 1; res[i] = f; }
             }
         };
         int n = Math.Max(1, Math.Min(threads, 32));
@@ -178,6 +190,85 @@ public static class PccDevWalker {
         }
         if (newest > 0) s.NewestWrite = SafeFileTime(newest);
         return s;
+    }
+
+    // AI 工具工作區（Claude session、Codex 任務）：一次走訪取得大小、最近寫入、大型檔案、內含的 git 專案，
+    // 以及 root 與 sub（例如 scratchpad）底下各子資料夾的大小。多個工作區平行量測。
+    // 大小用實際佔用：sparseCheck 以上的檔案用 GetCompressedFileSizeW 修正（稀疏或壓縮的映像只算實際配置的空間）。
+    public static PccDevWs[] Workspaces(string[] roots, string[] subs, DateTime recentCut, long minBig, long sparseCheck, int threads) {
+        PccDevWs[] res = new PccDevWs[roots.Length];
+        long cut = recentCut.ToFileTime();
+        int next = -1;
+        System.Threading.ThreadStart work = delegate {
+            while (true) {
+                int i = System.Threading.Interlocked.Increment(ref next);
+                if (i >= roots.Length) break;
+                string sub = (subs != null && i < subs.Length) ? subs[i] : null;
+                try { res[i] = WorkspaceOne(roots[i], sub, cut, minBig, sparseCheck); }
+                catch (Exception) { PccDevWs f = new PccDevWs(); f.Path = roots[i]; f.Errors = 1; res[i] = f; }
+            }
+        };
+        int n = Math.Max(1, Math.Min(threads, 32));
+        System.Threading.Thread[] ts = new System.Threading.Thread[n];
+        for (int t = 0; t < n; t++) { ts[t] = new System.Threading.Thread(work, 256 * 1024); ts[t].IsBackground = true; ts[t].Start(); }
+        for (int t = 0; t < n; t++) ts[t].Join();
+        return res;
+    }
+    class WsItem { public string Path; public string B1; public string B2; }
+    static void AddChild(PccDevWs w, string key, long bytes) {
+        if (key == null) return;
+        long v; w.Children.TryGetValue(key, out v); w.Children[key] = v + bytes;
+    }
+    static PccDevWs WorkspaceOne(string root, string sub, long cut, long minBig, long sparseCheck) {
+        PccDevWs w = new PccDevWs(); w.Path = root;
+        string r0 = Trim(root), s0 = String.IsNullOrEmpty(sub) ? null : Trim(sub);
+        long newest = 0;
+        Stack<WsItem> st = new Stack<WsItem>(); WsItem first = new WsItem(); first.Path = r0; st.Push(first);
+        while (st.Count > 0) {
+            WsItem cur = st.Pop();
+            string dir = cur.Path;
+            FindData d;
+            IntPtr h = FindFirstFileExW(Long(dir + @"\*"), 1, out d, 0, IntPtr.Zero, 2);
+            if (h == new IntPtr(-1)) { if (Marshal.GetLastWin32Error() != 2) w.Errors++; continue; }
+            try {
+                do {
+                    string name = d.Name;
+                    if (name == "." || name == "..") continue;
+                    bool isDir = (d.Attr & DIR) != 0;
+                    // 資料夾或 worktree 的 .git 檔：這裡是 git 專案（.git 本身的大小照算）；node_modules 裡套件自帶的 .git 不算
+                    if (name.Equals(".git", StringComparison.OrdinalIgnoreCase) && !((d.Attr & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0)
+                        && dir.IndexOf(@"\node_modules\", StringComparison.OrdinalIgnoreCase) < 0) w.GitRepos.Add(dir);
+                    if (isDir) {
+                        if ((d.Attr & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) continue;
+                        WsItem k = new WsItem(); k.Path = dir + @"\" + name; k.B1 = cur.B1; k.B2 = cur.B2;
+                        if (dir.Equals(r0, StringComparison.OrdinalIgnoreCase)) k.B1 = k.Path;
+                        if (s0 != null && dir.Equals(s0, StringComparison.OrdinalIgnoreCase)) k.B2 = k.Path;
+                        st.Push(k);
+                        continue;
+                    }
+                    if ((d.Attr & (OFFLINE | RECALL_ON_DATA)) != 0) continue;
+                    long len = ((long)d.SizeHigh << 32) | d.SizeLow;
+                    long wt = ((long)(uint)d.Written.dwHighDateTime << 32) | (uint)d.Written.dwLowDateTime;
+                    string full = dir + @"\" + name;
+                    long real = len;
+                    if (len >= sparseCheck) {
+                        long a = PccDevNative.Allocated(full);
+                        if (a >= 0 && a < len) { real = a; w.SparseSaved += len - a; }
+                    }
+                    w.Bytes += real; w.Files++;
+                    if (wt >= cut) w.RecentBytes += real;
+                    if (wt > newest) newest = wt;
+                    AddChild(w, cur.B1, real); AddChild(w, cur.B2, real);
+                    if (len >= minBig) {
+                        PccDevFile f = new PccDevFile(); f.Path = full; f.Bytes = len; f.Allocated = real; f.Attr = d.Attr; f.LastWrite = SafeFileTime(wt);
+                        w.Big.Add(f);
+                    }
+                } while (FindNextFileW(h, out d));
+            } catch (Exception) { w.Errors++; }
+            finally { FindClose(h); }
+        }
+        if (newest > 0) w.NewestWrite = SafeFileTime(newest);
+        return w;
     }
 
     class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; }
@@ -296,6 +387,8 @@ public static class PccDevWalker {
                                 if (sk.Contains(full)) continue;
                                 // Python 安裝或 conda 環境（有 python.exe 或 conda-meta）底下、以及 ZoneNames 的資料夾：工具自己管理
                                 bool z = ZoneOf(full, cur.Zone || (own & F_PYHOME) != 0 || ZoneNames.Contains(sub));
+                                // node_modules 只有旁邊有 package.json 才是專案的；沒有的（例如 Node.js 安裝資料夾）或在 Electron 程式的 resources\app 裡，是程式的一部分：不列出也不進入
+                                if (sub.Equals("node_modules", StringComparison.OrdinalIgnoreCase) && ((own & F_PKG) == 0 || cur.Path.EndsWith(@"\resources\app", StringComparison.OrdinalIgnoreCase))) { zoneSkipped++; continue; }
                                 string nk = NameKind(sub);
                                 if (nk != null) { if (z) zoneSkipped++; else if (inRepo && !repos) repoSkipped++; else Hit(full, nk, own, 0); continue; }
                                 if (!z) { string pk = ParentKind(sub, own); if (pk != null) { if (inRepo && !repos) repoSkipped++; else Hit(full, pk, own, 0); continue; } }
@@ -384,7 +477,21 @@ public static class PccDevNative {
 '@
 }
 
-function Get-PccNorm([string]$p) { if (-not $p) { return '' }; $p = $p -replace '/', '\'; if ($p -like '\\?\*') { $p = $p.Substring(4) }; $p.TrimEnd('\').ToLowerInvariant() }
+function Get-PccNorm([string]$p) {
+    # 比對用的路徑：小寫、反斜線、去掉 \\?\ 與 \\?\UNC\ 前綴，並把常見位置的 8.3 短檔名（例如 C:\Users\RUNNER~1\AppData\Local\Temp）換成完整名稱
+    if (-not $p) { return '' }
+    $p = $p -replace '/', '\'
+    if ($p -like '\\?\UNC\*') { $p = '\\' + $p.Substring(8) } elseif ($p -like '\\?\*') { $p = $p.Substring(4) }
+    $p = $p.TrimEnd('\').ToLowerInvariant()
+    foreach ($m in $script:PccShortMap) { if ($p.StartsWith($m[0], [System.StringComparison]::Ordinal)) { $p = $m[1] + $p.Substring($m[0].Length); break } }
+    $p
+}
+# 短檔名 → 完整名稱的對照（只對 Temp 與使用者資料夾，這兩個最常以短檔名出現在環境變數與命令列）
+$script:PccShortMap = @()
+foreach ($sp in @($env:TEMP, $env:USERPROFILE) | Where-Object { $_ -and $_.Contains('~') }) {
+    $long = Get-PccFinalPath $sp
+    if ($long) { $s = Get-PccNorm $sp; $l = Get-PccNorm $long; if ($s -ne $l) { $script:PccShortMap += , @($s, $l) } }
+}
 function Format-PccDate($d) { if ($null -eq $d -or $d -eq [datetime]::MinValue) { '' } else { ([datetime]$d).ToString('yyyy-MM-dd HH:mm') } }
 
 Write-Verbose ("[{0:N1}s] 根目錄" -f ((Get-Date) - $t0).TotalSeconds)
@@ -413,19 +520,25 @@ $zoneExit = @($env:TEMP, $env:TMP) | Where-Object { $_ } | ForEach-Object { Reso
 
 Write-Verbose ("[{0:N1}s] 程序快照" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 程序快照：命令列、執行檔、工作目錄 ----
+# 工作目錄只讀取目前登入工作階段的一般程序（服務與 lsass、csrss 等系統程序不讀）
+$mySession = (Get-Process -Id $PID).SessionId
+$sysProcs = 'system', 'idle', 'registry', 'smss.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe', 'lsaiso.exe', 'fontdrvhost.exe', 'dwm.exe', 'memory compression', 'secure system'
 $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object {
+    $cmd = if ($_.CommandLine) { ($_.CommandLine -replace '/', '\').ToLowerInvariant() } else { '' }
+    foreach ($m in $script:PccShortMap) { $cmd = $cmd.Replace($m[0], $m[1]) }
     [pscustomobject]@{
         Pid = [int]$_.ProcessId; Name = "$($_.Name)"
-        Cmd = $(if ($_.CommandLine) { ($_.CommandLine -replace '/', '\').ToLowerInvariant() } else { '' })
+        Cmd = $cmd
         Exe = (Get-PccNorm $_.ExecutablePath)
-        Cwd = (Get-PccNorm ([PccDevNative]::GetCwd([int]$_.ProcessId)))
+        Cwd = $(if ($_.SessionId -eq $mySession -and $sysProcs -notcontains "$($_.Name)".ToLowerInvariant()) { Get-PccNorm ([PccDevNative]::GetCwd([int]$_.ProcessId)) } else { '' })
     }
 })
 $cwdReadable = @($procs | Where-Object Cwd).Count
 function Get-PccUsers {
     # 回傳「看起來正在使用這個路徑」的程序說明。Project：另外檢查工作目錄在專案資料夾的程序（例如建置產物的上層專案）
     # 這個函式會對每一項、每個程序執行，迴圈內不用管線，避免變慢
-    param([string]$Path, [string]$Project, [string[]]$Tokens = @())
+    # ProjectFilter：只有符合條件的程序才用「工作目錄在所屬專案」判斷（例如只看 Claude Code 程序）
+    param([string]$Path, [string]$Project, [string[]]$Tokens = @(), [scriptblock]$ProjectFilter)
     $p = Get-PccNorm $Path; $pre = $p + '\'
     $rx = $null
     $pj = Get-PccNorm $Project; $pjPre = $pj + '\'
@@ -441,7 +554,7 @@ function Get-PccUsers {
             if ($rx.IsMatch($cmd)) { $why = Msg '命令列指向這裡' 'command line points here' }
         }
         if (-not $why -and $cmd) { foreach ($k in $tk) { if ($cmd.Contains($k)) { $why = Msg '命令列含這個 session' 'command line mentions this session'; break } } }
-        if (-not $why -and $pj -and $c -and ($c -eq $pj -or $c.StartsWith($pjPre, $ord))) { $why = Msg '工作目錄在所屬專案' 'working directory is in the project' }
+        if (-not $why -and $pj -and $c -and ($c -eq $pj -or $c.StartsWith($pjPre, $ord)) -and (-not $ProjectFilter -or (& $ProjectFilter $x))) { $why = Msg '工作目錄在所屬專案' 'working directory is in the project' }
         if ($why) { $out.Add((Msg "$($x.Name)（PID $($x.Pid)）：$why" "$($x.Name) (PID $($x.Pid)): $why")) }
         if ($out.Count -ge 5) { break }
     }
@@ -461,7 +574,7 @@ $kindInfo = @{
         Check = @((Msg '沒有 cargo／rustc／rust-analyzer 或 IDE 正在使用這個專案' 'No cargo/rustc/rust-analyzer or IDE is using this project'), (Msg '這不是其他專案也在用的共用 CARGO_TARGET_DIR' 'It is not a CARGO_TARGET_DIR shared with other projects'), (Msg 'target\release 裡沒有你要保留、別處沒有的執行檔' 'target\release holds no executable you need that exists nowhere else')) }
     'node-modules'         = @{ Label = 'node_modules'; Risk = 'A'
         Method = (Msg '刪除資料夾，之後在專案資料夾依 lockfile 用 npm ci／pnpm install／yarn install 重建' 'Delete the folder; later rebuild it in the project folder with npm ci / pnpm install / yarn install according to the lockfile')
-        Check = @((Msg '專案有 lockfile，重建出來的版本才會一樣（沒有 lockfile 時列為 B）' 'The project has a lockfile so the rebuild gets the same versions (category B without one)'), (Msg '沒有 dev server、建置或測試正在執行' 'No dev server, build or test is running'), (Msg '重建需要網路' 'Rebuilding needs network access')) }
+        Check = @((Msg '專案有 lockfile，重建出來的版本才會一樣（沒有 lockfile 時列為 B）' 'The project has a lockfile so the rebuild gets the same versions (category B without one)'), (Msg '沒有 dev server、建置或測試正在執行' 'No dev server, build or test is running'), (Msg '重建需要網路' 'Rebuilding needs network access'), (Msg 'pnpm 的 node_modules 大多是指向全域 store 的硬連結，列出的大小會高估，實際釋放的空間比較少' 'pnpm node_modules are mostly hard links into the global store, so the listed size overstates what deleting frees')) }
     'python-venv'          = @{ Label = (Msg 'Python 虛擬環境' 'Python virtual environment'); Risk = 'B'
         Method = (Msg '確認不再需要後刪除資料夾。要保留套件清單，先在這個環境執行 pip freeze > requirements.txt，之後用 python -m venv 與 pip install -r requirements.txt 重建' 'Delete the folder once it is no longer needed. To keep the package list, run pip freeze > requirements.txt in this environment first; rebuild later with python -m venv and pip install -r requirements.txt')
         Check = @((Msg '專案有 requirements.txt／pyproject.toml／lock 檔，否則可能裝不回同樣的版本' 'The project has requirements.txt / pyproject.toml / a lock file; otherwise the same versions may not be restorable'), (Msg '沒有 Python 程式、Jupyter 或 IDE 正在使用這個環境' 'No Python program, Jupyter or IDE is using this environment')) }
@@ -515,60 +628,69 @@ Write-Verbose ("[{0:N1}s] AI 工具工作區" -f ((Get-Date) - $t0).TotalSeconds
 $imageExt = '.img', '.iso', '.vhd', '.vhdx', '.vmdk', '.qcow2', '.wim'
 $archiveExt = '.zip', '.7z'
 $extraBig = New-Object System.Collections.Generic.List[object]
-function Add-PccBigFromWalk($w) {
-    foreach ($f in $w.BigFiles) {
+function Add-PccBigFromWs($w) {
+    foreach ($f in $w.Big) {
         $ext = [System.IO.Path]::GetExtension($f.Path).ToLowerInvariant()
-        if ($imageExt -contains $ext -or ($archiveExt -contains $ext -and $f.Bytes -ge $minArchive)) { $extraBig.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; LastWrite = $f.LastWrite }) }
+        if (($imageExt -contains $ext -and $f.Bytes -ge $minImage) -or ($archiveExt -contains $ext -and $f.Bytes -ge $minArchive)) { $extraBig.Add([pscustomobject]@{ Path = $f.Path; Bytes = [int64]$f.Bytes; LastWrite = $f.LastWrite }) }
     }
 }
 function Get-PccTopChildren($w, [string]$Parent, [int]$N = 5) {
-    @($w.Buckets | Where-Object { -not $_.LooseFiles -and (Get-PccNorm $_.Parent) -eq (Get-PccNorm $Parent) } | Sort-Object Bytes -Descending | Select-Object -First $N | ForEach-Object { [pscustomobject]@{ Path = $_.Path; Bytes = [int64]$_.Bytes } })
+    # Parent 底下第一層各資料夾的大小（實際佔用），取最大的 N 個
+    $pre = (Get-PccNorm $Parent) + '\'
+    @($w.Children.GetEnumerator() | Where-Object { $k = Get-PccNorm $_.Key; $k.StartsWith($pre, [System.StringComparison]::Ordinal) -and $k.IndexOf('\', $pre.Length) -lt 0 } | Sort-Object Value -Descending | Select-Object -First $N | ForEach-Object { [pscustomobject]@{ Path = $_.Key; Bytes = [int64]$_.Value } })
 }
+function Get-PccGitInfo($w, [string]$Root) {
+    # 工作區裡的 git 專案：數量與相對路徑（最多 10 個）
+    $base = $Root.TrimEnd('\').Length
+    $rel = @($w.GitRepos | Sort-Object -Unique | ForEach-Object { $r = $_.Substring([math]::Min($_.Length, $base)).TrimStart('\'); if ($r) { $r } else { '.' } })
+    [ordered]@{ count = $rel.Count; paths = @($rel | Select-Object -First 10) }
+}
+$gitWarn = Msg '裡面有 git 專案（見 Extra.containsGitRepos）：先在每個專案確認提交都已推送、沒有 stash 與要留的未追蹤檔案（有 scan-git-projects.ps1 時可用它判斷）；只存在本機的提交刪掉就沒了' 'It contains git repositories (see Extra.containsGitRepos): first confirm in each one that every commit is pushed and there are no stashes or untracked files to keep (scan-git-projects.ps1 can judge them if available); local-only commits are lost when deleted'
+$gitMethod = Msg '裡面有 git 專案，不要直接刪除整個資料夾：先逐一確認 Extra.containsGitRepos 列出的專案已推送、沒有要保留的變更，再刪除' 'It contains git repositories, so do not delete the whole folder right away: first confirm that each repository in Extra.containsGitRepos is pushed and has nothing to keep, then delete it'
+# 這個大小以上的檔案檢查實際佔用（稀疏或壓縮的映像只算實際配置的空間）
+$sparseCheck = 16MB
 $aiItems = New-Object System.Collections.Generic.List[object]
 # Claude Code：Temp\claude\<專案雜湊>\<session id>；標題與專案從 ~\.claude\projects\<專案>\<session id>.jsonl 取得
 $claudeProjects = if ($ClaudeProjectsDir) { $ClaudeProjectsDir } else { Join-Path $U '.claude\projects' }
-$projDirs = @(if (Test-Path -LiteralPath $claudeProjects) { Get-ChildItem -LiteralPath $claudeProjects -Directory -Force -ErrorAction SilentlyContinue })
+# 先把所有對話紀錄依 session id 建索引，不必每個 session 都到每個專案資料夾找一次
+$jsonlIndex = @{}
+if (Test-Path -LiteralPath $claudeProjects) {
+    foreach ($p in @(Get-ChildItem -LiteralPath $claudeProjects -Directory -Force -ErrorAction SilentlyContinue)) {
+        foreach ($j in @(Get-ChildItem -LiteralPath $p.FullName -Filter '*.jsonl' -File -Force -ErrorAction SilentlyContinue)) { if (-not $jsonlIndex.ContainsKey($j.BaseName)) { $jsonlIndex[$j.BaseName] = $j } }
+    }
+}
 function Read-PccSessionMeta([string]$Jsonl) {
-    # 逐行讀取，只取 customTitle（使用者命名）、aiTitle（自動標題）與第一個 cwd；不讀取或輸出對話內容
+    # 只讀開頭與結尾各 256 KB（cwd 在開頭，標題通常附加在後面）；只取 customTitle（使用者命名）、aiTitle（自動標題）與第一個 cwd，不讀取或輸出對話內容
     $meta = @{ Title = ''; AiTitle = ''; Cwd = '' }
+    $chunk = 256KB
     try {
         $fs = New-Object System.IO.FileStream($Jsonl, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
-        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
         try {
-            while ($null -ne ($ln = $sr.ReadLine())) {
-                if ($ln.StartsWith('{"type":"custom-title"') -and $ln -match '"customTitle":"((?:[^"\\]|\\.)*)"') { $meta.Title = $Matches[1] }
-                elseif ($ln.StartsWith('{"type":"ai-title"') -and $ln -match '"aiTitle":"((?:[^"\\]|\\.)*)"') { $meta.AiTitle = $Matches[1] }
-                elseif (-not $meta.Cwd -and $ln.Contains('"cwd":"') -and $ln -match '"cwd":"((?:[^"\\]|\\.)*)"') { $meta.Cwd = $Matches[1] }
+            $buf = New-Object byte[] ([int][math]::Min([int64]$chunk, $fs.Length))
+            $n = $fs.Read($buf, 0, $buf.Length); $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+            if ($fs.Length -gt $chunk) {
+                [void]$fs.Seek(-$chunk, [System.IO.SeekOrigin]::End)
+                $buf = New-Object byte[] $chunk; $n = $fs.Read($buf, 0, $chunk); $tail = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+                # 去掉被切斷的第一行
+                $i = $tail.IndexOf("`n"); if ($i -ge 0) { $tail = $tail.Substring($i + 1) }
+                $text += "`n" + $tail
             }
-        } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+        foreach ($ln in ($text -split "`n")) {
+            if ($ln.StartsWith('{"type":"custom-title"') -and $ln -match '"customTitle":"((?:[^"\\]|\\.)*)"') { $meta.Title = $Matches[1] }
+            elseif ($ln.StartsWith('{"type":"ai-title"') -and $ln -match '"aiTitle":"((?:[^"\\]|\\.)*)"') { $meta.AiTitle = $Matches[1] }
+            elseif (-not $meta.Cwd -and $ln.Contains('"cwd":"') -and $ln -match '"cwd":"((?:[^"\\]|\\.)*)"') { $meta.Cwd = $Matches[1] }
+        }
     } catch { }
     foreach ($k in 'Title', 'AiTitle', 'Cwd') { if ($meta[$k]) { try { $meta[$k] = ('"' + $meta[$k] + '"' | ConvertFrom-Json) } catch { } } }
     $meta
 }
+# 先列出所有工作區，再一次平行量測
+$wsList = New-Object System.Collections.Generic.List[object]
 if ($claudeTemp -and (Test-Path -LiteralPath $claudeTemp)) {
     foreach ($pd in @(Get-ChildItem -LiteralPath $claudeTemp -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) {
         foreach ($sd in @(Get-ChildItem -LiteralPath $pd.FullName -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) {
-            $scratch = Join-Path $sd.FullName 'scratchpad'
-            $w = Invoke-PccWalk -Root $sd.FullName -OlderThan $recentCut -MinBigBytes $minImage -Breakdown @($sd.FullName, $scratch) -Threads 4
-            Add-PccBigFromWalk $w
-            $sid = $sd.Name
-            $jsonl = $null; foreach ($p in $projDirs) { $c = Join-Path $p.FullName "$sid.jsonl"; if (Test-Path -LiteralPath $c) { $jsonl = Get-Item -LiteralPath $c -Force; break } }
-            $meta = if ($jsonl) { Read-PccSessionMeta $jsonl.FullName } else { @{ Title = ''; AiTitle = ''; Cwd = '' } }
-            $title = if ($meta.Title) { $meta.Title } elseif ($meta.AiTitle) { $meta.AiTitle } else { '' }
-            $reasons = @(Get-PccUsers -Path $sd.FullName -Tokens @($sid))
-            if (($w.Bytes - $w.OldBytes) -gt 0) { $reasons += (Msg "暫存最近 $RecentHours 小時內有寫入" "temp written in the last $RecentHours hours") }
-            if ($jsonl -and $jsonl.LastWriteTime -gt $recentCut) { $reasons += (Msg "對話紀錄最近 $RecentHours 小時內有更新" "transcript updated in the last $RecentHours hours") }
-            $top = @(Get-PccTopChildren $w $scratch); if (-not $top.Count) { $top = @(Get-PccTopChildren $w $sd.FullName) }
-            $it = [pscustomobject]@{
-                Category = 'ai-workspace'; Kind = 'claude-session'; Name = $(if ($title) { "Claude Code: $title" } else { "Claude Code session $sid" }); Path = $sd.FullName; Project = $meta.Cwd
-                Bytes = [int64]$w.Bytes; Files = [int64]$w.Files; LastWrite = (Format-PccDate $w.NewestWrite)
-                InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = 'B'
-                Method = (Msg '確認這個 session 已經結束、需要的成果已搬到專案或其他位置後，刪除這個 session 資料夾（不要刪整個 Temp\claude）' 'Once the session has ended and anything you need has been moved into the project or elsewhere, delete this session folder (not the whole Temp\claude)')
-                CheckBefore = @((Msg 'Claude Code 沒有正在執行這個 session（包括背景任務與子代理）' 'Claude Code is not running this session (including background tasks and subagents)'), (Msg 'scratchpad 裡沒有還沒搬走的成果' 'Nothing in the scratchpad still needs to be kept'))
-                Extra = [ordered]@{ sessionId = $sid; projectHash = $pd.Name; title = $title; transcript = $(if ($jsonl) { $jsonl.FullName } else { '' }); transcriptLastWrite = $(if ($jsonl) { Format-PccDate $jsonl.LastWriteTime } else { '' }); largestFolders = $top }
-            }
-            if ($w.Bytes -ge 1MB) { $aiItems.Add($it) }
-            $allForTotal.Add([pscustomobject]@{ Path = $sd.FullName; Bytes = [int64]$w.Bytes; Category = 'ai-workspace'; Risk = 'B'; InUse = [bool]$reasons.Count })
+            $wsList.Add([pscustomobject]@{ Kind = 'claude-session'; Dir = $sd.FullName; Parent = $pd.Name; Leaf = $sd.Name; Sub = (Join-Path $sd.FullName 'scratchpad') })
         }
     }
 }
@@ -576,31 +698,62 @@ if ($claudeTemp -and (Test-Path -LiteralPath $claudeTemp)) {
 foreach ($cr in $codexRoots) {
     foreach ($dd in @(Get-ChildItem -LiteralPath $cr -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) {
         foreach ($td in @(Get-ChildItem -LiteralPath $dd.FullName -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) {
-            $w = Invoke-PccWalk -Root $td.FullName -OlderThan $recentCut -MinBigBytes $minImage -Breakdown @($td.FullName) -Threads 4
-            Add-PccBigFromWalk $w
-            $reasons = @(Get-PccUsers -Path $td.FullName)
-            if (($w.Bytes - $w.OldBytes) -gt 0) { $reasons += (Msg "最近 $RecentHours 小時內有寫入" "written in the last $RecentHours hours") }
-            $it = [pscustomobject]@{
-                Category = 'ai-workspace'; Kind = 'codex-task'; Name = "Codex: $($dd.Name)\$($td.Name)"; Path = $td.FullName; Project = ''
-                Bytes = [int64]$w.Bytes; Files = [int64]$w.Files; LastWrite = (Format-PccDate $w.NewestWrite)
-                InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = 'B'
-                Method = (Msg '確認任務已完成、outputs 裡要保留的成果已搬走後，刪除這個任務資料夾；work 底下的大型映像通常是中間產物' 'Once the task is finished and anything you need from outputs has been moved, delete this task folder; large images under work are usually intermediate files')
-                CheckBefore = @((Msg 'Codex 沒有正在執行這個任務' 'Codex is not running this task'), (Msg 'outputs 裡沒有還沒搬走的成果' 'Nothing in outputs still needs to be kept'))
-                Extra = [ordered]@{ largestFolders = @(Get-PccTopChildren $w $td.FullName) }
-            }
-            if ($w.Bytes -ge 1MB) { $aiItems.Add($it) }
-            $allForTotal.Add([pscustomobject]@{ Path = $td.FullName; Bytes = [int64]$w.Bytes; Category = 'ai-workspace'; Risk = 'B'; InUse = [bool]$reasons.Count })
+            $wsList.Add([pscustomobject]@{ Kind = 'codex-task'; Dir = $td.FullName; Parent = $dd.Name; Leaf = $td.Name; Sub = '' })
         }
     }
 }
+$wsRes = if ($wsList.Count) { [PccDevWalker]::Workspaces([string[]]@($wsList | ForEach-Object { $_.Dir }), [string[]]@($wsList | ForEach-Object { $_.Sub }), $recentCut, [int64][math]::Min($minImage, $minArchive), [int64]$sparseCheck, $Threads) } else { @() }
+Write-Verbose ("[{0:N1}s] AI 工作區量測完成（{1} 個）" -f ((Get-Date) - $t0).TotalSeconds, $wsList.Count)
+for ($wi = 0; $wi -lt $wsList.Count; $wi++) {
+    $ws = $wsList[$wi]; $w = $wsRes[$wi]
+    Add-PccBigFromWs $w
+    $git = Get-PccGitInfo $w $ws.Dir
+    $recent = [int64]$w.RecentBytes -gt 0
+    if ($ws.Kind -eq 'claude-session') {
+        $sid = $ws.Leaf
+        $jsonl = $jsonlIndex[$sid]
+        $meta = if ($jsonl) { Read-PccSessionMeta $jsonl.FullName } else { @{ Title = ''; AiTitle = ''; Cwd = '' } }
+        $title = if ($meta.Title) { $meta.Title } elseif ($meta.AiTitle) { $meta.AiTitle } else { '' }
+        # 工作目錄在這個 session 的專案裡的 Claude Code 程序，可能就是這個 session（偏保守：同一專案的其他舊 session 也會被標成使用中）
+        $reasons = @(Get-PccUsers -Path $ws.Dir -Tokens @($sid) -Project $meta.Cwd -ProjectFilter { param($x) $x.Name -eq 'claude.exe' -or ($x.Name -eq 'node.exe' -and $x.Cmd.Contains('claude-code')) })
+        if ($recent) { $reasons += (Msg "暫存最近 $RecentHours 小時內有寫入" "temp written in the last $RecentHours hours") }
+        if ($jsonl -and $jsonl.LastWriteTime -gt $recentCut) { $reasons += (Msg "對話紀錄最近 $RecentHours 小時內有更新" "transcript updated in the last $RecentHours hours") }
+        $top = @(Get-PccTopChildren $w $ws.Sub); if (-not $top.Count) { $top = @(Get-PccTopChildren $w $ws.Dir) }
+        $checks = @((Msg 'Claude Code 沒有正在執行這個 session（包括背景任務與子代理）' 'Claude Code is not running this session (including background tasks and subagents)'), (Msg 'scratchpad 裡沒有還沒搬走的成果' 'Nothing in the scratchpad still needs to be kept'))
+        $it = [pscustomobject]@{
+            Category = 'ai-workspace'; Kind = 'claude-session'; Name = $(if ($title) { "Claude Code: $title" } else { "Claude Code session $sid" }); Path = $ws.Dir; Project = $meta.Cwd
+            Bytes = [int64]$w.Bytes; Files = [int64]$w.Files; LastWrite = (Format-PccDate $w.NewestWrite)
+            InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = 'B'
+            Method = $(if ($git.count) { $gitMethod } else { Msg '確認這個 session 已經結束、需要的成果已搬到專案或其他位置後，刪除這個 session 資料夾（不要刪整個 Temp\claude）' 'Once the session has ended and anything you need has been moved into the project or elsewhere, delete this session folder (not the whole Temp\claude)' })
+            CheckBefore = @($checks + $(if ($git.count) { @($gitWarn) } else { @() }))
+            Extra = [ordered]@{ sessionId = $sid; projectHash = $ws.Parent; title = $title; transcript = $(if ($jsonl) { $jsonl.FullName } else { '' }); transcriptLastWrite = $(if ($jsonl) { Format-PccDate $jsonl.LastWriteTime } else { '' }); largestFolders = $top; containsGitRepos = $git; sparseSavedBytes = [int64]$w.SparseSaved }
+        }
+    } else {
+        $reasons = @(Get-PccUsers -Path $ws.Dir)
+        if ($recent) { $reasons += (Msg "最近 $RecentHours 小時內有寫入" "written in the last $RecentHours hours") }
+        $checks = @((Msg 'Codex 沒有正在執行這個任務' 'Codex is not running this task'), (Msg 'outputs 裡沒有還沒搬走的成果' 'Nothing in outputs still needs to be kept'))
+        $it = [pscustomobject]@{
+            Category = 'ai-workspace'; Kind = 'codex-task'; Name = "Codex: $($ws.Parent)\$($ws.Leaf)"; Path = $ws.Dir; Project = ''
+            Bytes = [int64]$w.Bytes; Files = [int64]$w.Files; LastWrite = (Format-PccDate $w.NewestWrite)
+            InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = 'B'
+            Method = $(if ($git.count) { $gitMethod } else { Msg '確認任務已完成、outputs 裡要保留的成果已搬走後，刪除這個任務資料夾；work 底下的大型映像通常是中間產物' 'Once the task is finished and anything you need from outputs has been moved, delete this task folder; large images under work are usually intermediate files' })
+            CheckBefore = @($checks + $(if ($git.count) { @($gitWarn) } else { @() }))
+            Extra = [ordered]@{ largestFolders = @(Get-PccTopChildren $w $ws.Dir); containsGitRepos = $git; sparseSavedBytes = [int64]$w.SparseSaved }
+        }
+    }
+    if ($w.Bytes -ge 1MB -or $git.count) { $aiItems.Add($it) }
+    $allForTotal.Add([pscustomobject]@{ Path = $ws.Dir; Bytes = [int64]$w.Bytes; Category = 'ai-workspace'; Risk = 'B'; InUse = [bool]$reasons.Count })
+}
 # AI 桌面程式（Microsoft Store 版）的 Electron 快取：只列實際存在的資料夾（在 Packages\<程式>\LocalCache 內找 Cache、Code Cache、GPUCache 等，最多往下 4 層）。
-# AppData\Roaming、AppData\Local 裡的同名快取由 scan-app-data.ps1 依名稱找出（它不進入 Packages），這裡不重複列。
+# AppData\Roaming、AppData\Local 裡的同名快取由 scan-app-data.ps1 依名稱找出（它不進入 Packages），這裡不重複列；沒有 scan-app-data.ps1 時這裡也看 AppData\Roaming。
 $electronNames = 'Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'CachedData'
 $pkgRoot = Join-Path $env:LOCALAPPDATA 'Packages'
+$roam = @(if (-not $hasAppData -and $env:APPDATA) { $env:APPDATA })
 $appRoots = @(
-    @{ App = 'Claude'; Procs = @('claude'); Dirs = @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) },
-    @{ App = 'ChatGPT'; Procs = @('ChatGPT'); Dirs = @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'OpenAI.ChatGPT*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) },
-    @{ App = 'Codex'; Procs = @('Codex'); Dirs = @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) }
+    @{ App = 'Claude'; Procs = @('claude'); Dirs = @(foreach ($r in $roam) { Join-Path $r 'Claude' }) + @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) },
+    @{ App = 'ChatGPT'; Procs = @('ChatGPT'); Dirs = @(foreach ($r in $roam) { Join-Path $r 'ChatGPT' }) + @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'OpenAI.ChatGPT*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) },
+    @{ App = 'Codex'; Procs = @('Codex'); Dirs = @(Get-ChildItem -LiteralPath $pkgRoot -Directory -Filter 'OpenAI.Codex_*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' }) },
+    @{ App = 'Cursor'; Procs = @('Cursor'); Dirs = @(foreach ($r in $roam) { Join-Path $r 'Cursor' }) }
 )
 foreach ($a in $(if ($SkipAppCaches) { @() } else { $appRoots })) {
     foreach ($root in @($a.Dirs | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })) {
@@ -688,7 +841,7 @@ foreach ($x in ($allForTotal | Sort-Object { (Get-PccNorm $_.Path).Length })) {
     $distinct.Add($x)
 }
 function Get-PccSum($rows) { $s = [int64]0; foreach ($r in $rows) { $s += [int64]$r.Bytes }; $s }
-$catNames = [ordered]@{ 'dev-build' = (Msg '開發建置產物（git 專案外）' 'Build artifacts (outside git repos)'); 'ai-workspace' = (Msg 'AI 工具工作區' 'AI tool workspaces'); 'image' = (Msg '大型映像與封存' 'Large images and archives') }
+$catNames = [ordered]@{ 'dev-build' = $(if ($IncludeGitRepos) { Msg '開發建置產物' 'Build artifacts' } else { Msg '開發建置產物（git 專案外）' 'Build artifacts (outside git repos)' }); 'ai-workspace' = (Msg 'AI 工具工作區' 'AI tool workspaces'); 'image' = (Msg '大型映像與封存' 'Large images and archives') }
 $byCat = [ordered]@{}; foreach ($k in $catNames.Keys) { $rows = @($distinct | Where-Object Category -eq $k); $byCat[$k] = [ordered]@{ bytes = (Get-PccSum $rows); count = @($allForTotal | Where-Object Category -eq $k).Count } }
 $byRisk = [ordered]@{}; foreach ($r in 'A', 'B', 'C') { $byRisk[$r] = Get-PccSum @($distinct | Where-Object Risk -eq $r) }
 $inUseRows = @($distinct | Where-Object InUse)
@@ -704,12 +857,14 @@ $result = [ordered]@{
     excludedImages = $excluded.ToArray()
     walk = @($scans | ForEach-Object { [ordered]@{ root = $_.Root; seconds = [math]::Round($_.Seconds, 1); dirs = $_.Dirs; unreadableDirs = $_.Errors; skippedLinks = $_.SkippedLinks; depthLimitedDirs = $_.DepthLimited; toolManagedSkipped = $_.ToolZoneSkipped; inGitRepoSkipped = $_.InGitRepoSkipped; unreadableSamples = @($_.DeniedSamples) } })
     includeGitRepos = [bool]$IncludeGitRepos
+    gitProjectsScriptFound = $hasGitProjects; appDataScriptFound = $hasAppData
     inGitRepoSkipped = [int64](Get-PccSum @($scans | ForEach-Object { [pscustomobject]@{ Bytes = $_.InGitRepoSkipped } }))
     processesWithReadableCwd = $cwdReadable
     notes = @(
         (Msg '全部只讀取：沒有刪除、搬移或修改任何檔案，也沒有執行 npm、cargo、git 等工具。' 'Read-only: nothing was deleted, moved or changed, and no npm, cargo, git or similar tool was run.'),
         (Msg '合計只算最外層的項目（例如 Codex 任務裡的映像不重複相加）。' 'Totals count only the outermost items (an image inside a Codex task is not added twice).'),
-        (Msg 'git 專案與 worktree 裡的建置產物（inGitRepoSkipped 是略過的數量）與 worktree 本身由 scan-git-projects.ps1 判斷，這裡不列出。' 'Build artifacts inside git repositories and worktrees (inGitRepoSkipped is how many were skipped), and the worktrees themselves, are judged by scan-git-projects.ps1 and not listed here.'),
+        $(if ($IncludeGitRepos) { Msg 'git 專案與 worktree 裡的建置產物也一併列出（沒有 scan-git-projects.ps1，或指定了 -IncludeGitRepos）；worktree 本身的推送與合併狀態不在這裡判斷。' 'Build artifacts inside git repositories and worktrees are listed too (scan-git-projects.ps1 is not available, or -IncludeGitRepos was given); whether worktrees are pushed or merged is not judged here.' } else { Msg 'git 專案與 worktree 裡的建置產物（inGitRepoSkipped 是略過的數量）與 worktree 本身由 scan-git-projects.ps1 判斷，這裡不列出。' 'Build artifacts inside git repositories and worktrees (inGitRepoSkipped is how many were skipped), and the worktrees themselves, are judged by scan-git-projects.ps1 and not listed here.' }),
+        (Msg 'AI 工作區（Claude session、Codex 任務）裡的 git 專案記在 Extra.containsGitRepos；若 scan-git-projects.ps1 的掃描範圍也包含這些位置，同一個專案會同時出現在 git-projects.json，大小不要重複相加。AI 工作區的大小是實際佔用（稀疏映像只算實際配置的空間，省下的部分在 Extra.sparseSavedBytes）。' 'git repositories inside AI workspaces (Claude sessions, Codex tasks) are recorded in Extra.containsGitRepos; if scan-git-projects.ps1 also covers these locations, the same repository appears in git-projects.json too, so do not add the sizes twice. AI workspace sizes are actual allocation (sparse images count only allocated space; the difference is in Extra.sparseSavedBytes).'),
         (Msg 'AppData、.vscode、.cargo、site-packages、Python 安裝與 conda 環境等程式自己管理的位置裡的 node_modules、venv、__pycache__ 是程式的一部分，不列出。' 'node_modules, venvs and __pycache__ inside locations managed by programs (AppData, .vscode, .cargo, site-packages, Python installs, conda environments, ...) are part of those programs and are not listed.'),
         (Msg '「使用中」是根據程序的工作目錄、執行檔、命令列與最近的寫入時間推測；讀不到工作目錄的程序（其他使用者、32 位元、受保護程序）不會被偵測到。' '"In use" is inferred from process working directories, executables, command lines and recent writes; processes whose working directory cannot be read (other users, 32-bit, protected) are not detected.'),
         (Msg 'Data Deduplication（重複資料刪除）磁碟區上的大小是邏輯大小，會高估實際佔用。' 'Sizes on Data Deduplication volumes are logical sizes and overstate actual usage.')
@@ -740,12 +895,13 @@ foreach ($k in $catNames.Keys) {
         $note = @()
         if ($r.Kind -eq 'disk-image' -or $r.Kind -eq 'archive') { if ($r.Extra.nominalBytes -ne $r.Extra.allocatedBytes) { $note += (Msg "名目 $(Format-PccSize $r.Extra.nominalBytes)" "nominal $(Format-PccSize $r.Extra.nominalBytes)") } }
         elseif ($r.Kind -ne 'ai-app-cache') { $note += $r.Name }
+        if ($r.Extra -and $r.Extra.Contains('containsGitRepos') -and $r.Extra.containsGitRepos.count) { $note += (Msg "含 $($r.Extra.containsGitRepos.count) 個 git 專案，先確認已推送" "contains $($r.Extra.containsGitRepos.count) git repositories; check they are pushed") }
         if ($r.InUse) { $note = @($inUseMark + ($r.InUseReasons -join '; ')) + $note }
         Add-PccLine ("  {0,10}  {1}  {2}  {3}  {4}" -f (Format-PccSize $r.Bytes), $r.Risk, $r.LastWrite, $r.Path, ($note -join (Msg '；' '; ')))
     }
 }
 if ($result.smallItems.Count) { Add-PccLine ''; Add-PccLine ((Msg "小於 $MinItemMB MB 未逐項列出：" "Not listed individually (under $MinItemMB MB): ") + ((@($result.smallItems | ForEach-Object { "$($_.Label) $($_.Count) / $(Format-PccSize $_.Bytes)" })) -join $sep)) }
-if ($excluded.Count) { Add-PccLine ''; Add-PccLine (Msg "排除的虛擬磁碟（正在使用或由程式管理，不要手動刪除）：$($excluded.Count) 個，$(Format-PccSize (Get-PccSum $excluded))" "Excluded virtual disks (in use or managed by a program; do not delete by hand):$($excluded.Count), $(Format-PccSize (Get-PccSum $excluded))"); foreach ($e in ($excluded | Select-Object -First 5)) { Add-PccLine ("  {0,10}  {1}  {2}" -f (Format-PccSize $e.Bytes), $e.Path, $e.Reason) } }
+if ($excluded.Count) { Add-PccLine ''; Add-PccLine (Msg "排除的虛擬磁碟（正在使用或由程式管理，不要手動刪除）：$($excluded.Count) 個，$(Format-PccSize (Get-PccSum $excluded))" "Excluded virtual disks (in use or managed by a program; do not delete by hand): $($excluded.Count),$(Format-PccSize (Get-PccSum $excluded))"); foreach ($e in ($excluded | Select-Object -First 5)) { Add-PccLine ("  {0,10}  {1}  {2}" -f (Format-PccSize $e.Bytes), $e.Path, $e.Reason) } }
 Add-PccLine ''
 Add-PccLine (Msg '每一項的建議做法與「刪除前要先確認的事」在 dev-artifacts.json 的 Method、CheckBefore。這些項目桌面版不會自動清理。' 'The suggested method and checklist for each item are in Method and CheckBefore in dev-artifacts.json. The desktop app never cleans these automatically.') -Force
 if ($omitted) { $lines.Add((Msg "…另有 $omitted 行未顯示，完整清單見 dev-artifacts.json" "...$omitted more lines not shown; see dev-artifacts.json for the full list")) }

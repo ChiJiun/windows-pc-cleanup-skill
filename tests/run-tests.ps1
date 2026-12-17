@@ -412,6 +412,10 @@ try {
     $pyHome = Join-Path $dev 'code\pyhome'; $condaEnv = Join-Path $dev 'code\condaenv'
     New-Item -ItemType Directory -Path (Join-Path $pyHome 'Lib\__pycache__'), (Join-Path $condaEnv 'conda-meta'), (Join-Path $condaEnv 'pkgs\__pycache__') | Out-Null
     '' | Set-Content (Join-Path $pyHome 'python.exe'); 'x' | Set-Content (Join-Path $pyHome 'Lib\__pycache__\a.pyc'); 'x' | Set-Content (Join-Path $condaEnv 'pkgs\__pycache__\b.pyc')
+    # 旁邊沒有 package.json 的 node_modules（例如 Node.js 安裝資料夾）與 Electron 程式 resources\app 裡的 node_modules 是程式的一部分，不列出
+    $nodeHome = Join-Path $dev 'code\nodejs'; $electronApp = Join-Path $dev 'code\PortableApp\resources\app'
+    New-Item -ItemType Directory -Path (Join-Path $nodeHome 'node_modules\npm'), (Join-Path $electronApp 'node_modules\dep') | Out-Null
+    '' | Set-Content (Join-Path $nodeHome 'node.exe'); 'x' | Set-Content (Join-Path $nodeHome 'node_modules\npm\i.js'); '{}' | Set-Content (Join-Path $electronApp 'package.json'); 'x' | Set-Content (Join-Path $electronApp 'node_modules\dep\i.js')
     # 稀疏映像：名目 200 MB，實際幾乎不佔空間
     $img = Join-Path $dev 'code\images\usb.img'; New-Item -ItemType Directory -Path (Split-Path $img) | Out-Null
     $fs = [IO.File]::Create($img); $fs.Close(); & fsutil sparse setflag $img | Out-Null
@@ -422,6 +426,9 @@ try {
     $oldScratch = Join-Path $ctemp "abcdef0123456789\$sidOld\scratchpad\exp1\target"; New-Item -ItemType Directory -Path $oldScratch, (Join-Path $ctemp "abcdef0123456789\$sidNew\scratchpad"), $cproj | Out-Null
     [IO.File]::WriteAllBytes((Join-Path $oldScratch 'big.bin'), (New-Object byte[] (3MB))); (Get-Item (Join-Path $oldScratch 'big.bin')).LastWriteTime = (Get-Date).AddDays(-5)
     [IO.File]::WriteAllBytes((Join-Path $ctemp "abcdef0123456789\$sidNew\scratchpad\new.bin"), (New-Object byte[] (2MB)))
+    # 舊 session 的 scratchpad 裡也有稀疏映像（名目 250 MB）：session 大小要用實際佔用
+    $csImg = Join-Path $ctemp "abcdef0123456789\$sidOld\scratchpad\img\disk.img"; New-Item -ItemType Directory -Path (Split-Path $csImg) | Out-Null
+    $fs = [IO.File]::Create($csImg); $fs.Close(); & fsutil sparse setflag $csImg | Out-Null; $fs = [IO.File]::OpenWrite($csImg); $fs.SetLength(250MB); $fs.Close(); (Get-Item $csImg).LastWriteTime = (Get-Date).AddDays(-5)
     $jl = Join-Path $cproj "$sidOld.jsonl"
     [IO.File]::WriteAllText($jl, '{"type":"user","cwd":"D:\\Code\\fake"}' + "`n" + '{"type":"custom-title","customTitle":"\u5047\u7684 session","sessionId":"x"}' + "`n", (New-Object Text.UTF8Encoding $false))
     (Get-Item $jl).LastWriteTime = (Get-Date).AddDays(-5)
@@ -429,6 +436,9 @@ try {
     $codex = Join-Path $dev 'codex'; $cimg = Join-Path $codex '2026-01-01\task-a\work\disk.img'; New-Item -ItemType Directory -Path (Split-Path $cimg), (Join-Path $codex '2026-01-01\task-a\outputs') | Out-Null
     [IO.File]::WriteAllBytes((Join-Path $codex '2026-01-01\task-a\outputs\r.txt'), (New-Object byte[] (2MB)))
     $fs = [IO.File]::Create($cimg); $fs.Close(); & fsutil sparse setflag $cimg | Out-Null; $fs = [IO.File]::OpenWrite($cimg); $fs.SetLength(300MB); $fs.Close()
+    # Codex 任務裡有 git 專案（只有本機的提交）：不能建議整個刪除
+    $cRepo = Join-Path $codex '2026-01-01\task-a\repo'; New-Item -ItemType Directory -Path (Join-Path $cRepo '.git'), (Join-Path $cRepo 'node_modules\pkg\.git') -Force | Out-Null
+    'ref: refs/heads/main' | Set-Content (Join-Path $cRepo '.git\HEAD'); '{}' | Set-Content (Join-Path $cRepo 'package.json'); 'x' | Set-Content (Join-Path $cRepo 'node_modules\m.js')
     # git 專案與 worktree 裡的產物交給 scan-git-projects.ps1：用假的 .git 資料夾與 worktree 的 .git 檔模擬（不需要 git）
     $fakeRepo = Join-Path $dev 'code\repo'; $wtOpen = Join-Path $fakeRepo '.claude\worktrees\wt-open'
     New-Item -ItemType Directory -Path (Join-Path $fakeRepo '.git'), (Join-Path $fakeRepo 'node_modules'), (Join-Path $wtOpen 'target') | Out-Null
@@ -472,11 +482,22 @@ try {
     $cim = & $get $cimg
     Assert ($ct2 -and $ct2.Kind -eq 'codex-task' -and $cim -and $cim.Extra.nominalBytes -eq 300MB) 'Codex 任務與裡面的映像都列出'
     Assert (@($da.items | Where-Object { -not $_.Method -or -not @($_.CheckBefore).Count -or $_.Risk -notin 'A', 'B', 'C' }).Count -eq 0) '每一項都有建議做法、刪除前確認事項與風險等級'
-    Assert (-not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 2) "git 專案與 worktree 裡的產物預設不列出，只計數（$($da.inGitRepoSkipped) 個）"
+    if ($da.gitProjectsScriptFound) {
+        Assert (-not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 2) "有 scan-git-projects.ps1 時，git 專案與 worktree 裡的產物預設不列出，只計數（$($da.inGitRepoSkipped) 個）"
+    } else {
+        Assert ($da.includeGitRepos -and (& $get (Join-Path $fakeRepo 'node_modules')) -and (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 0) '沒有 scan-git-projects.ps1 時，git 專案與 worktree 裡的產物也列出'
+    }
+    Assert (-not (& $get (Join-Path $nodeHome 'node_modules')) -and -not (& $get (Join-Path $electronApp 'node_modules'))) '旁邊沒有 package.json、或在 resources\app 裡的 node_modules 不列出'
+    # AI 工作區的大小用實際佔用：裡面的稀疏映像不能用名目大小算
+    Assert ($cs -and [int64]$cs.Bytes -lt 50MB -and [int64]$cs.Extra.sparseSavedBytes -ge 200MB) "Claude session 大小是實際佔用，不含稀疏映像的名目大小（$($cs.Bytes)）"
+    Assert ($ct2 -and [int64]$ct2.Bytes -lt 50MB -and [int64]$ct2.Extra.sparseSavedBytes -ge 250MB) "Codex 任務大小是實際佔用，不含稀疏映像的名目大小（$($ct2.Bytes)）"
+    Assert ($ct2 -and [int]$ct2.Extra.containsGitRepos.count -eq 1 -and @($ct2.Extra.containsGitRepos.paths) -contains 'repo') 'Codex 任務裡的 git 專案記在 Extra.containsGitRepos（node_modules 裡套件自帶的 .git 不算）'
+    Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git' -and $ct2.Method -match '不要直接刪除整個資料夾') '有 git 專案的工作區要先確認推送，且不建議整個刪除'
+    Assert ($cs -and [int]$cs.Extra.containsGitRepos.count -eq 0 -and $cs.Method -notmatch '不要直接刪除整個資料夾') '沒有 git 專案的 session 照常建議刪除 session 資料夾'
     # 巢狀項目不重複相加：Codex 任務已包含裡面的映像
     $sumTop = [int64]0; foreach ($k in $da.totals.byCategory.PSObject.Properties) { $sumTop += [int64]$k.Value.bytes }
     Assert ($sumTop -eq [int64]$da.totals.bytes) '各類合計相加等於總計'
-    Assert ([int64]$da.totals.byCategory.'ai-workspace'.bytes -lt ([int64](Get-PccDirStats $ctemp).Bytes + (Get-PccDirStats $codex).Bytes + 1MB)) '總計沒有重複計算 Codex 任務裡的映像'
+    Assert ([int64]$da.totals.byCategory.'ai-workspace'.bytes -lt 50MB -and [int64]$da.totals.bytes -lt 100MB) "總計用實際佔用、沒有重複計算工作區裡的映像（AI 工作區 $($da.totals.byCategory.'ai-workspace'.bytes)，名目映像合計 550 MB）"
     $firstLine = ($devOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
     Assert ($firstLine -match '合計' -and $devOut.Length -lt 5200) "文字輸出總計在最前面且不超過約 5000 字（$($devOut.Length) 字）"
     $devEnSession = Join-Path $work 'dev-session-en'
@@ -484,6 +505,16 @@ try {
     Assert ($devOutEn -match 'total' -and $devOutEn -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
     $daEn = Read-PccJson (Join-Path $devEnSession 'dev-artifacts.json')
     Assert (@($daEn.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') -and $_.Kind -eq 'rust-target' }).Count -eq 1) '加 -IncludeGitRepos 時列出 worktree 裡的 Rust target'
+    # 旁邊有 scan-git-projects.ps1 時（複製到測試資料夾模擬），git 專案裡的產物交給它，只計數
+    $altScripts = Join-Path $work 'alt-scripts'; New-Item -ItemType Directory -Path $altScripts | Out-Null
+    Copy-Item -LiteralPath (Join-Path $scripts 'scan-dev-artifacts.ps1'), (Join-Path $scripts 'common.ps1') -Destination $altScripts
+    if (-not (Test-Path (Join-Path $altScripts 'scan-git-projects.ps1'))) { '# test stub' | Set-Content (Join-Path $altScripts 'scan-git-projects.ps1') }
+    $devAltSession = Join-Path $work 'dev-session-alt'
+    $ErrorActionPreference = 'Continue'
+    & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $altScripts 'scan-dev-artifacts.ps1') -SessionDir $devAltSession -Roots (Join-Path $dev 'code') -MinImageMB 100 -MinItemMB 0 -ClaudeTempDir (Join-Path $dev 'none') -CodexDirs (Join-Path $dev 'none') -SkipAppCaches 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+    $daAlt = Read-PccJson (Join-Path $devAltSession 'dev-artifacts.json')
+    Assert ($daAlt -and $daAlt.gitProjectsScriptFound -and -not $daAlt.includeGitRepos -and [int64]$daAlt.inGitRepoSkipped -eq 2 -and -not @($daAlt.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') }).Count) "有 scan-git-projects.ps1 時 git 專案裡的產物只計數（$($daAlt.inGitRepoSkipped) 個）"
 
     Write-Host '== health-check：效能設定 =='
     $hcSession = Join-Path $work 'hc-session'
@@ -503,7 +534,7 @@ try {
     Save-PccJson ([ordered]@{ uptimeHours = 1; findings = @(); performanceSettings = @([ordered]@{ Id = 'storage-sense'; Name = '儲存空間感知'; Value = '未開啟'; Status = 'notice'; Advice = '在設定開啟' }) }) (Join-Path $repSession 'health.json')
     Copy-Item -LiteralPath (Join-Path $devSession 'dev-artifacts.json') -Destination $repSession
     Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
-    $rh =[IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
+    $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
     Assert ($rh -match 'C:\\Program Files' -and $rh -match '讀不到的資料夾 3 個') '報告列出根目錄資料夾大小與讀不到的資料夾數'
     Assert ($rh -match '系統檔，不能直接刪') '報告標出系統檔'

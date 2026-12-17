@@ -1,5 +1,6 @@
 ﻿# 刪除某資料夾中「超過 N 天未修改」的檔案（例如 Temp）。
 # 預設只試跑列出結果；加上 -Apply 才會真的刪除。被占用的檔案會略過。
+# 系統、程式資料夾與使用者的個人資料夾（文件、桌面、下載等）會被拒絕；加上 -Recycle 時允許個人資料夾。
 # 刪除的每個檔案都會寫進明細檔，摘要寫進 actions.jsonl。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
@@ -14,6 +15,9 @@ param(
 $SessionDir = Get-PccSessionDir $SessionDir
 if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw (Msg "找不到資料夾：$Path" "Folder not found: $Path") }
 $root = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('\')
+# 擋下系統、程式與個人資料夾（規則見 common.ps1 的 Get-PccUnsafeReason）；送資源回收筒時允許個人資料夾，因為可以還原
+$unsafe = Get-PccTargetUnsafeReason $root $(if ($Recycle) { 'Recycle' } else { 'Delete' })
+if ($unsafe) { throw (Msg "拒絕清理這個位置：$root（$unsafe）。這支腳本只用在暫存檔與快取資料夾，不能用在系統、程式或個人資料夾。" "Refusing to clean this location: $root ($unsafe). This script is only for temp and cache folders, not system, program or personal folders.") }
 $cut = (Get-Date).AddDays(-$OlderThanDays)
 
 $candidates = New-Object System.Collections.Generic.List[System.IO.FileInfo]

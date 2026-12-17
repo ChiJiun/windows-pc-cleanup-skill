@@ -28,6 +28,7 @@
   "installers": { "recycle": true, "keepPattern": "vpn|globalprotect|憑證|certificate|ca\\.exe$" },
   "duplicates": { "recycle": true },
   "extractedArchives": { "recycle": true },
+  "inProgress": { "extensions": ["crdownload", "part", "partial", "opdownload", "download", "tmp", "!ut", "bc!", "aria2"] },
   "subfolders": { "move": true, "target": "資料夾" },
   "logFolder": "_整理紀錄"
 }

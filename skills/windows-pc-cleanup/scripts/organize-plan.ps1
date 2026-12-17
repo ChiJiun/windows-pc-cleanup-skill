@@ -1,11 +1,14 @@
 ﻿# 唯讀：為某個資料夾（預設「下載」）產生整理計畫 CSV，不會搬動任何檔案。
 # 計畫內容：依類型分類、文件再依主題分類、敏感檔集中、重複檔／已解壓縮的壓縮檔／安裝檔送資源回收筒、子資料夾集中。
+# 下載中的檔案（.crdownload、.part 等）與 MinAgeMinutes 分鐘內剛修改過的檔案、資料夾不列入計畫，避免弄壞正在進行的下載或解壓縮。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
     [string]$Root = (Join-Path $env:USERPROFILE 'Downloads'),
     [string]$RulesFile,
     # 只有使用者明確同意整理系統、程式或使用者根資料夾時才加
     [switch]$AllowUnsafeRoot,
+    # 這麼多分鐘內修改過的檔案與資料夾視為「還在寫入」，不列入計畫（0 表示不檢查）
+    [ValidateRange(0, 100000)][int]$MinAgeMinutes = 10,
     [ValidateSet('zh-TW', 'en')][string]$Lang
 )
 . "$PSScriptRoot\common.ps1"
@@ -15,39 +18,8 @@ $SessionDir = Get-PccSessionDir $SessionDir
 $Root = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
 
 # 擋下危險的整理目標：磁碟根目錄、使用者資料夾本身或它的上層、系統與程式資料夾、預設使用者設定檔、
-# .ssh／.gnupg、AppData（只允許 Temp 底下的子資料夾）。
-# 判斷時用 Get-PccFinalPath 取得最終實際位置（解析路徑中任何一層的 junction、symlink、8.3 短檔名），
-# 例如 C:\Documents and Settings\<user>\AppData、C:\Users\All Users、C:\PROGRA~1 都會被還原成真正的位置。
-# 解析不出實際位置時一律拒絕（fail-closed）。
-function Test-PccUnder([string]$Child, [string]$Parent) {
-    if (-not $Child -or -not $Parent) { return $false }
-    ($Child.TrimEnd('\') + '\').StartsWith($Parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
-}
-function Get-PccResolved([string]$Path) { $f = Get-PccFinalPath $Path; if ($f) { $f } else { $Path.TrimEnd('\') } }
-function Get-PccUnsafeReason([string]$P) {
-    # 注意：PowerShell 的 -and / -or 優先順序相同，要加括號
-    if (($P -match '^[A-Za-z]:$') -or ($P.StartsWith('\\') -and $P.TrimStart('\').Split('\').Count -le 2)) { return (Msg '磁碟或網路分享的根目錄' 'the root of a drive or network share') }
-    $profileDir = Get-PccResolved $env:USERPROFILE
-    if (Test-PccUnder $profileDir $P) { return (Msg '使用者資料夾本身或它的上層' 'the user profile itself or one of its parents') }
-    $usersDir = Split-Path $profileDir -Parent
-    $protected = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
-        (Join-Path $usersDir 'Default'), (Join-Path $profileDir '.ssh'), (Join-Path $profileDir '.gnupg'))
-    foreach ($s in $protected) {
-        if ($s -and (Test-PccUnder $P (Get-PccResolved $s))) { return (Msg "系統、程式或帳號設定資料夾（$s）" "a system, program or account settings folder ($s)") }
-    }
-    # AppData（含 Local、Roaming、LocalLow 與 AppData 本身）一律拒絕，只允許 Temp「底下」的子資料夾，不含 Temp 本身
-    $appData = Join-Path $profileDir 'AppData'
-    if (Test-PccUnder $P $appData) {
-        foreach ($t in @((Get-PccResolved $env:TEMP), (Join-Path $appData 'Local\Temp'))) {
-            if ($t -and (Test-PccUnder $P $t) -and $P.TrimEnd('\').Length -gt $t.TrimEnd('\').Length) { return $null }
-        }
-        return (Msg "應用程式資料夾（$appData）" "an application data folder ($appData)")
-    }
-    return $null
-}
-$finalRoot = Get-PccFinalPath $Root
-$unsafe = if (-not $finalRoot) { Msg '無法解析實際位置' 'its real location cannot be resolved' } else { $null }
-foreach ($cp in @($Root, $finalRoot) | Where-Object { $_ } | Select-Object -Unique) { if (-not $unsafe) { $unsafe = Get-PccUnsafeReason $cp } }
+# .ssh／.gnupg、AppData（只允許 Temp 底下的子資料夾）。判斷規則在 common.ps1 的 Get-PccUnsafeReason（與刪除腳本共用）。
+$unsafe = Get-PccTargetUnsafeReason $Root 'Organize'
 if ($unsafe -and -not $AllowUnsafeRoot) {
     throw (Msg "不建議整理這個位置：$Root（$unsafe）。整理會把子資料夾整批搬走，可能讓程式或系統壞掉。請改指定 Downloads、Desktop 這類資料夾；確定要整理時，先取得使用者明確同意再加 -AllowUnsafeRoot。" "Refusing to organize this location: $Root ($unsafe). Organizing moves whole subfolders and can break programs or Windows. Pick a folder such as Downloads or Desktop; if you really must, get the user's explicit consent first and add -AllowUnsafeRoot.")
 }
@@ -77,7 +49,15 @@ $reserved = @($reserved | Where-Object { $_ } | Select-Object -Unique)
 function Test-OrganizeLogFolder([string]$Dir) {
     [bool](Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'organize-undo.ps1' -or $_.Name -like 'organize-log-*.csv' } | Select-Object -First 1)
 }
-$files = @(Get-ChildItem -LiteralPath $Root -File -Force | Where-Object { $_.Name -ne 'desktop.ini' })
+# 下載中或剛寫入的項目：瀏覽器與下載工具的暫存副檔名，或在 MinAgeMinutes 分鐘內修改過（規則檔沒有設定時用內建清單）
+$busyExt = @(if ($rules.inProgress -and $rules.inProgress.extensions) { $rules.inProgress.extensions } else { 'crdownload', 'part', 'partial', 'opdownload', 'download', 'tmp', '!ut', 'bc!', 'aria2' }) | ForEach-Object { "$_".TrimStart('.').ToLowerInvariant() }
+$recentCut = (Get-Date).AddMinutes(-$MinAgeMinutes)
+function Test-PccBusy([System.IO.FileSystemInfo]$Item) {
+    if ($MinAgeMinutes -gt 0 -and $Item.LastWriteTime -gt $recentCut) { return $true }
+    ($Item -isnot [System.IO.DirectoryInfo]) -and ($busyExt -contains $Item.Extension.TrimStart('.').ToLowerInvariant())
+}
+$busyCount = 0
+$files = @(Get-ChildItem -LiteralPath $Root -File -Force | Where-Object { $_.Name -ne 'desktop.ini' } | Where-Object { if (Test-PccBusy $_) { $busyCount++; $false } else { $true } })
 $plan = New-Object System.Collections.Generic.List[object]
 $handled = @{}
 function Add-Plan($Source, $Action, $Dest, $Reason, $Category, $Keep = '') {
@@ -116,7 +96,8 @@ foreach ($f in $files) {
 }
 
 if ($rules.subfolders.move) {
-    Get-ChildItem -LiteralPath $Root -Directory -Force | Where-Object { $reserved -notcontains $_.Name -and -not (Test-OrganizeLogFolder $_.FullName) } | ForEach-Object {
+    Get-ChildItem -LiteralPath $Root -Directory -Force | Where-Object { $reserved -notcontains $_.Name -and -not (Test-OrganizeLogFolder $_.FullName) } |
+        Where-Object { if (Test-PccBusy $_) { $busyCount++; $false } else { $true } } | ForEach-Object {
         Add-Plan $_.FullName 'Move' (Join-Path (Join-Path $Root $rules.subfolders.target) $_.Name) (Msg '子資料夾集中' 'gather subfolders') $rules.subfolders.target
     }
 }
@@ -128,6 +109,7 @@ Msg '— 搬移 —' '— Move —'
 $plan | Where-Object Action -eq 'Move' | Group-Object Category | Sort-Object Name | ForEach-Object { "  {0,-24} {1,4}" -f $_.Name, $_.Count }
 Msg '— 送資源回收筒 —' '— Remove (Recycle Bin) —'
 $plan | Where-Object Action -eq 'Recycle' | Group-Object Category | ForEach-Object { "  {0,-24} {1,4}" -f $_.Name, $_.Count }
+if ($busyCount) { Msg "略過 $busyCount 個下載中或 $MinAgeMinutes 分鐘內剛修改過的項目（沒有列入計畫，等它們寫完再整理）。" "Skipped $busyCount items that are still downloading or were modified in the last $MinAgeMinutes minutes (not in the plan; organize them once they are finished)." }
 $sens = @($plan | Where-Object { $_.Category -like "*$($rules.sensitiveTopic)" })
 # 敏感檔的檔名不印出來（避免進入對話紀錄），只提示數量與去處；請使用者自己打開計畫 CSV 查看
 if ($sens.Count) { Msg "⚠ 偵測到 $($sens.Count) 個疑似敏感檔（只比對檔名，未開啟），會集中到「$(Join-Path $rules.documentType $rules.sensitiveTopic)」。檔名請使用者自己在計畫 CSV 的 Category 欄查看。" "⚠ Found $($sens.Count) possibly sensitive files (matched by name only, not opened); they will be gathered in `"$(Join-Path $rules.documentType $rules.sensitiveTopic)`". Ask the user to check the names themselves in the Category column of the plan CSV." }

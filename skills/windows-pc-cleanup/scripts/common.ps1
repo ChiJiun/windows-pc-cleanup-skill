@@ -379,6 +379,95 @@ public static class PccNative {
     $r.TrimEnd('\')
 }
 
+# ---- 危險位置判斷（整理與刪除腳本共用） ----
+# 判斷時用 Get-PccFinalPath 取得最終實際位置（解析路徑中任何一層的 junction、symlink、8.3 短檔名），
+# 例如 C:\Documents and Settings\<user>\AppData、C:\Users\All Users、C:\PROGRA~1 都會被還原成真正的位置。
+# 解析不出實際位置時一律拒絕（fail-closed）。
+function Test-PccUnder([string]$Child, [string]$Parent) {
+    # Child 等於 Parent 或在它底下（比對完整的路徑段，C:\ab 不算在 C:\a 底下）
+    if (-not $Child -or -not $Parent) { return $false }
+    ($Child.TrimEnd('\') + '\').StartsWith($Parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+function Get-PccResolved([string]$Path) { $f = Get-PccFinalPath $Path; if ($f) { $f } else { $Path.TrimEnd('\') } }
+
+function Get-PccKnownUserFolders {
+    # 使用者的個人資料夾：桌面、文件、圖片、影片、音樂、我的最愛、下載、OneDrive（含被重新導向到其他位置的情況）
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($n in 'Desktop', 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic', 'Favorites') {
+        $f = [Environment]::GetFolderPath($n); if ($f) { $list.Add($f) }
+    }
+    $dlKey = '{374DE290-123F-4565-9164-39C4925E467B}'
+    $dl = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name $dlKey -ErrorAction SilentlyContinue).$dlKey
+    if ($dl) { $list.Add($dl) }
+    if ($env:USERPROFILE) { $list.Add((Join-Path $env:USERPROFILE 'Downloads')) }
+    foreach ($v in $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial) { if ($v) { $list.Add($v) } }
+    @($list | Select-Object -Unique)
+}
+
+function Get-PccUnsafeReason {
+    # 回傳「這個位置不適合做這件事」的原因；可以做時回傳 $null。P 是已展開的完整路徑。
+    # Purpose：Organize（整理，會整批搬走子資料夾）、Delete（永久刪除）、Recycle（送資源回收筒）。
+    # 三者共同擋下：磁碟或網路分享根目錄、使用者資料夾本身或它的上層、Windows、Program Files、ProgramData、
+    # 預設使用者設定檔、.ssh／.gnupg、工作階段紀錄資料夾 PCCleanup。
+    # Organize：AppData 一律拒絕，只允許 Temp「底下」的子資料夾。
+    # Delete／Recycle：Windows 底下只允許 Temp 與 SoftwareDistribution\Download；AppData 與 Local、Roaming、LocalLow 不能整層清，
+    # 只能清底下某個程式的資料夾。Delete 另外擋下使用者的個人資料夾（文件、桌面、下載等），因為裡面是無法重建的資料。
+    param([string]$P, [ValidateSet('Organize', 'Delete', 'Recycle')][string]$Purpose = 'Organize')
+    # 注意：PowerShell 的 -and / -or 優先順序相同，要加括號
+    if (($P -match '^[A-Za-z]:\\?$') -or ($P.StartsWith('\\') -and $P.TrimStart('\').Split('\').Count -le 2)) { return (Msg '磁碟或網路分享的根目錄' 'the root of a drive or network share') }
+    $profileDir = Get-PccResolved $env:USERPROFILE
+    if (Test-PccUnder $profileDir $P) { return (Msg '使用者資料夾本身或它的上層' 'the user profile itself or one of its parents') }
+    $usersDir = Split-Path $profileDir -Parent
+    $sysRoot = Get-PccResolved $env:SystemRoot
+    if ($sysRoot -and (Test-PccUnder $P $sysRoot)) {
+        $allowed = $false
+        if ($Purpose -ne 'Organize') { foreach ($sub in 'Temp', 'SoftwareDistribution\Download') { if (Test-PccUnder $P (Join-Path $sysRoot $sub)) { $allowed = $true } } }
+        if (-not $allowed) { return (Msg "系統、程式或帳號設定資料夾（$env:SystemRoot）" "a system, program or account settings folder ($env:SystemRoot)") }
+    }
+    $protected = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
+        (Join-Path $usersDir 'Default'), (Join-Path $profileDir '.ssh'), (Join-Path $profileDir '.gnupg'))
+    foreach ($s in $protected) {
+        if ($s -and (Test-PccUnder $P (Get-PccResolved $s))) { return (Msg "系統、程式或帳號設定資料夾（$s）" "a system, program or account settings folder ($s)") }
+    }
+    $sessions = Join-Path $profileDir 'PCCleanup'
+    if (Test-PccUnder $P $sessions) { return (Msg "清理工作階段的紀錄資料夾（$sessions），裡面有還原需要的紀錄" "the cleanup session folder ($sessions), which holds the logs needed to undo changes") }
+    $appData = Join-Path $profileDir 'AppData'
+    if ($Purpose -eq 'Organize') {
+        # AppData（含 Local、Roaming、LocalLow 與 AppData 本身）一律拒絕，只允許 Temp「底下」的子資料夾，不含 Temp 本身
+        if (Test-PccUnder $P $appData) {
+            foreach ($t in @((Get-PccResolved $env:TEMP), (Join-Path $appData 'Local\Temp'))) {
+                if ($t -and (Test-PccUnder $P $t) -and $P.TrimEnd('\').Length -gt $t.TrimEnd('\').Length) { return $null }
+            }
+            return (Msg "應用程式資料夾（$appData）" "an application data folder ($appData)")
+        }
+        return $null
+    }
+    foreach ($a in @($appData, (Join-Path $appData 'Local'), (Join-Path $appData 'Roaming'), (Join-Path $appData 'LocalLow'))) {
+        if ((Test-PccUnder $P $a) -and (Test-PccUnder $a $P)) { return (Msg "整個應用程式資料夾（$a），只能清理底下某個程式的資料夾" "a whole application data folder ($a); only a single program's folder inside it can be cleaned") }
+    }
+    if ($Purpose -eq 'Delete') {
+        foreach ($k in Get-PccKnownUserFolders) {
+            $kr = Get-PccResolved $k
+            # 資料夾被設成使用者資料夾本身或它的上層時（設定錯誤），不拿來判斷，否則所有快取都會被擋
+            if (-not $kr -or (Test-PccUnder $profileDir $kr)) { continue }
+            if (Test-PccUnder $P $kr) { return (Msg "使用者的個人資料夾（$k），裡面的檔案刪了無法重建；需要清理時改用 -Recycle 送資源回收筒" "a personal folder ($k) whose files cannot be rebuilt; use -Recycle to send them to the Recycle Bin instead") }
+        }
+    }
+    return $null
+}
+
+function Get-PccTargetUnsafeReason {
+    # 同時檢查路徑字面與最終實際位置（例如指向文件資料夾的 junction 也會被擋下）；解析不出實際位置時拒絕。
+    param([string]$Path, [ValidateSet('Organize', 'Delete', 'Recycle')][string]$Purpose = 'Organize')
+    $final = Get-PccFinalPath $Path
+    if (-not $final) { return (Msg '無法解析實際位置' 'its real location cannot be resolved') }
+    foreach ($cp in @($Path.TrimEnd('\'), $final) | Where-Object { $_ } | Select-Object -Unique) {
+        $r = Get-PccUnsafeReason $cp $Purpose
+        if ($r) { return $r }
+    }
+    return $null
+}
+
 $script:PccBinInfo = @{}
 function Get-PccRecycleBinBlocker {
     # 回傳「這個項目無法進資源回收筒」的原因；可以進資源回收筒時回傳 $null。
@@ -455,4 +544,51 @@ function Get-PccFreePath {
 
 function Test-PccIsAdmin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Remove-PccTree {
+    # 刪除一個檔案或資料夾（資料夾連同內容），但不跟進 junction／符號連結：遇到連結只刪除連結本身，不碰它指向的內容。
+    # Windows PowerShell 5.1 的 Remove-Item -Recurse 遇到資料夾連結時會跟進去，把目標（可能在別顆磁碟）的內容一起刪掉，所以不用它。
+    # 唯讀屬性會先清掉再刪（快取裡常見，例如 git 物件）。有項目刪不掉時，先刪完其他能刪的，最後再丟出例外。
+    param([Parameter(Mandatory)][string]$Path)
+    $ro = [System.IO.FileAttributes]::ReadOnly
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (Test-PccReparsePoint $item) {
+        if ($item.PSIsContainer) { [System.IO.Directory]::Delete($item.FullName, $false) } else { [System.IO.File]::Delete($item.FullName) }
+        return
+    }
+    if (-not $item.PSIsContainer) {
+        if ($item.Attributes -band $ro) { $item.Attributes = $item.Attributes -band (-bnot $ro) }
+        [System.IO.File]::Delete($item.FullName); return
+    }
+    $errors = 0; $firstError = $null
+    $dirs = New-Object System.Collections.Generic.List[System.IO.DirectoryInfo]
+    $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+    $stack.Push([System.IO.DirectoryInfo]$item)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop(); $dirs.Add($dir)
+        try { $entries = $dir.GetFileSystemInfos() } catch { $errors++; if (-not $firstError) { $firstError = $_.Exception.Message }; continue }
+        foreach ($e in $entries) {
+            try {
+                if (Test-PccReparsePoint $e) {
+                    # 連結：只刪除連結本身（RemoveDirectory／DeleteFile 都不會碰到目標）
+                    if ($e -is [System.IO.DirectoryInfo]) { [System.IO.Directory]::Delete($e.FullName, $false) } else { [System.IO.File]::Delete($e.FullName) }
+                } elseif ($e -is [System.IO.DirectoryInfo]) {
+                    $stack.Push($e)
+                } else {
+                    if ($e.Attributes -band $ro) { $e.Attributes = $e.Attributes -band (-bnot $ro) }
+                    [System.IO.File]::Delete($e.FullName)
+                }
+            } catch { $errors++; if (-not $firstError) { $firstError = $_.Exception.Message } }
+        }
+    }
+    # 子資料夾一定排在它的上層之後，反過來刪就會先刪最深的
+    for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+        $d = $dirs[$i]
+        try {
+            if ($d.Attributes -band $ro) { $d.Attributes = $d.Attributes -band (-bnot $ro) }
+            [System.IO.Directory]::Delete($d.FullName, $false)
+        } catch { $errors++; if (-not $firstError) { $firstError = $_.Exception.Message } }
+    }
+    if ($errors) { throw (Msg "有 $errors 個項目無法刪除（被占用或沒有權限）：$firstError" "$errors items could not be deleted (in use or access denied): $firstError") }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "pc-cleanup"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows PC Cleanup: scan, tiered cleanup, file organization and health check, with confirmation before every change"
 authors = ["ChiJiun"]
 license = "MIT"

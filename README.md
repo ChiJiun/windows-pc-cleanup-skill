@@ -97,7 +97,9 @@ Scripts that change files (`clean-old-files.ps1`, `clear-folder.ps1`, `organize-
 powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 
-Tests run only inside a temp folder and never touch your files. Scripts must be saved as **UTF-8 with BOM** (the tests check this).
+Tests run only inside a temp folder and never touch your files. Scripts must be saved as **UTF-8 with BOM** (the tests check this). The tests also check that the skill, the plugin and the desktop app share one version number (`common.ps1`, `.claude-plugin/plugin.json`, `app/package.json`, `app/src-tauri/tauri.conf.json`, `app/src-tauri/Cargo.toml`); bump them together.
+
+The desktop app's front end has unit tests too: `cd app && pnpm test`.
 
 ## Prior art
 

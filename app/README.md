@@ -28,6 +28,7 @@ cd app
 pnpm install
 pnpm tauri dev      # development
 pnpm tauri build    # release: src-tauri/target/release/pc-cleanup.exe and an NSIS installer
+pnpm test           # front-end unit tests (vitest)
 cd src-tauri && cargo test
 ```
 

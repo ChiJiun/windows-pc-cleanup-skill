@@ -100,7 +100,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 ```
 
-測試只在暫存資料夾中進行，不會動到你的檔案。腳本必須存成 **UTF-8 with BOM**（測試會檢查）。
+測試只在暫存資料夾中進行，不會動到你的檔案。腳本必須存成 **UTF-8 with BOM**（測試會檢查）。測試也會檢查 skill、外掛與桌面版的版本號一致（`common.ps1`、`.claude-plugin/plugin.json`、`app/package.json`、`app/src-tauri/tauri.conf.json`、`app/src-tauri/Cargo.toml`），改版時要一起改。
+
+桌面版前端另有單元測試：`cd app && pnpm test`。
 
 ## 參考
 

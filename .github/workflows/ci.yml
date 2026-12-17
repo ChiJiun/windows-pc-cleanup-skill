@@ -52,6 +52,8 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: 建置前端（tsc + vite）
         run: pnpm build
+      - name: 前端單元測試（vitest）
+        run: pnpm test
       - name: Rust 單元測試
         working-directory: app/src-tauri
         run: cargo test --locked

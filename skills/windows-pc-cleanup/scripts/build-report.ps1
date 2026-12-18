@@ -220,9 +220,9 @@ if ($appData -and (@($appData.caches).Count -or @($appData.oldVersions).Count -o
 if ($gitProj -and $gitProj.PSObject.Properties['repos'] -and @($gitProj.repos).Count) {
     $verdictText = @{ keep = (Msg '保留' 'Keep'); 'keep-artifacts-ok' = (Msg '保留，產物可清' 'Keep; artifacts can go'); removable = (Msg '可移除' 'Removable'); prune = (Msg '清除紀錄' 'Prune record') }
     $verdictClass = @{ keep = 'info'; 'keep-artifacts-ok' = 'warn'; removable = 'done'; prune = 'done' }
-    $fetchText = @{ ok = (Msg '已 fetch' 'Fetched'); failed = (Msg 'fetch 失敗，依上次資料' 'Fetch failed; last fetch used'); skipped = (Msg '未 fetch' 'Not fetched'); 'no-remote' = (Msg '沒有遠端' 'No remote'); error = (Msg '無法讀取' 'Unreadable') }
+    $remoteText = @{ recorded = (Msg '依上次 fetch 的紀錄' 'Based on the last fetch'); stale = (Msg '遠端紀錄太舊或時間不明' 'Remote record too old or of unknown age'); none = (Msg '沒有遠端追蹤分支的紀錄' 'No remote-tracking record'); 'no-remote' = (Msg '沒有遠端' 'No remote'); error = (Msg '無法讀取' 'Unreadable') }
     $gs = $gitProj.summary
-    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案與 worktree' 'Git repositories and worktrees'), (Enc (Msg "共 $($gs.repos) 個專案、$($gs.worktrees) 個資料夾；可移除 $($gs.removable) 個（$(Format-PccSize $gs.removableBytes)），可清除紀錄 $($gs.prune) 個，可清的專案產物 $(Format-PccSize $gs.artifactBytes)。「已推送」指提交存在於任何一個遠端分支上。移除 worktree 會保留分支；刪除主資料夾會連同所有分支與 stash 一起刪除，本工具不會自動刪除專案。" "$($gs.repos) repositories, $($gs.worktrees) folders; $($gs.removable) removable ($(Format-PccSize $gs.removableBytes)), $($gs.prune) records to prune, $(Format-PccSize $gs.artifactBytes) of cleanable project artifacts. ""Pushed"" means the commits exist on some remote branch. Removing a worktree keeps its branch; deleting a main folder deletes every branch and stash with it, and this tool never deletes a repository automatically.")))
+    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案與 worktree' 'Git repositories and worktrees'), (Enc (Msg "共 $($gs.repos) 個專案、$($gs.worktrees) 個資料夾；可移除 $($gs.removable) 個（$(Format-PccSize $gs.removableBytes)），可清除紀錄 $($gs.prune) 個，可清的專案產物 $(Format-PccSize $gs.artifactBytes)。「已推送」指分支的提交都在它的 upstream（本機的遠端追蹤分支）上；掃描不連網，依上次 fetch 的紀錄，可能不是最新，需要最新狀態請自己 git fetch 後重掃。移除 worktree 會保留分支；刪除主資料夾會連同所有分支與 stash 一起刪除，本工具不會自動刪除專案。" "$($gs.repos) repositories, $($gs.worktrees) folders; $($gs.removable) removable ($(Format-PccSize $gs.removableBytes)), $($gs.prune) records to prune, $(Format-PccSize $gs.artifactBytes) of cleanable project artifacts. ""Pushed"" means every commit of a branch is on its upstream (the local remote-tracking branch); the scan never goes online, so this is based on the last fetch and may be out of date; run git fetch yourself and scan again for current status. Removing a worktree keeps its branch; deleting a main folder deletes every branch and stash with it, and this tool never deletes a repository automatically.")))
     A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th></tr></thead><tbody>' -f (Msg '資料夾' 'Folder'), (Msg '判斷' 'Verdict'), (Msg '大小' 'Size'), (Msg '遠端' 'Remote'), (Msg '原因與可清的產物' 'Reasons and cleanable artifacts'))
     foreach ($r in @($gitProj.repos)) {
         foreach ($w in @($r.Worktrees)) {
@@ -230,7 +230,14 @@ if ($gitProj -and $gitProj.PSObject.Properties['repos'] -and @($gitProj.repos).C
             $what += "<div class=""note"">$(if ($w.IsMain) { Msg '主資料夾' 'Main folder' } else { 'worktree' })$(if ($w.PSObject.Properties['Branch'] -and $w.Branch) { $bar + (Msg '分支 ' 'branch ') + (Enc $w.Branch) })$(if ($w.PSObject.Properties['LastCommit'] -and $w.LastCommit) { $bar + (Msg '最後提交 ' 'last commit ') + (Enc ($w.LastCommit -replace 'T.*$', '')) })</div>"
             $why = (@($w.ReasonText) | ForEach-Object { Enc $_ }) -join '<br>'
             foreach ($a in @($w.Artifacts)) { $why += "<div class=""note"">$(Msg '產物' 'Artifact') $(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))</div>" }
-            $remote = "$(Enc $fetchText["$($r.FetchStatus)"])"
+            $rs = if ($r.PSObject.Properties['RemoteStatus']) { "$($r.RemoteStatus)" } else { '' }
+            $remote = "$(Enc $remoteText[$rs])"
+            if ($rs -in 'recorded', 'stale') {
+                # pwsh 的 ConvertFrom-Json 會把 ISO 時間字串轉成 DateTime，PS 5.1 則保留字串
+                $lf = $r.LastFetch
+                $day = if ($lf -is [datetime]) { $lf.ToString('yyyy-MM-dd') } elseif ($lf) { "$lf" -replace 'T.*$', '' } else { Msg '時間不明' 'unknown time' }
+                $remote += "<div class=""note"">$(Enc $day)</div>"
+            }
             if ($w.IsMain -and $r.PSObject.Properties['UnpushedTotal'] -and $r.UnpushedTotal -gt 0) { $remote += "<div class=""note"">$(Enc (Msg "未推送的提交 $($r.UnpushedTotal) 個" "$($r.UnpushedTotal) commits not pushed"))</div>" }
             if ($w.IsMain -and $r.PSObject.Properties['StashCount'] -and $r.StashCount -gt 0) { $remote += "<div class=""note"">stash $(Enc $r.StashCount)</div>" }
             A ("<tr><td>{0}</td><td><span class=""chip c-{1}"">{2}</span></td><td class=""num"">{3}</td><td>{4}</td><td>{5}</td></tr>" -f $what, $verdictClass["$($w.Verdict)"], (Enc $verdictText["$($w.Verdict)"]), (Enc (Sz $w.Bytes)), $remote, $why)

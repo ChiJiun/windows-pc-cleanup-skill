@@ -1,7 +1,9 @@
 ﻿# 移除 git worktree（不是主資料夾）。預設只預覽，加 -Apply 才會執行。
 # -Path：移除一個 worktree。只在它乾淨時才移除：沒有未提交的修改、沒有未追蹤的檔案、沒有被忽略但只存在本機的檔案（例如 .env）、
-#        沒有被鎖定、HEAD 不在分支上時也沒有其他地方沒有的提交；裡面也不能有 junction／符號連結、其他 git 專案（任何深度的 .git）
-#        或只在雲端的檔案。用 git worktree remove（不加 --force），分支本身會保留。預覽會列出會一起刪掉的被忽略項目與大小。
+#        沒有被鎖定、HEAD 不在分支上時也沒有其他地方沒有的提交；worktree 與它的 git 管理資料夾（<git 目錄>\worktrees\<名稱>）裡
+#        都不能有 junction／符號連結，worktree 裡也不能有其他 git 專案（任何深度的 .git 或 bare repo）、只在雲端的檔案或讀不到的資料夾。
+#        用 git worktree remove（不加 --force），分支本身會保留。預覽會列出會一起刪掉的被忽略項目與大小。
+# -Prune 也會先檢查要刪除的 git 管理資料夾裡沒有連結。
 # -Repo 加 -Prune：資料夾已經不在的 worktree，只清掉 git 裡留下的紀錄（git worktree prune）。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
@@ -20,6 +22,17 @@ function Stop-With([string]$Why, [string]$Target) {
     $global:LASTEXITCODE = 1
     exit 1
 }
+function Get-LinkProblem([string]$Dir, [string]$What, $Walk = $null) {
+    # git 刪除資料夾時會跟進 junction，把它指向的外部資料一起刪掉：走訪（不跟進連結）找出連結，有就回傳說明。Walk：已經走訪過的結果
+    if (-not $Walk -and -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $null }
+    $w = if ($Walk) { $Walk } else { Invoke-PccWalk -Root $Dir }
+    if ($w.SkippedLinks -gt 0) {
+        $ls = @($w.LinkSamples | Select-Object -First 3) -join ', '
+        return (Msg "$What 裡有 $($w.SkippedLinks) 個 junction 或符號連結（例如 $ls），git 刪除時會跟進連結刪掉它指向的資料；請先自行移除這些連結" "$What has $($w.SkippedLinks) junctions or symbolic links (for example $ls); git follows them when deleting and removes the data they point to, so remove the links yourself first")
+    }
+    if ($w.Errors -gt 0) { return (Msg "$What 裡有 $($w.Errors) 個資料夾讀不到，無法確認沒有連結" "$What has $($w.Errors) folders that could not be read, so links cannot be ruled out") }
+    return $null
+}
 
 if ($Prune) {
     if (-not $Repo) { Stop-With (Msg '-Prune 需要 -Repo（專案資料夾）' '-Prune needs -Repo (the repository folder)') '' }
@@ -28,6 +41,16 @@ if ($Prune) {
     $list = @(Get-PccGitLines ("$($dry.Out)`n$($dry.Err)"))
     if (-not $list.Count) { Msg '沒有需要清除的 worktree 紀錄。' 'There are no worktree records to prune.'; $global:LASTEXITCODE = 0; exit 0 }
     $list | ForEach-Object { "  $_" }
+    # prune 會刪除 <git 目錄>\worktrees\<名稱> 管理資料夾：裡面有連結就不做
+    $cd = Invoke-PccGit -Repo $Repo -Arguments @('rev-parse', '--path-format=absolute', '--git-common-dir') -TimeoutSeconds 30
+    if ($cd.Code -ne 0 -or -not $cd.Out) { Stop-With ((Msg '無法取得 git 目錄：' 'could not find the git directory: ') + $cd.Err) $Repo }
+    $commonDir = ConvertTo-WinPath (@(Get-PccGitLines $cd.Out)[0])
+    foreach ($l in $list) {
+        if ($l -match '^Removing (?:worktrees/)?([^:]+):') {
+            $p = Get-LinkProblem (Join-Path (Join-Path $commonDir 'worktrees') $Matches[1]) (Msg "worktree 紀錄 $($Matches[1])" "worktree record $($Matches[1])")
+            if ($p) { Stop-With $p $Repo }
+        }
+    }
     if (-not $Apply) { Msg '這是預覽，沒有改動任何東西。確認後加 -Apply 執行。' 'This was a preview; nothing was changed. Add -Apply after confirming.'; $global:LASTEXITCODE = 0; exit 0 }
     $r = Invoke-PccGit -Repo $Repo -Arguments @('worktree', 'prune', '--verbose') -TimeoutSeconds 60
     $res = if ($r.Code -eq 0) { 'done' } else { 'failed' }
@@ -62,18 +85,18 @@ $mainWt = $entries | Where-Object { -not $_.Bare } | Select-Object -First 1
 if (-not $me) { Stop-With (Msg 'git 的 worktree 清單裡找不到這個資料夾' 'git''s worktree list does not include this folder') $full }
 if ($me.Locked) { Stop-With (Msg 'worktree 被鎖定（git worktree lock），請先確認為什麼要鎖定' 'the worktree is locked (git worktree lock); check why it was locked first') $full }
 
-$state = Get-PccWorktreeState -Path $full
-if (-not $state.Ok) { Stop-With ((Msg '無法讀取 git 狀態：' 'could not read git status: ') + $state.Error) $full }
-# 走訪整個 worktree（不跟進連結）。git worktree remove 會跟進 junction 刪掉外部的資料，也會刪掉被忽略資料夾裡的其他 git 專案，所以先檢查
+# 先走訪整個 worktree（不跟進連結），再執行 git status：只在雲端的檔案被 git 讀取會觸發下載，讀不到的資料夾無法確認裡面沒有連結
 $walk = Invoke-PccWalk -Root $full
+if ($walk.CloudOnlyFiles -gt 0) { Stop-With (Msg '有只在雲端的檔案（例如 OneDrive），為避免觸發下載而沒有檢查' 'it has cloud-only files (for example OneDrive); not checked to avoid downloading them') $full }
+if ($walk.Errors -gt 0) { Stop-With (Msg "有 $($walk.Errors) 個資料夾讀不到，無法確認裡面沒有連結或其他專案" "$($walk.Errors) folders could not be read, so links and other repositories cannot be ruled out") $full }
 $problems = @()
-if ($walk.SkippedLinks -gt 0) {
-    $ls = @($walk.LinkSamples | Select-Object -First 3) -join ', '
-    $problems += (Msg "有 $($walk.SkippedLinks) 個 junction 或符號連結（例如 $ls），git worktree remove 會跟進連結刪掉它指向的資料；請先自行移除這些連結" "it has $($walk.SkippedLinks) junctions or symbolic links (for example $ls); git worktree remove follows them and deletes the data they point to, so remove the links yourself first")
-}
+# git worktree remove 會跟進 junction 刪掉外部的資料，也會刪掉被忽略資料夾裡的其他 git 專案與 git 管理資料夾（<git 目錄>\worktrees\<名稱>）
+$lp = Get-LinkProblem $full (Msg '這個 worktree' 'this worktree') $walk; if ($lp) { $problems += $lp }
+$lp = Get-LinkProblem $gitDir (Msg "git 管理資料夾 $gitDir" "the git admin folder $gitDir"); if ($lp) { $problems += $lp }
 $innerGit = @($walk.GitMarkers | Where-Object { $_ -ne (Join-Path $full '.git') })
 if ($innerGit.Count) { $problems += (Msg "裡面有其他 git 專案：$(@($innerGit | Select-Object -First 3) -join ', ')" "it contains other git repositories: $(@($innerGit | Select-Object -First 3) -join ', ')") }
-if ($walk.CloudOnlyFiles -gt 0) { $problems += (Msg '有只在雲端的檔案（例如 OneDrive）' 'it has cloud-only files (for example OneDrive)') }
+$state = Get-PccWorktreeState -Path $full
+if (-not $state.Ok) { Stop-With ((Msg '無法讀取 git 狀態：' 'could not read git status: ') + $state.Error) $full }
 if ($state.Modified) { $problems += (Msg "$($state.Modified) 個檔案有未提交的修改" "$($state.Modified) files have uncommitted changes") }
 if ($state.Untracked) { $problems += (Msg "$($state.Untracked) 個未追蹤的項目" "$($state.Untracked) untracked items") }
 if ($state.IgnoredLocal.Count) { $problems += (Msg "被忽略但只存在本機的檔案：$(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')" "ignored files that exist only here: $(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')") }

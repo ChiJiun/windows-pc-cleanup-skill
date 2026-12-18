@@ -1,6 +1,6 @@
 ﻿# 刪除專案產物資料夾（node_modules、target、.venv 等可以重新產生的資料夾）。預設只預覽，加 -Apply 才會刪除。
 # 每個資料夾都要同時符合：名稱與同層的專案檔相符（例如 node_modules 旁邊有 package.json）、在 git 專案裡、
-# 被 .gitignore 排除、裡面沒有任何被 git 追蹤的檔案、裡面沒有其他 git 專案（任何深度的 .git）、不是 junction／符號連結、
+# 被 .gitignore 排除、裡面沒有任何被 git 追蹤的檔案、裡面沒有其他 git 專案（任何深度的 .git，或 HEAD＋objects＋refs 的 bare repo）、不是 junction／符號連結、
 # 不是系統或受保護的位置。任何一項不符就不刪。刪除時不跟進裡面的連結（只刪連結本身）。
 # 刪除是永久的（產物通常很大，資源回收筒放不下）；之後用專案的安裝或建置指令重新產生。
 param(

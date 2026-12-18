@@ -87,16 +87,16 @@
 
 | 判斷 | 意思 | 怎麼做 |
 |---|---|---|
-| `keep` | `Reasons` 裡至少有一個原因（未提交、未追蹤、stash、未推送的提交、沒有遠端、只存在本機的被忽略檔案如 `.env`、有其他 worktree 依附、裡面有其他專案（包含藏在 `node_modules` 等被忽略資料夾裡的）、裡面有 junction／符號連結、fetch 失敗或沒有 fetch、最近還有在動…） | 不動，告訴使用者原因 |
+| `keep` | `Reasons` 裡至少有一個原因（未提交、未追蹤、stash、未推送的提交、沒有遠端、只存在本機的被忽略檔案如 `.env`、有其他 worktree 依附、裡面有其他專案（包含藏在 `node_modules` 等被忽略資料夾裡的）、裡面有 junction／符號連結、有分支沒有 upstream、upstream 的 ref 已不存在、遠端追蹤紀錄超過 30 天或時間不明、最近還有在動…） | 不動，告訴使用者原因 |
 | `keep-artifacts-ok` | 資料夾要保留，但裡面被 gitignore 排除的專案產物可以清 | `clean-project-artifacts.ps1` |
-| `removable` | 全部已提交且在遠端分支上，沒有只在本機的東西，最近也沒有動 | 另外建立的 worktree：`remove-worktree.ps1`（分支保留）。主資料夾：使用者看過原因後自己刪；沒有腳本會刪除整個專案 |
+| `removable` | 全部已提交，每個分支都在它的 upstream 上（依上次 fetch 的紀錄），沒有只在本機的東西，最近也沒有動 | 另外建立的 worktree：`remove-worktree.ps1`（分支保留）。主資料夾：使用者看過原因後自己刪；沒有腳本會刪除整個專案 |
 | `prune` | 資料夾已經不在的 worktree，只剩 git 的紀錄 | `remove-worktree.ps1 -Repo <專案> -Prune` |
 
-「已推送」指提交存在於某個遠端追蹤分支上，而且這個分支在遠端還存在（用 `git ls-remote` 確認），所以遠端已刪除的分支不算。掃描預設不連網、依上次 fetch 的資料，所以沒加 `-Fetch` 時主資料夾不會被判為 `removable`。加 `-Fetch` 會先對每個遠端 fetch（`--no-tags`、不加 `--prune`、關閉自動 gc／maintenance、關閉帳密提示、有逾時）；fetch 失敗時判斷依上次 fetch 的資料，並會標示出來。
+「已推送」指分支的提交都在它 upstream 在本機的遠端追蹤分支上（例如 `refs/remotes/origin/main`），而且目前簽出分支的提交都在某個遠端追蹤分支上。**掃描不連網**：不執行 `fetch`、`ls-remote` 或其他遠端指令，所以結果只和上次 fetch 或 push 一樣新。每個分支的 `UpstreamUpdated` 與專案的 `LastFetch` 取 `FETCH_HEAD` 與該 ref 的 reflog（`.git/logs/refs/remotes/...`）修改時間中較新的一個，不知道時是空的；JSON 的 `remoteData.note` 與文字輸出都會註明「依上次 fetch 的紀錄，可能不是最新」。有分支沒有 upstream（`no-upstream`）、upstream 的 ref 已不存在（`upstream-gone`），或紀錄超過 `-MaxRemoteAgeDays`（預設 30 天）或時間不明（`remote-stale`）時，主資料夾一律 `keep`；使用者可以自己在那個專案執行 `git fetch` 後重新掃描。限制：遠端已刪除的分支（例如 squash merge 之後），在加 `--prune` 的 fetch 移除它的遠端追蹤分支之前，仍會被當成已推送。
 
-**不執行專案自己設定裡的指令。** 專案資料夾可能來自別人（例如下載解壓縮、連同 `.git` 的壓縮檔），而 git 會執行設定檔裡指定的指令。每次呼叫 git 都會關閉 `core.fsmonitor`、hook（`core.hooksPath` 指到不存在的資料夾）、`log.showSignature`、`core.askPass` 與 `ext::` 傳輸，設定 `GIT_OPTIONAL_LOCKS=0`，並關閉自動 gc／maintenance。執行 `git status`、`git fetch`、`git ls-remote`、`git worktree remove` 前，專案自己設定（`local`／`worktree` 範圍，含它 include 的檔案）裡的下列鍵會改用系統／全域設定的值，沒有就改成不執行任何東西的值：`filter.<名稱>.clean`／`smudge`／`process`、`core.alternateRefsCommand`、`credential.helper` 與 `credential.<網址>.helper`、`core.sshCommand`。`remote.<名稱>.uploadpack` 無法用 `-c` 蓋掉（git 只採用第一個值），所以 fetch 與 ls-remote 改加 `--upload-pack=git-upload-pack`；專案層級的 `core.gitProxy` 也無法清除，所以那次 fetch 不允許 `git://`。使用者自己的系統／全域設定（Git LFS 的 filter、Git Credential Manager、`core.sshCommand`、`GIT_SSH_COMMAND`／`GIT_SSH`）照常使用；只有使用者沒有指定 ssh 指令時才設 `ssh -o BatchMode=yes`。`git status` 不進入子模組（`--ignore-submodules=all`）；已簽出的子模組會被當成獨立的專案檢查，並讓上層專案保持 `keep`。
+**不執行專案自己設定裡的指令。** 專案資料夾可能來自別人（例如下載解壓縮、連同 `.git` 的壓縮檔），而 git 會執行設定檔裡指定的指令。每次呼叫 git 都會關閉 `core.fsmonitor`、hook（`core.hooksPath` 指到不存在的資料夾）、`log.showSignature` 與 `core.askPass`，不允許任何傳輸協定（`protocol.allow=never`，另外把 `file`、`git`、`ssh`、`http`、`https`、`ext` 都設成 `never`；remote helper 也會被擋下），設定 `GIT_OPTIONAL_LOCKS=0` 與 `GIT_NO_LAZY_FETCH=1`（partial clone 缺物件時不會自動下載，git 2.44 起），並關閉自動 gc／maintenance。執行 `git status` 與 `git worktree remove` 前，專案自己設定（`local`／`worktree` 範圍，含它 include 的檔案）裡的 `filter.<名稱>.clean`／`smudge`／`process` 會改用系統／全域設定的值（例如 Git LFS），沒有就改成不執行任何東西的空值。`git status` 只用記錄的提交比較子模組（`--ignore-submodules=dirty`，已暫存的子模組指標變更仍算修改），不進入子模組執行；已簽出的子模組會被當成獨立的專案檢查，並讓上層專案保持 `keep`。
 
-沒有覆寫、因為本工具執行的指令不會用到的鍵：`diff.external`、`diff.<驅動程式>.textconv`、`core.pager`（輸出不是終端機）、`core.editor`、`gpg.program`（只在驗證簽章時用，已關閉）、merge 驅動程式、`remote.<名稱>.vcs`（只會執行 PATH 上已有的 `git-remote-<vcs>`）。需要 git 2.26 以上（`git config --show-scope`）；較舊的 git 讀取狀態會失敗而判為 `keep`，fetch 也會標示失敗。這只防止設定檔裡指定的指令被執行，無法防範 git 本身的漏洞。
+沒有覆寫、因為本工具執行的指令不會用到的鍵：`credential.helper`、`core.sshCommand`、`core.gitProxy`、`remote.<名稱>.uploadpack`／`receivepack` 與 `remote.<名稱>.vcs`（只有 fetch、ls-remote、push 等連網指令會用到，本工具都不執行；注意 `remote.<名稱>.vcs` 可以用相對路徑指定程式，會執行專案裡的檔案，所以也不要在不信任的專案裡自己執行連網指令）、`diff.external`、`diff.<驅動程式>.textconv`、`core.pager`（輸出不是終端機）、`core.editor`、`gpg.program`（簽章驗證已關閉）、merge 驅動程式。需要 git 2.26 以上（`git config --show-scope`）；較舊的 git 讀取狀態會失敗而判為 `keep`。這只防止設定檔裡指定的指令被執行，無法防範 git 本身的漏洞。
 
 `remove-worktree.ps1` 也會拒絕裡面有 junction／符號連結（Git for Windows 刪除 worktree 時會跟進 junction）、其他 git 專案（任何深度的 `.git`，包含被忽略的資料夾裡），或只在雲端的檔案的 worktree。預覽會列出所有會跟著 worktree 一起刪掉的被忽略項目與大小，包含視為可重新產生的資料夾（`logs`、`out`、`tmp`、`dist`、`.idea`、`.vs`…）。
 

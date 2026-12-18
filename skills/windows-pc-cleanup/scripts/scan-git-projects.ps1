@@ -1,16 +1,16 @@
 ﻿# 唯讀：找出電腦上的 git 專案與 worktree，用 git 判斷有沒有推送、合併，是否需要保留。
-# 預設不連網，判斷依上次 fetch 的資料（主資料夾因此一律保留）。加 -Fetch 才會對每個遠端執行 git fetch
-# （不帶 --prune、不改動任何分支、不觸發自動 gc／maintenance），讓判斷依據最新的遠端狀態；fetch 會更新 .git 裡的遠端追蹤分支。
-# fetch 不會跳出帳密視窗或等待輸入，失敗或逾時就改用上次 fetch 的資料並在結果中標示。
-# repo 自己設定裡會執行指令的項目（core.fsmonitor、filter、hook、認證程式、ssh 指令等）不會執行，見 common.ps1 的 Get-PccGitGuard。
+# 完全不連網：不執行 fetch、ls-remote 或任何遠端相關的程式（認證程式、ssh、remote helper）。
+# 「有沒有推送」依本機留著的遠端追蹤分支（上次 fetch 或 push 時的紀錄）判斷，可能不是最新；結果會附上紀錄的時間。
+# 需要最新狀態時，由使用者自己在專案裡執行 git fetch 後重新掃描。
+# repo 自己設定裡會執行指令的項目（core.fsmonitor、filter、hook 等）不會執行，見 common.ps1 的 Invoke-PccGit 與 Get-PccGitGuard。
 # 本腳本只讀取與量測，不刪除任何東西。清理專案產物用 clean-project-artifacts.ps1，移除 worktree 用 remove-worktree.ps1，兩者都要確認後才會動作。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
     # 要找專案的位置；預設是使用者資料夾，以及每顆本機固定磁碟的根目錄（略過 Windows、Program Files、ProgramData、Users）
     [string[]]$Roots,
     [int]$MaxDepth = 8,
-    [switch]$Fetch,
-    [int]$FetchTimeoutSeconds = 60,
+    # 遠端追蹤分支的紀錄超過這幾天，就不拿來判斷主資料夾能不能移除（一律保留）
+    [int]$MaxRemoteAgeDays = 30,
     # 最後一次提交與檔案修改都在這幾天內，就視為「最近還在用」而建議保留
     [int]$RecentDays = 30,
     # 專案產物小於這個大小就不列出
@@ -63,11 +63,13 @@ $reasonText = @{
     'untracked'          = (Msg '有 git 沒有追蹤的新檔案' 'has untracked files')
     'ignored-local'      = (Msg '有被 .gitignore 排除、只存在本機的檔案（例如 .env、本機設定）' 'has git-ignored files that exist only here (for example .env or local settings)')
     'stash'              = (Msg '有 stash 暫存的修改' 'has stashed changes')
-    'unpushed'           = (Msg '有提交還沒推送到任何遠端' 'has commits not pushed to any remote')
+    'unpushed'           = (Msg '有提交還沒推送（不在它的 upstream 或任何遠端追蹤分支上）' 'has commits not pushed (not on its upstream or any remote-tracking branch)')
     'branches-unpushed'  = (Msg '其他本機分支有提交還沒推送' 'other local branches have commits not pushed')
     'no-remote'          = (Msg '沒有設定遠端，這裡是唯一的一份' 'has no remote, so this is the only copy')
-    'fetch-failed'       = (Msg '無法連線到遠端確認，結果依上次 fetch 的資料' 'could not reach the remote to confirm; based on the last fetch')
-    'fetch-skipped'      = (Msg '沒有 fetch（未加 -Fetch），結果依上次 fetch 的資料' 'not fetched (no -Fetch); based on the last fetch')
+    'no-upstream'        = (Msg '有分支沒有設定 upstream（追蹤的遠端分支），無法確認是否已推送；推送並設定 upstream（git push -u）後重新掃描' 'some branches have no upstream, so pushing cannot be confirmed; push with an upstream (git push -u), then scan again')
+    'upstream-gone'      = (Msg '有分支的 upstream 在本機已不存在（遠端分支可能已刪除，或從沒 fetch 過）；自己執行 git fetch 後重新掃描' 'some branches have an upstream that no longer exists locally (deleted on the remote, or never fetched); run git fetch yourself, then scan again')
+    'remote-stale'       = (Msg "遠端追蹤分支的紀錄超過 $MaxRemoteAgeDays 天或時間不明，可能不是最新；自己執行 git fetch 後重新掃描" "the remote-tracking record is older than $MaxRemoteAgeDays days or of unknown age; run git fetch yourself, then scan again")
+    'branches-unchecked' = (Msg '分支太多，沒有全部檢查' 'too many branches to check them all')
     'links'              = (Msg '資料夾裡有 junction 或符號連結；移除時可能連同連結指向的外部資料一起刪掉' 'contains junctions or symbolic links; removing it could delete the data they point to')
     'linked-worktrees'   = (Msg '還有其他 worktree 依附在這個專案' 'other worktrees depend on this repository')
     'detached-unique'    = (Msg 'HEAD 不在任何分支上，且有其他地方沒有的提交' 'HEAD is detached and has commits that exist nowhere else')
@@ -137,70 +139,78 @@ foreach ($g in $groups.Values) {
     $mainPath = if ($main) { $main.Path } else { $any }
     $runIn = if (Test-Path -LiteralPath $mainPath) { $mainPath } else { $any }
 
-    # ---- 遠端與 fetch ----
+    # ---- 遠端（不連網：只讀本機設定與遠端追蹤分支） ----
     $remoteNames = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('remote') -TimeoutSeconds 15).Out
-    $remotes = New-Object System.Collections.Generic.List[object]
-    $excludeArgs = New-Object System.Collections.Generic.List[string]
-    $fetchStatus = if (-not $remoteNames.Count) { 'no-remote' } elseif (-not $Fetch) { 'skipped' } else { 'ok' }
-    # fetch 會用到 repo 設定裡的認證程式、ssh 指令等：先取得覆寫參數，讀不到就不 fetch
-    $netGuard = if ($Fetch -and $remoteNames.Count) { Get-PccGitGuard -Repo $runIn } else { $null }
-    foreach ($rn in $remoteNames) {
-        $url = (Invoke-PccGit -Repo $runIn -Arguments @('remote', 'get-url', $rn) -TimeoutSeconds 15).Out
-        $st = 'skipped'; $err = ''
-        if ($Fetch -and -not $netGuard.Ok) { $st = 'failed'; $err = $netGuard.Error; $fetchStatus = 'failed' }
-        elseif ($Fetch) {
-            # repo 設定裡的 uploadpack 會在本機執行（本機路徑的遠端），改用標準的 git-upload-pack
-            $up = if ($netGuard.UploadPackRemotes -contains $rn) { @('--upload-pack=git-upload-pack') } else { @() }
-            $f = Invoke-PccGit -Repo $runIn -Config $netGuard.Config -ExtraEnv $netGuard.Env -Arguments (@('fetch', '--quiet', '--no-tags', '--no-recurse-submodules') + $up + @($rn)) -TimeoutSeconds $FetchTimeoutSeconds
-            $st = if ($f.TimedOut) { 'timeout' } elseif ($f.Code -eq 0) { 'ok' } else { 'failed' }
-            if ($st -ne 'ok') { $err = (($f.Err -split "`n") | Where-Object { $_ } | Select-Object -First 1); $fetchStatus = 'failed' }
-            else {
-                # 遠端已刪除、但本機還留著的追蹤分支不能當成「已推送」的依據：用 ls-remote 取得遠端現有的分支，排除其他的
-                $ls = Invoke-PccGit -Repo $runIn -Config $netGuard.Config -ExtraEnv $netGuard.Env -Arguments (@('ls-remote', '--heads') + $up + @($rn)) -TimeoutSeconds $FetchTimeoutSeconds
-                if ($ls.Code -eq 0) {
-                    $live = @{}
-                    foreach ($l in (Get-PccGitLines $ls.Out)) { if ($l -match 'refs/heads/(.+)$') { $live[$Matches[1]] = $true } }
-                    $tracking = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('for-each-ref', '--format=%(refname)', "refs/remotes/$rn/") -TimeoutSeconds 15).Out
-                    foreach ($t in $tracking) {
-                        $bn = $t.Substring(("refs/remotes/$rn/").Length)
-                        if ($bn -ne 'HEAD' -and -not $live.ContainsKey($bn)) { $excludeArgs.Add("--exclude=$rn/$bn") }
-                    }
-                } else { $st = 'failed'; $err = (($ls.Err -split "`n") | Where-Object { $_ } | Select-Object -First 1); $fetchStatus = 'failed' }
-            }
-        }
-        $remotes.Add([pscustomobject]@{ Name = $rn; Url = (Get-RemoteUrlSafe $url); Fetch = $st; Error = $err })
+    # 網址從設定讀，不把遠端名稱當成參數傳給 git（名稱可能長得像選項）
+    $urls = @{}
+    $ul = Invoke-PccGit -Repo $runIn -Arguments @('config', '-z', '--get-regexp', '^remote\..*\.url$') -TimeoutSeconds 15
+    foreach ($e in ("$($ul.Out)" -split "`0")) {
+        $nl = $e.IndexOf("`n"); if ($nl -lt 0) { continue }
+        $k = $e.Substring(0, $nl); if ($k.Length -le 11) { continue }
+        $urls[$k.Substring(7, $k.Length - 11)] = $e.Substring($nl + 1)
     }
+    $remotes = @(foreach ($rn in $remoteNames) { [pscustomobject]@{ Name = $rn; Url = (Get-RemoteUrlSafe "$($urls[$rn])") } })
+    # 遠端追蹤分支與它們的紀錄時間：上次 fetch（FETCH_HEAD）與該分支的 reflog（fetch 或 push 更新它時寫入），取較新的
     $fh = Join-Path $g.Common 'FETCH_HEAD'
-    $lastFetch = if (Test-Path -LiteralPath $fh) { (Get-Item -LiteralPath $fh -Force).LastWriteTime.ToString('yyyy-MM-ddTHH:mm:ssK') } else { '' }
-    $notRemote = @('--not') + @($excludeArgs) + @('--remotes')
+    $fetchHeadTime = if (Test-Path -LiteralPath $fh) { (Get-Item -LiteralPath $fh -Force).LastWriteTime } else { $null }
+    $tracking = @{}
+    foreach ($t in (Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('for-each-ref', '--format=%(refname)', 'refs/remotes/') -TimeoutSeconds 30).Out)) { $tracking[$t] = $true }
+    $refTime = {
+        param([string]$Ref)
+        $times = @()
+        if ($fetchHeadTime) { $times += $fetchHeadTime }
+        $rl = Join-Path $g.Common ('logs\' + ($Ref -replace '/', '\'))
+        if (Test-Path -LiteralPath $rl -PathType Leaf) { $times += (Get-Item -LiteralPath $rl -Force).LastWriteTime }
+        if ($times.Count) { ($times | Sort-Object -Descending)[0] } else { $null }
+    }
+    $remoteCut = (Get-Date).AddDays(-$MaxRemoteAgeDays)
+    $newestRecord = $fetchHeadTime
 
-    # ---- 預設分支 ----
-    $default = ''
-    $sym = Invoke-PccGit -Repo $runIn -Arguments @('symbolic-ref', '-q', '--short', "refs/remotes/$(if ($remoteNames -contains 'origin') { 'origin' } else { @($remoteNames)[0] })/HEAD") -TimeoutSeconds 15
-    if ($remoteNames.Count -and (Test-HasLine $sym)) { $default = $sym.Out.Trim() }
-    if (-not $default) {
-        $cands = @(); foreach ($rn in $remoteNames) { $cands += "$rn/main"; $cands += "$rn/master" }; $cands += 'main', 'master'
+    # ---- 預設分支（一律用完整的 ref 名稱傳給 git） ----
+    $default = ''; $defaultRef = ''
+    if ($remoteNames.Count) {
+        $dr = if ($remoteNames -contains 'origin') { 'origin' } else { @($remoteNames)[0] }
+        $sym = Invoke-PccGit -Repo $runIn -Arguments @('symbolic-ref', '-q', "refs/remotes/$dr/HEAD") -TimeoutSeconds 15
+        if ((Test-HasLine $sym) -and $sym.Out.Trim() -like 'refs/*') { $defaultRef = $sym.Out.Trim() }
+    }
+    if (-not $defaultRef) {
+        $cands = @(); foreach ($rn in $remoteNames) { $cands += "refs/remotes/$rn/main"; $cands += "refs/remotes/$rn/master" }; $cands += 'refs/heads/main', 'refs/heads/master'
         foreach ($c in $cands) {
-            $pre = if ($c -match '/') { 'refs/remotes/' } else { 'refs/heads/' }
-            if ((Invoke-PccGit -Repo $runIn -Arguments @('rev-parse', '--verify', '-q', "$pre$c") -TimeoutSeconds 15).Code -eq 0) { $default = $c; break }
+            if ((Invoke-PccGit -Repo $runIn -Arguments @('rev-parse', '--verify', '-q', "$c^{commit}") -TimeoutSeconds 15).Code -eq 0) { $defaultRef = $c; break }
         }
     }
+    if ($defaultRef) { $default = $defaultRef -replace '^refs/(remotes|heads)/', '' }
 
-    # ---- 分支 ----
+    # ---- 分支：和各自的 upstream（本機的遠端追蹤分支）比較 ----
     $merged = @{}
-    if ($default) { foreach ($b in (Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('branch', '--format=%(refname:short)', '--merged', $default) -TimeoutSeconds 30).Out)) { $merged[$b] = $true } }
+    if ($defaultRef) { foreach ($b in (Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('branch', '--format=%(refname)', '--merged', $defaultRef) -TimeoutSeconds 30).Out)) { $merged[$b] = $true } }
     $branches = New-Object System.Collections.Generic.List[object]
-    $refs = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('for-each-ref', '--format=%(refname:short)%09%(upstream:short)%09%(committerdate:iso-strict)', 'refs/heads/') -TimeoutSeconds 30).Out
+    $refs = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('for-each-ref', '--format=%(refname)%09%(upstream)%09%(committerdate:iso-strict)', 'refs/heads/') -TimeoutSeconds 30).Out
     foreach ($ref in ($refs | Select-Object -First 300)) {
         $parts = $ref -split "`t"
-        $n = (Invoke-PccGit -Repo $runIn -Arguments (@('rev-list', '--count', "refs/heads/$($parts[0])") + $notRemote) -TimeoutSeconds 30)
+        $full = $parts[0]; $up = $(if ($parts.Count -gt 1) { $parts[1] } else { '' })
+        # upstream 必須是遠端追蹤分支（refs/remotes/…）；指向本機分支的不算
+        $status = 'ok'; $ahead = -1; $updated = $null
+        if (-not $up -or $up -notlike 'refs/remotes/*') { $status = 'no-upstream' }
+        elseif (-not $tracking.ContainsKey($up)) { $status = 'upstream-gone' }
+        else {
+            $n = Invoke-PccGit -Repo $runIn -Arguments @('rev-list', '--count', "$up..$full") -TimeoutSeconds 30
+            $ahead = if ($n.Code -eq 0) { [int]$n.Out } else { -1 }
+            $updated = & $refTime $up
+            if ($updated -and (-not $newestRecord -or $updated -gt $newestRecord)) { $newestRecord = $updated }
+            if ($ahead -ne 0) { $status = 'unpushed' }
+            elseif (-not $updated -or $updated -lt $remoteCut) { $status = 'remote-stale' }
+        }
         $branches.Add([pscustomobject]@{
-            Name = $parts[0]; Upstream = $(if ($parts.Count -gt 1) { $parts[1] } else { '' }); LastCommit = $(if ($parts.Count -gt 2) { $parts[2] } else { '' })
-            Unpushed = $(if ($n.Code -eq 0) { [int]$n.Out } else { -1 }); Merged = [bool]$merged[$parts[0]]
+            Name = ($full -replace '^refs/heads/', ''); Upstream = ($up -replace '^refs/remotes/', ''); LastCommit = $(if ($parts.Count -gt 2) { $parts[2] } else { '' })
+            Status = $status; Unpushed = $ahead; UpstreamUpdated = $(if ($updated) { $updated.ToString('yyyy-MM-ddTHH:mm:ssK') } else { '' }); Merged = [bool]$merged[$full]
         })
     }
-    $tot = Invoke-PccGit -Repo $runIn -Arguments (@('rev-list', '--count', '--branches') + $notRemote) -TimeoutSeconds 60
+    # 不在任何遠端追蹤分支上的提交（本機所有分支合計）
+    $tot = Invoke-PccGit -Repo $runIn -Arguments @('rev-list', '--count', '--branches', '--not', '--remotes') -TimeoutSeconds 60
     $unpushedTotal = if ($tot.Code -eq 0) { [int]$tot.Out } else { -1 }
+    $remoteStatus = if (-not $remoteNames.Count) { 'no-remote' } elseif (-not $tracking.Count) { 'none' } elseif (-not $newestRecord -or $newestRecord -lt $remoteCut) { 'stale' } else { 'recorded' }
+    $lastFetch = if ($newestRecord) { $newestRecord.ToString('yyyy-MM-ddTHH:mm:ssK') } else { '' }
     $stashCount = (Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('stash', 'list') -TimeoutSeconds 30).Out).Count
 
     # ---- 每個 worktree ----
@@ -221,7 +231,7 @@ foreach ($g in $groups.Values) {
         } else {
             # 大小：不重複計算放在這個資料夾裡的其他 worktree 或專案
             $nested = @(@($wtPaths) + @($allTops) | Select-Object -Unique | Where-Object { $_ -ne $w.Path -and (Test-PccUnder $_ $w.Path) })
-            # .git 另外量：剛才的 fetch 會更新裡面的檔案，不能拿來判斷「最近有沒有在用」
+            # .git 另外量：fetch、gc 會更新裡面的檔案，不能拿來判斷「最近有沒有在用」
             $dotGit = Join-Path $w.Path '.git'
             $walk = Invoke-PccWalk -Root $w.Path -Skip (@($nested) + $dotGit) -OlderThan $recentCut
             # 走訪不跟進連結，也不會進入找專案時略過的資料夾（例如 node_modules）：在這裡補查連結與藏在裡面的其他 git 專案
@@ -233,9 +243,9 @@ foreach ($g in $groups.Values) {
             $info.LastWrite = $(if ($recentChange) { Msg "最近 $RecentDays 天內" "within $RecentDays days" } else { Msg "超過 $RecentDays 天" "over $RecentDays days ago" })
             $lc = Invoke-PccGit -Repo $w.Path -Arguments @('log', '-1', '--format=%cI') -TimeoutSeconds 15
             if ($lc.Code -eq 0) { $info.LastCommit = $lc.Out.Trim() }
-            $hu = Invoke-PccGit -Repo $w.Path -Arguments (@('rev-list', '--count', 'HEAD') + $notRemote) -TimeoutSeconds 30
+            $hu = Invoke-PccGit -Repo $w.Path -Arguments @('rev-list', '--count', 'HEAD', '--not', '--remotes') -TimeoutSeconds 30
             $info.HeadUnpushed = if ($hu.Code -eq 0) { [int]$hu.Out } else { -1 }
-            if ($default) { $info.HeadMerged = ((Invoke-PccGit -Repo $w.Path -Arguments @('merge-base', '--is-ancestor', 'HEAD', $default) -TimeoutSeconds 30).Code -eq 0) }
+            if ($defaultRef) { $info.HeadMerged = ((Invoke-PccGit -Repo $w.Path -Arguments @('merge-base', '--is-ancestor', 'HEAD', $defaultRef) -TimeoutSeconds 30).Code -eq 0) }
 
             if ($walk.CloudOnlyFiles -gt 0) { $reasons.Add('cloud-files') }
             else {
@@ -264,13 +274,23 @@ foreach ($g in $groups.Values) {
             if ($isMain) {
                 # 刪除主資料夾等於刪掉整個 repo：所有分支、stash 都會一起消失
                 if (-not $remoteNames.Count) { $reasons.Add('no-remote') }
-                # -1 表示無法判斷，一律當成有未推送的提交
-                if ($info.HeadUnpushed -ne 0) { $reasons.Add('unpushed') }
-                if ($unpushedTotal -ne 0 -and $info.HeadUnpushed -eq 0) { $reasons.Add('branches-unpushed') }
+                # 每個本機分支都要和自己的 upstream 比較；-1 表示無法判斷，一律當成有未推送的提交
+                $headSt = @($branches | Where-Object { $_.Name -eq $w.Branch } | ForEach-Object { $_.Status })
+                $others = @($branches | Where-Object { $_.Name -ne $w.Branch })
+                if ($w.Detached) {
+                    $c = Invoke-PccGit -Repo $w.Path -Arguments @('rev-list', '--count', 'HEAD', '--not', '--branches', '--remotes') -TimeoutSeconds 30
+                    if ($c.Code -ne 0 -or [int]$c.Out -gt 0) { $reasons.Add('detached-unique') }
+                }
+                if ($headSt -contains 'unpushed' -or ($info.HeadUnpushed -ne 0 -and -not $w.Detached)) { $reasons.Add('unpushed') }
+                if (@($others | Where-Object Status -eq 'unpushed').Count -or ($unpushedTotal -ne 0 -and -not $reasons.Contains('unpushed'))) { $reasons.Add('branches-unpushed') }
+                if ($remoteNames.Count) {
+                    if (@($branches | Where-Object Status -eq 'no-upstream').Count) { $reasons.Add('no-upstream') }
+                    if (@($branches | Where-Object Status -eq 'upstream-gone').Count) { $reasons.Add('upstream-gone') }
+                    if (@($branches | Where-Object Status -eq 'remote-stale').Count -or $remoteStatus -ne 'recorded') { $reasons.Add('remote-stale') }
+                }
+                if ($refs.Count -gt 300) { $reasons.Add('branches-unchecked') }
                 if ($stashCount) { $reasons.Add('stash') }
                 if (@($wts | Where-Object { -not $_.Bare -and $_.Path -ne $mainPath }).Count) { $reasons.Add('linked-worktrees') }
-                if ($remoteNames.Count -and $fetchStatus -eq 'failed') { $reasons.Add('fetch-failed') }
-                if ($remoteNames.Count -and $fetchStatus -eq 'skipped') { $reasons.Add('fetch-skipped') }
             } else {
                 # 移除 worktree 不會刪除它的分支；只有 HEAD 不在分支上、又沒有其他地方有的提交才會遺失
                 if ($w.Detached) {
@@ -294,7 +314,7 @@ foreach ($g in $groups.Values) {
 
     $repos.Add([pscustomobject]@{
         Name = (Split-Path $mainPath -Leaf); MainPath = $mainPath; GitDir = $g.Common; IsSubmodule = $isSub
-        Remotes = $remotes.ToArray(); FetchStatus = $fetchStatus; LastFetch = $lastFetch; DefaultBranch = $default
+        Remotes = @($remotes); RemoteStatus = $remoteStatus; LastFetch = $lastFetch; DefaultBranch = $default
         UnpushedTotal = $unpushedTotal; StashCount = $stashCount; Branches = $branches.ToArray()
         Worktrees = $wtOut.ToArray()
     })
@@ -302,7 +322,7 @@ foreach ($g in $groups.Values) {
 
 foreach ($e in $errorRepos) {
     $repos.Add([pscustomobject]@{
-        Name = (Split-Path $e.Path -Leaf); MainPath = $e.Path; GitDir = ''; IsSubmodule = $false; Remotes = @(); FetchStatus = 'error'; LastFetch = ''; DefaultBranch = ''
+        Name = (Split-Path $e.Path -Leaf); MainPath = $e.Path; GitDir = ''; IsSubmodule = $false; Remotes = @(); RemoteStatus = 'error'; LastFetch = ''; DefaultBranch = ''
         UnpushedTotal = -1; StashCount = 0; Branches = @(); Error = $e.Detail
         Worktrees = @([pscustomobject]@{ Path = $e.Path; IsMain = $true; Exists = $true; Verdict = 'keep'; Tier = ''; Reasons = @($e.Error); ReasonText = @($reasonText[$e.Error]); Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0 })
     })
@@ -313,7 +333,9 @@ $sumOf = { param($list, $prop) $s = [int64]0; foreach ($x in $list) { $s += [int
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     gitFound = $true; gitVersion = $gitVersion
-    fetch = [ordered]@{ enabled = [bool]$Fetch; timeoutSeconds = $FetchTimeoutSeconds }
+    # 掃描不連網：推送狀態依本機的遠端追蹤分支（上次 fetch 或 push 的紀錄），可能不是最新
+    remoteData = [ordered]@{ network = $false; source = 'local remote-tracking refs'; maxAgeDays = $MaxRemoteAgeDays
+        note = (Msg "依上次 fetch 的紀錄判斷，可能不是最新。紀錄超過 $MaxRemoteAgeDays 天或沒有 upstream 的專案主資料夾一律保留；需要最新狀態請自己在專案裡執行 git fetch 後重新掃描。" "Based on the last fetch, which may be out of date. Main folders whose record is older than $MaxRemoteAgeDays days, or that have branches without an upstream, are always kept; for current status run git fetch yourself in the repository and scan again.") }
     recentDays = $RecentDays
     roots = @($rootInfo)
     durationSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
@@ -327,7 +349,7 @@ $result = [ordered]@{
         artifactBytes = (& $sumOf $allWt 'ArtifactBytes')
     }
     notes = @(
-        (Msg '「已推送」表示提交存在於任何一個遠端分支上；遠端已刪除的分支不算。' '"Pushed" means the commits exist on some remote branch; branches already deleted on the remote do not count.'),
+        (Msg '「已推送」表示分支的提交都在它的 upstream（本機的遠端追蹤分支）上；依上次 fetch 的紀錄，可能不是最新。掃描不會連網。' '"Pushed" means every commit of the branch is on its upstream (the local remote-tracking branch); this is based on the last fetch and may be out of date. The scan never goes online.'),
         (Msg '移除 worktree 不會刪除分支；刪除主資料夾則會連同所有分支、stash 一起刪除。' 'Removing a worktree keeps its branch; deleting the main folder deletes every branch and stash with it.'),
         (Msg '專案產物（node_modules、target 等）只在名稱、同層的專案檔與 .gitignore 三者都符合時才列出。' 'Project artifacts (node_modules, target and so on) are listed only when the name, the project file next to it and .gitignore all agree.')
     )
@@ -337,7 +359,13 @@ Save-PccJson $result (Join-Path $SessionDir 'git-projects.json')
 $verdictLabel = @{ keep = (Msg '保留' 'keep'); 'keep-artifacts-ok' = (Msg '保留（產物可清）' 'keep (artifacts ok)'); removable = (Msg '可移除' 'removable'); prune = (Msg '清除紀錄' 'prune record') }
 Msg "找到 $($repos.Count) 個 git 專案、$($allWt.Count) 個資料夾（含 worktree）。" "Found $($repos.Count) git repositories and $($allWt.Count) folders (including worktrees)."
 foreach ($r in $repos) {
-    $fs = switch ($r.FetchStatus) { 'ok' { Msg '已 fetch' 'fetched' } 'failed' { Msg 'fetch 失敗，用上次資料' 'fetch failed, using last fetch' } 'skipped' { Msg '未 fetch' 'not fetched' } 'no-remote' { Msg '沒有遠端' 'no remote' } default { $r.FetchStatus } }
+    $when = if ($r.LastFetch) { $r.LastFetch -replace 'T.*$', '' } else { Msg '時間不明' 'unknown time' }
+    $fs = switch ($r.RemoteStatus) {
+        'recorded' { Msg "依上次 fetch 的紀錄（$when），可能不是最新" "based on the last fetch ($when); may be out of date" }
+        'stale' { Msg "遠端紀錄太舊或時間不明（$when），請自己 git fetch 後重掃" "remote record too old or of unknown age ($when); run git fetch yourself and scan again" }
+        'none' { Msg '沒有遠端追蹤分支的紀錄，請自己 git fetch 後重掃' 'no remote-tracking record; run git fetch yourself and scan again' }
+        'no-remote' { Msg '沒有遠端' 'no remote' }
+        default { $r.RemoteStatus } }
     "{0}  [{1}]" -f $r.MainPath, $fs
     foreach ($w in $r.Worktrees) {
         $tag = if ($w.IsMain) { Msg '主資料夾' 'main' } else { 'worktree' }

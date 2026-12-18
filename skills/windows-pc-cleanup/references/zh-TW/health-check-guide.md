@@ -35,3 +35,21 @@
 
 - 依嚴重度排序，每一項都說明「看到什麼、可能原因、建議做法、需不需要使用者動手」。
 - 涉及結束程序、更新驅動、換硬體的建議，只建議、不執行。
+
+## 記憶體分析（`scan-memory.ps1`）
+
+| 項目 | 怎麼看 | 門檻 | 常見誤判 |
+|---|---|---|---|
+| 已認可（commit） | `memory.json` 的 `system.commitPercent`（來自 `GetPerformanceInfo`） | ≥ 80% 注意、≥ 90% 嚴重 | 已認可是程式「預訂」的記憶體，不是實體記憶體用量；分頁檔還有餘裕時，數字高還不算有問題 |
+| 可用記憶體 | `system.ramAvailableBytes`、`standbyBytes` | 只有在已認可低於 80% 時列為資訊 | Windows 會把空閒記憶體當 Standby 快取，需要時立刻還回來；只是「可用」少不代表有問題 |
+| 各應用程式用量 | `apps`（子程序歸到最上層的非 shell 程序，往上遇到 explorer、services 等系統程序就停）、`appInstances`、`byName` | Private Bytes ≥ max(2 GB, 實體記憶體 8%) 的應用程式列出結論（最多 5 個） | 瀏覽器與 Electron 程式（Claude Desktop、VS Code、Slack）本來就是多程序，要看總量不是程序數。`Service` 代表 Session 0 的 Windows 服務（例如 `vmcompute.exe` 服務 WSL／Docker／沙箱、`MsMpEng.exe` 是防毒）：不要結束它們，要找出背後是哪個功能 |
+| Private Bytes 與 Working Set | `PrivateBytes`、`WorkingSetBytes` | — | Private Bytes 是只有該程序能用、計入已認可的記憶體；Working Set 是目前在實體記憶體裡的部分，含共用 DLL 頁面，所以加總會重複計算；記憶體被換出或壓縮時 Working Set 可能比 Private Bytes 小。找元兇要依 Private Bytes 排序 |
+| 殘留程序 | `orphans`：父程序已結束的 bash、conhost、node、python、cargo 等，附啟動時間與依命令列推測的 `LikelyTool` | ≥ 10 個或 ≥ 1 GB 列為注意 | 有些是刻意脫離父程序在背景執行的（背景伺服器、`Start-Process`）。`LikelyTool` 是從命令列與路徑文字推測的 |
+| 持續成長 | `growing`：三次取樣 Private Bytes（≥ 32 MB）或 Handle（≥ 300）都在增加 | ≥ 200 MB/分 或 ≥ 2000 個 Handle 列為注意 | 載入、編譯、建索引、虛擬機填快取都會成長一陣子；下結論前用較長的 `-SampleSeconds` 再跑一次 |
+| 核心集區 | `pagedPoolBytes`、`nonPagedPoolBytes` | 非分頁 ≥ max(1 GB, 實體 4%) 資訊、≥ max(3 GB, 10%) 注意；分頁 ≥ max(3 GB, 10%) 資訊、≥ max(6 GB, 20%) 注意（推論：經驗門檻，不是微軟公布的數字） | Hyper-V／WSL、VPN、大量網路流量都會讓集區變大；重新開機後仍持續成長才比較像驅動程式洩漏 |
+| WSL | `wsl.wslVmBytes`（`vmmemWSL`）、`wsl.wslconfig.memory` | ≥ max(2 GB, 實體 10%) 列出結論 | 沒有設定 `memory=` 時 WSL 2 最多可用實體記憶體的 50%（[Microsoft Learn](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)）。`wsl --shutdown` 會關閉所有發行版與虛擬機，Docker 容器與裡面正在跑的程式都會結束 |
+| 分頁檔 | `pageFiles`（配置、使用中、尖峰、是否系統管理、所在磁碟剩餘空間） | 沒有分頁檔，或已認可 ≥ 80% 時系統管理的分頁檔所在磁碟剩不到 10 GB，列為注意 | 分頁檔在別的磁碟沒有問題：已認可上限＝實體記憶體＋所有分頁檔，與位置無關。要注意的是那顆磁碟的空間（滿了系統管理的分頁檔就長不大）、速度，以及不能是可移除的磁碟 |
+| 未歸屬的已認可量 | `unattributedCommitBytes`＝已認可 − 所有程序 Private Bytes 合計 | ≥ max(8 GB, 已認可 25%) 列為資訊 | 差額來自核心集區、以分頁檔為後盾的共用記憶體區段（瀏覽器、GPU 驅動、虛擬機）以及讀不到數字的受保護程序 |
+
+- 所有建議都只是建議。結束任何程序前，先確認是誰的、是否有人在用（AI agent session、建置／測試工具如 cargo、python、node、開發伺服器、編輯器）。預估可釋放量是估計值（等於要關閉的程式的 Private Bytes，不含 Windows 服務）。
+- Standby／Modified 來自 `Win32_PerfRawData_PerfOS_Memory`，第一次查詢可能要數十秒；超過 `-CounterTimeoutSeconds`（預設 20 秒）會標示無法取得，不會讓腳本失敗。

@@ -140,6 +140,44 @@ if ($health) {
     }
 } else { A ('<p class="note">{0}</p>' -f (Msg '這個工作階段沒有執行健康檢查（health-check.ps1）。' 'No health check (health-check.ps1) was run in this session.')) }
 
+# ---- 記憶體分析（scan-memory.ps1） ----
+$memory = Read-PccJson (Join-Path $SessionDir 'memory.json')
+if ($memory) {
+    $ms = $memory.system
+    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg '記憶體分析（只讀取，沒有結束任何程序）' 'Memory analysis (read-only, no process was ended)'), (Enc (Msg "分析時間 $($memory.collectedAt)，耗時 $($memory.seconds) 秒；洩漏取樣 $($memory.sampleSeconds) 秒。結束任何程序前，先確認是誰的、是否有人在用（AI agent session、開發伺服器、編輯器）。預估可釋放量是估計值。" "Analyzed at $($memory.collectedAt) in $($memory.seconds) s; leak sampling $($memory.sampleSeconds) s. Before ending any process, confirm whose it is and whether anyone is using it (AI agent sessions, dev servers, editors). Freeable amounts are estimates.")))
+    A '<div class="grid">'
+    A ("<div class=""card""><div class=""k"">{0}</div><div class=""v"">{1}%</div><div class=""s"">{2} / {3}</div></div>" -f (Msg '已認可（commit）' 'Committed'), (Enc $ms.commitPercent), (Enc (Sz $ms.commitUsedBytes)), (Enc (Sz $ms.commitLimitBytes)))
+    A ("<div class=""card""><div class=""k"">{0}</div><div class=""v"">{1}</div><div class=""s"">{2} {3}</div></div>" -f (Msg '可用實體記憶體' 'Available physical memory'), (Enc (Sz $ms.ramAvailableBytes)), (Msg '總共' 'Total'), (Enc (Sz $ms.ramTotalBytes)))
+    A ("<div class=""card""><div class=""k"">{0}</div><div class=""v"">{1}</div><div class=""s"">{2} {3}$bar{4} {5}</div></div>" -f (Msg '核心集區' 'Kernel pools'), (Enc (Sz ([double]$ms.pagedPoolBytes + [double]$ms.nonPagedPoolBytes))), (Msg '分頁' 'Paged'), (Enc (Sz $ms.pagedPoolBytes)), (Msg '非分頁' 'Non-paged'), (Enc (Sz $ms.nonPagedPoolBytes)))
+    A ("<div class=""card""><div class=""k"">Standby / Modified</div><div class=""v"">{0}</div><div class=""s"">{1}</div></div>" -f $(if ($ms.listsStatus -eq 'ok') { Enc (Sz $ms.standbyBytes) } else { '—' }), $(if ($ms.listsStatus -eq 'ok') { Enc ('Modified ' + (Sz $ms.modifiedBytes)) } else { Enc (Msg '無法取得' 'Unavailable') }))
+    foreach ($pf in @($memory.pageFiles)) { A ("<div class=""card""><div class=""k"">{0}</div><div class=""v"">{1}</div><div class=""s"">{2} {3}$bar{4} {5}</div></div>" -f (Enc (Msg "分頁檔 $($pf.Path)" "Page file $($pf.Path)")), (Enc (Sz $pf.AllocatedBytes)), (Msg '使用中' 'In use'), (Enc (Sz $pf.CurrentUsageBytes)), (Msg '尖峰' 'Peak'), (Enc (Sz $pf.PeakUsageBytes))) }
+    A '</div>'
+    # 有健康檢查時，記憶體結論已列在上面的發現中；沒有時在這裡列出完整結論
+    if (-not $health) {
+        foreach ($f in @($memory.findings)) {
+            $parts = @(); foreach ($x in @(@((Msg '是誰：' 'Who: '), $f.Who), @((Msg '原因：' 'Why: '), $f.Why), @((Msg '建議：' 'Advice: '), $f.Advice), @((Msg '需要你：' 'Your part: '), $f.UserAction), @((Msg '注意：' 'Caution: '), $f.Caution))) { if ($x[1]) { $parts += "<div class=""d"">$(Enc $x[0])$(Enc $x[1])</div>" } }
+            A ("<div class=""finding {0}""><div class=""t""><span class=""chip c-{0}"">{1}</span> {2}</div>{3}</div>" -f (Enc $f.Severity), (Enc $sevLabel[$f.Severity]), (Enc $f.Title), ($parts -join ''))
+        }
+    }
+    A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>Private</th><th>Working Set</th><th>Handles</th><th>{2}</th></tr></thead><tbody>' -f (Msg '應用程式（子程序歸到根應用）' 'Application (child processes grouped under the root app)'), (Msg '程序數' 'Processes'), (Msg '組成' 'Made up of'))
+    foreach ($a in (@($memory.apps) | Where-Object { -not $_.System } | Select-Object -First 12)) {
+        $tags = @(); if ($a.Agent) { $tags += 'AI agent' }; if ($a.DevServer) { $tags += (Msg '開發工具' 'dev tool') }; if ($a.Service) { $tags += (Msg 'Windows 服務' 'Windows service') }
+        $bd = (@($a.Breakdown) | Select-Object -First 4 | ForEach-Object { "$($_.Name) x$($_.Count) $(Sz $_.PrivateBytes)" }) -join (Msg '、' ', ')
+        A ("<tr><td>{0}{1}</td><td class=""num"">{2}</td><td class=""num"">{3}</td><td class=""num"">{4}</td><td class=""num"">{5}</td><td>{6}</td></tr>" -f (Enc $a.Label), $(if ($tags.Count) { ' <span class="chip">' + (Enc ($tags -join ' / ')) + '</span>' } else { '' }), (Enc $a.Processes), (Enc (Sz $a.PrivateBytes)), (Enc (Sz $a.WorkingSetBytes)), (Enc $a.Handles), (Enc $bd))
+    }
+    A '</tbody></table></div>'
+    if (@($memory.orphans).Count) {
+        A ('<h3>{0}</h3><div class="tbl"><table><thead><tr><th>{1}</th><th>PID</th><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg "父程序已結束的程序（共 $($memory.orphanCount) 個，列前 15 個）" "Processes whose parent exited ($($memory.orphanCount) total, top 15)"), (Msg '程式' 'Program'), (Msg '啟動時間' 'Started'), (Msg '可能來源' 'Likely source'), (Msg '含子程序' 'With children'), (Msg '命令列' 'Command line'))
+        foreach ($o in (@($memory.orphans) | Select-Object -First 15)) { A ("<tr><td>{0}</td><td class=""num"">{1}</td><td>{2}</td><td>{3}</td><td class=""num"">{4}</td><td><code>{5}</code></td></tr>" -f (Enc $o.Name), (Enc $o.Pid), (Enc $o.Start), (Enc $(if ($o.LikelyTool) { $o.LikelyTool } else { Msg '不明' 'unknown' })), (Enc (Sz $o.SubtreePrivateBytes)), (Enc $o.Command)) }
+        A '</tbody></table></div>'
+    }
+    if (@($memory.growing).Count) {
+        A ('<h3>{0}</h3><div class="tbl"><table><thead><tr><th>{1}</th><th>PID</th><th>Private</th><th>MB/{2}</th><th>Handles/{2}</th></tr></thead><tbody>' -f (Msg "取樣 $($memory.sampleSeconds) 秒內持續成長的程序（可能是洩漏，也可能正在工作）" "Processes that kept growing over $($memory.sampleSeconds) s (possible leak, or just busy)"), (Msg '程式' 'Program'), (Msg '分' 'min'))
+        foreach ($g in @($memory.growing) | Select-Object -First 10) { A ("<tr><td>{0}</td><td class=""num"">{1}</td><td class=""num"">{2}</td><td class=""num"">{3}</td><td class=""num"">{4}</td></tr>" -f (Enc "$($g.Name)$(if ($g.App) { " ($($g.App))" })"), (Enc $g.Pid), (Enc (Sz $g.PrivateBytes)), (Enc $g.PrivateMBPerMin), (Enc $g.HandlesPerMin)) }
+        A '</tbody></table></div>'
+    }
+}
+
 # ---- 檔案整理 ----
 $orgLogs = @(Get-ChildItem -LiteralPath $SessionDir -Filter 'organize-log-*.csv' -ErrorAction SilentlyContinue)
 if ($orgLogs.Count) {

@@ -45,8 +45,31 @@ try {
 $areaMem = Msg '記憶體' 'Memory'
 $memUsedPct = [math]::Round((1 - ($os.FreePhysicalMemory * 1KB) / $cs.TotalPhysicalMemory) * 100, 1)
 $commitPct = [math]::Round((($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / $os.TotalVirtualMemorySize) * 100, 1)
-if ($commitPct -ge 90) { Add-Finding 'critical' $areaMem (Msg "已認可記憶體 $commitPct%，接近上限" "Committed memory at $commitPct%, near the limit") (Msg "實體記憶體使用 $memUsedPct%。" "Physical memory in use: $memUsedPct%.") (Msg '關閉不用的瀏覽器分頁與程式，必要時重新開機。' 'Close unused browser tabs and apps; restart if needed.') }
-elseif ($memUsedPct -ge 85) { Add-Finding 'warn' $areaMem (Msg "記憶體使用率 $memUsedPct%" "Memory usage $memUsedPct%") (Msg "已認可 $commitPct%。" "Committed: $commitPct%.") (Msg '關閉不用的瀏覽器分頁與程式；Chrome 可開啟「記憶體節省」。' 'Close unused browser tabs and apps; consider Chrome Memory Saver.') }
+# 記憶體元兇分析：30 分鐘內、同語言跑過 scan-memory 就沿用 memory.json；否則用不取樣的快速模式（幾秒，不做洩漏偵測）補跑一次
+$memFindings = @()
+try {
+    $memJson = Join-Path $SessionDir 'memory.json'
+    $mem = Read-PccJson $memJson
+    $fresh = $mem -and $mem.collectedAt -and ([datetime]$mem.collectedAt) -gt (Get-Date).AddMinutes(-30) -and $mem.lang -eq $script:PccLang
+    if (-not $fresh) {
+        & "$PSScriptRoot\scan-memory.ps1" -SessionDir $SessionDir -SampleSeconds 0 -CounterTimeoutSeconds 5 -Lang $script:PccLang | Out-Null
+        $mem = Read-PccJson $memJson
+    }
+    if (-not $mem) { throw (Msg '沒有產生 memory.json' 'memory.json was not produced') }
+    $memFindings = @($mem.findings | Where-Object { $_ -and $_.Title })
+    foreach ($f in $memFindings) {
+        $adv = (@($f.Advice, $f.UserAction, $f.Caution) | Where-Object { $_ }) -join ' '
+        Add-Finding $f.Severity $areaMem $f.Title ((@($f.Who, $f.Why) | Where-Object { $_ }) -join (Msg '。' '. ')) $adv
+    }
+} catch { Add-Finding 'info' $areaMem (Msg '記憶體元兇分析失敗' 'Memory analysis failed') $_.Exception.Message (Msg '可以單獨執行 scan-memory.ps1 查看。' 'Run scan-memory.ps1 on its own to check.') }
+# 元兇分析有「已認可」結論時，它已涵蓋下面兩條通用判斷；有「可用記憶體少」結論時，它已說明實體記憶體使用率高的情況。
+# 其餘情況（例如沿用的舊 memory.json 沒有 commit 結論，但現在 commit 已經很高）照原本的判斷列出。
+# 沿用的舊檔若只有 warn 等級的 commit 結論、但現在已 ≥ 90%，仍列出通用的 critical
+$memHasCommit = [bool]($memFindings | Where-Object { $_.Kind -eq 'commit' -and ($commitPct -lt 90 -or $_.Severity -eq 'critical') })
+$memHasAvail = [bool]($memFindings | Where-Object Kind -eq 'available')
+if ($memHasCommit) { }
+elseif ($commitPct -ge 90) { Add-Finding 'critical' $areaMem (Msg "已認可記憶體 $commitPct%，接近上限" "Committed memory at $commitPct%, near the limit") (Msg "實體記憶體使用 $memUsedPct%。" "Physical memory in use: $memUsedPct%.") (Msg '關閉不用的瀏覽器分頁與程式，必要時重新開機。' 'Close unused browser tabs and apps; restart if needed.') }
+elseif ($memUsedPct -ge 85 -and -not $memHasAvail) { Add-Finding 'warn' $areaMem (Msg "記憶體使用率 $memUsedPct%" "Memory usage $memUsedPct%") (Msg "已認可 $commitPct%。" "Committed: $commitPct%.") (Msg '關閉不用的瀏覽器分頁與程式；Chrome 可開啟「記憶體節省」。' 'Close unused browser tabs and apps; consider Chrome Memory Saver.') }
 
 # ---- 殘留的開發伺服器／重複程序 ----
 $all = @(Get-CimInstance Win32_Process)
@@ -258,6 +281,7 @@ $result = [ordered]@{
     uptimeHours = $uptimeH
     cpu = $cpu
     memory = [ordered]@{ usedPercent = $memUsedPct; commitPercent = $commitPct }
+    memoryAnalysisFindings = $memFindings.Count  # 詳細資料在 memory.json（scan-memory.ps1）
     duplicateProcesses = $dup
     oldConsoleHosts = $oldConsoles
     disks = $disks

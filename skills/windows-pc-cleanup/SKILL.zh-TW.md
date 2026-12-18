@@ -65,6 +65,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
 | `scan-installed-apps.ps1` | 已安裝程式（Uninstall 登錄機碼：HKLM 64／32 位元與 HKCU）：發行者、版本、安裝日期、估計與實測大小、位置、有沒有 `UninstallString`、最後使用的線索 | 只列出，不解除安裝。約 2～4 分鐘（主要花在量測安裝資料夾大小；加 `-SkipFolderSize` 不到 1 分鐘） |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
+| `scan-memory.ps1` | 記憶體元兇：已認可（commit）／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區；依應用程式彙總（子程序歸到根應用）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序、WSL 用量與 `.wslconfig` | 預設取樣 30 秒（`-SampleSeconds 0` 不取樣）。使用者說「記憶體不夠」「電腦很卡」時優先跑。只讀取，結果寫進 `memory.json` |
 
 掃描期間不要對使用者說「可以清 X GB」，等全部結果出來、去掉重複計算後再說。
 
@@ -112,6 +113,8 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 2. 使用者要求「看工作管理員」時，可以用 computer use 打開工作管理員並截圖。**注意：** 系統管理員帳號下的工作管理員是以提高的權限執行，Windows 的 UIPI 會擋掉 computer use 的點擊與按鍵，所以只能看到預設畫面。這時改用效能計數器（`health-check.ps1` 已內建）補足，並告訴使用者原因。不要嘗試繞過。
 3. CPU 很高但工作管理員前幾名都很低時，代表負載被大量小程序分攤。看 `health.json` 的 `cpu.topProcesses`（依程式名稱合併）和 `duplicateProcesses`（同一個指令重複啟動 4 次以上）。
 4. 解讀規則與常見誤判見 [references/zh-TW/health-check-guide.md](references/zh-TW/health-check-guide.md)。
+5. 記憶體問題（已認可快滿、可用記憶體很少、電腦卡）跑 `scan-memory.ps1`。`health-check.ps1` 會沿用 30 分鐘內的 `memory.json`，沒有時會用不取樣的快速模式補跑一次（不含洩漏偵測）。依 `findings` 的順序向使用者說明「是誰、佔多少、為什麼是問題、建議做法、需要使用者做什麼」，預估可釋放量要標明是估計值。
+6. **結束任何程序之前**（包括孤兒程序、殘留的 bash／node／python）：先確認是誰的、是否有人在用。AI agent session（Claude、Codex、Gemini 等）、開發伺服器、編輯器可能是使用者或其他 agent 正在用的，`scan-memory.ps1` 會在結論中標註「可能有人在使用」。只把命令列、啟動時間、可能來源列給使用者，由使用者決定並自己結束；不要替使用者結束程序，也不要執行 `wsl --shutdown` 或修改 `.wslconfig`、分頁檔設定。
 
 ### 6. HTML 總整報告
 

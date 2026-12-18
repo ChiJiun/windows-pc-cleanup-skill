@@ -144,7 +144,7 @@ tool_timeout_sec = 900
 - 支援協定版本 2025-11-25、2025-06-18、2025-03-26、2024-11-05（initialize 交握）。要求不支援的版本時回應最新版本。`initialize` 之前除了 `ping` 以外的要求都會以 `-32600` 拒絕。新式用戶端送 `server/discover` 探測時，不論是否已 `initialize` 都會收到 `-32601`（method not found），依規格它會改用 `initialize`。request 的 `id` 必須是字串或數字，`null` 會以 `-32600` 拒絕。
 - 工具清單和桌面版共用，新增的工具會自動出現。會改動電腦的工具（有 `apply` 參數）標成 `readOnlyHint: false, destructiveHint: true`；其他工具標成 `readOnlyHint: true`（只讀取，或只寫入本程式自己的工作階段資料夾）。
 - 工具在背景執行；執行期間仍會回應 `ping` 與處理 `notifications/cancelled`。被取消的呼叫不會收到回應，但已經開始的 PowerShell 步驟會執行完畢。
-- 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
+- 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps`、`scan_dev_artifacts` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
 - 結果中的 `[data]` 超過 20,000 字元會截斷並加上 `[data truncated ...]` 說明；完整結果留在工作階段資料夾。
 - stdout 只會輸出以換行分隔的 JSON-RPC 訊息。
 

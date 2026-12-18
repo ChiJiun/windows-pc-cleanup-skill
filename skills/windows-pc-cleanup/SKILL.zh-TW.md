@@ -100,7 +100,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 - **`InUse = true` 的項目不能動**：正在執行的 Claude Code／Codex session、有代理或編輯器正在裡面工作的資料夾、正在建置的專案。只回報，即使看起來已經沒用也不要碰（最高原則第 6 條）。「使用中」是從程序的工作目錄、命令列與最近寫入時間推測的，動手前要再確認一次。
 - 每一項都要問使用者，不要整類一次同意。和使用者逐條確認 `CheckBefore`（例如分支合併了沒、scratchpad 或 `outputs` 裡還有沒有要留的東西）。
-- 這些項目都不能用 `clear-folder.ps1`／`clean-old-files.ps1` 處理，桌面版也不會自動清理。有工具自己的指令就用指令：`cargo clean`、`gradlew --stop`。git 專案與 worktree 是否已推送、合併不在這裡判斷：有 `scan-git-projects.ps1` 時用它的結果與對應的腳本，沒有時自己用 `git status`、`git log` 唯讀確認。`Extra.containsGitRepos` 不是空的 Claude session 或 Codex 任務，在裡面每個專案都確認已推送、沒有要保留的東西之前，不能整個刪除。`node_modules` 只有在有 lockfile 時才刪（之後用 `npm ci`／`pnpm install`／`yarn install` 重建）；刪 venv 前建議先 `pip freeze > requirements.txt`。
+- 這些項目都不能用 `clear-folder.ps1`／`clean-old-files.ps1` 處理，桌面版也不會自動清理。有工具自己的指令就用指令：`cargo clean`、`gradlew --stop`。git 專案與 worktree 是否已推送、合併不在這裡判斷：有 `scan-git-projects.ps1` 時用它的結果與對應的腳本，沒有時自己用 `git status`、`git log` 唯讀確認。`Extra.containsGitRepos` 不是空的 Claude session 或 Codex 任務，在裡面每個專案都確認已推送、沒有要保留的東西之前，不能整個刪除；裡面的 worktree 先用 `git worktree remove` 移除（未提交的變更會遺失）。`Extra.unreadableDirs` 大於 0 時，要告訴使用者不能確定裡面沒有 git 專案。`node_modules` 只有在有 lockfile 時才刪（之後用 `npm ci`／`pnpm install`／`yarn install` 重建）；刪 venv 前建議先 `pip freeze > requirements.txt`。
 - Claude Code 暫存：只刪已結束的單一 session 資料夾（`Temp\claude\<專案>\<session id>`），不要刪整個 `Temp\claude`。Codex 任務：先確認 `outputs` 裡要用的成果已經搬走。
 - 大型映像：除非送資源回收筒（數 GB 的映像通常放不進去），否則就是永久刪除使用者資料，要另外確認並說明無法還原。列出的大小是實際佔用（`Extra.allocatedBytes`）；稀疏映像實際能釋放的比名目大小少。
 - 清完 Rust `target` 後，建議設定共用的 `CARGO_TARGET_DIR`（例如使用者環境變數指向同一個資料夾），worktree 與實驗專案就不會各自產生數 GB 的 `target`。也要說明代價：所有專案共用同一個建置鎖，在任一專案執行 `cargo clean` 會清掉全部。

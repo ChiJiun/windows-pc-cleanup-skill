@@ -439,6 +439,23 @@ try {
     # Codex 任務裡有 git 專案（只有本機的提交）：不能建議整個刪除
     $cRepo = Join-Path $codex '2026-01-01\task-a\repo'; New-Item -ItemType Directory -Path (Join-Path $cRepo '.git'), (Join-Path $cRepo 'node_modules\pkg\.git') -Force | Out-Null
     'ref: refs/heads/main' | Set-Content (Join-Path $cRepo '.git\HEAD'); '{}' | Set-Content (Join-Path $cRepo 'package.json'); 'x' | Set-Content (Join-Path $cRepo 'node_modules\m.js')
+    # 同一個任務裡另有 bare repo（HEAD + objects + refs）、worktree（.git 是檔案）、.git 是 junction 的專案，以及 10 MB 的小稀疏檔
+    $taskA = Join-Path $codex '2026-01-01\task-a'
+    New-Item -ItemType Directory -Path (Join-Path $taskA 'mirror.git\objects'), (Join-Path $taskA 'mirror.git\refs'), (Join-Path $taskA 'wt'), (Join-Path $taskA 'linked') | Out-Null
+    'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'mirror.git\HEAD'); "[core]`n	bare = true" | Set-Content (Join-Path $taskA 'mirror.git\config')
+    # 給其他位置用的 git 資料夾（config 沒有 bare = true，例如 Claude Code 的內部快照）不算使用者的專案
+    New-Item -ItemType Directory -Path (Join-Path $taskA 'snap\objects'), (Join-Path $taskA 'snap\refs') | Out-Null; 'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'snap\HEAD'); "[core]`n	bare = false" | Set-Content (Join-Path $taskA 'snap\config')
+    "gitdir: $cRepo\.git\worktrees\wt" | Set-Content (Join-Path $taskA 'wt\.git')
+    New-Item -ItemType Junction -Path (Join-Path $taskA 'linked\.git') -Target (Join-Path $cRepo '.git') | Out-Null
+    $smallSparse = Join-Path $taskA 'work\small.bin'; $fs = [IO.File]::Create($smallSparse); $fs.Close(); & fsutil sparse setflag $smallSparse | Out-Null; $fs = [IO.File]::OpenWrite($smallSparse); $fs.SetLength(10MB); $fs.Close()
+    # 讀不到的資料夾（拒絕目前使用者讀取，測試結束前還原）：不能確定裡面沒有 git 專案
+    $taskB = Join-Path $codex '2026-01-01\task-b'; $locked = Join-Path $taskB 'locked'; New-Item -ItemType Directory -Path $locked | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $taskB 'out.bin'), (New-Object byte[] (2MB)))
+    $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $locked /deny "*${mySid}:(OI)(CI)(RX)" | Out-Null
+    # Rust 專案 target 裡的稀疏映像：建置產物的大小也要用實際佔用
+    $rsImg = Join-Path $rs 'target\x86\disk.img'; New-Item -ItemType Directory -Path (Split-Path $rsImg) | Out-Null
+    $fs = [IO.File]::Create($rsImg); $fs.Close(); & fsutil sparse setflag $rsImg | Out-Null; $fs = [IO.File]::OpenWrite($rsImg); $fs.SetLength(200MB); $fs.Close()
     # git 專案與 worktree 裡的產物交給 scan-git-projects.ps1：用假的 .git 資料夾與 worktree 的 .git 檔模擬（不需要 git）
     $fakeRepo = Join-Path $dev 'code\repo'; $wtOpen = Join-Path $fakeRepo '.claude\worktrees\wt-open'
     New-Item -ItemType Directory -Path (Join-Path $fakeRepo '.git'), (Join-Path $fakeRepo 'node_modules'), (Join-Path $wtOpen 'target') | Out-Null
@@ -454,7 +471,7 @@ try {
     try {
         $devOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-RecentHours', '24', '-ClaudeTempDir', $ctemp, '-ClaudeProjectsDir', (Split-Path $cproj), '-CodexDirs', $codex, '-SkipAppCaches')
         $devCode = $LASTEXITCODE
-    } finally { try { Stop-Process -Id $holder.Id -ErrorAction SilentlyContinue } catch { } }
+    } finally { try { Stop-Process -Id $holder.Id -ErrorAction SilentlyContinue } catch { }; & icacls $locked /remove:d "*$mySid" | Out-Null }
     $after = & $snap
     $da = Read-PccJson (Join-Path $devSession 'dev-artifacts.json')
     Assert ($devCode -eq 0 -and $null -ne $da) "scan-dev-artifacts 正常結束並產生 dev-artifacts.json（結束代碼 $devCode）"
@@ -490,8 +507,13 @@ try {
     Assert (-not (& $get (Join-Path $nodeHome 'node_modules')) -and -not (& $get (Join-Path $electronApp 'node_modules'))) '旁邊沒有 package.json、或在 resources\app 裡的 node_modules 不列出'
     # AI 工作區的大小用實際佔用：裡面的稀疏映像不能用名目大小算
     Assert ($cs -and [int64]$cs.Bytes -lt 50MB -and [int64]$cs.Extra.sparseSavedBytes -ge 200MB) "Claude session 大小是實際佔用，不含稀疏映像的名目大小（$($cs.Bytes)）"
-    Assert ($ct2 -and [int64]$ct2.Bytes -lt 50MB -and [int64]$ct2.Extra.sparseSavedBytes -ge 250MB) "Codex 任務大小是實際佔用，不含稀疏映像的名目大小（$($ct2.Bytes)）"
-    Assert ($ct2 -and [int]$ct2.Extra.containsGitRepos.count -eq 1 -and @($ct2.Extra.containsGitRepos.paths) -contains 'repo') 'Codex 任務裡的 git 專案記在 Extra.containsGitRepos（node_modules 裡套件自帶的 .git 不算）'
+    Assert ($ct2 -and [int64]$ct2.Bytes -lt 50MB -and [int64]$ct2.Extra.sparseSavedBytes -ge 305MB) "Codex 任務大小是實際佔用，不含稀疏映像的名目大小（$($ct2.Bytes)）"
+    $cg = $ct2.Extra.containsGitRepos
+    Assert ($ct2 -and [int]$cg.count -eq 4 -and @($cg.paths) -contains 'repo' -and [int]$cg.bareCount -eq 1 -and [int]$cg.worktreeCount -eq 1 -and [int]$cg.linkCount -eq 1) "Codex 任務裡的 git 專案記在 Extra.containsGitRepos：一般、bare、worktree、.git 是 junction 各 1 個，node_modules 裡套件自帶的 .git、沒有 bare = true 的 git 資料夾不算（$(@($cg.repos | ForEach-Object { "$($_.kind):$($_.path)" }) -join ', ')）"
+    Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git worktree remove') 'worktree 的提醒是先用 git worktree remove'
+    $tb = & $get $taskB
+    Assert ($tb -and [int]$tb.Extra.unreadableDirs -ge 1 -and (@($tb.CheckBefore) -join ' ') -match '讀不到') "工作區有讀不到的資料夾時記在 Extra.unreadableDirs 並加警示（$($tb.Extra.unreadableDirs)）"
+    Assert ($t1 -and [int64]$t1.Extra.sparseSavedBytes -ge 200MB) 'Rust target 裡的稀疏映像用實際佔用計算'
     Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git' -and $ct2.Method -match '不要直接刪除整個資料夾') '有 git 專案的工作區要先確認推送，且不建議整個刪除'
     Assert ($cs -and [int]$cs.Extra.containsGitRepos.count -eq 0 -and $cs.Method -notmatch '不要直接刪除整個資料夾') '沒有 git 專案的 session 照常建議刪除 session 資料夾'
     # 巢狀項目不重複相加：Codex 任務已包含裡面的映像
@@ -505,6 +527,16 @@ try {
     Assert ($devOutEn -match 'total' -and $devOutEn -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
     $daEn = Read-PccJson (Join-Path $devEnSession 'dev-artifacts.json')
     Assert (@($daEn.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') -and $_.Kind -eq 'rust-target' }).Count -eq 1) '加 -IncludeGitRepos 時列出 worktree 裡的 Rust target'
+    # 文字輸出預算：很多長路徑的項目時，中英文都不超過約 5000 字，並提示其餘的在 JSON
+    $budgetRoot = Join-Path $dev 'budget'; $budgetCodex = Join-Path $dev 'budget-codex'; $longName = 'a-very-long-project-folder-name-for-output-budget-testing-' * 2
+    foreach ($bi in 1..14) {
+        $bp = Join-Path $budgetRoot "$longName$bi"; New-Item -ItemType Directory -Path (Join-Path $bp 'node_modules') -Force | Out-Null; '{}' | Set-Content (Join-Path $bp 'package.json'); 'x' | Set-Content (Join-Path $bp 'node_modules\i.js')
+        $bt = Join-Path $budgetCodex "2026-01-01\$longName$bi"; New-Item -ItemType Directory -Path (Join-Path $bt '.git') -Force | Out-Null
+    }
+    foreach ($bl in 'zh-TW', 'en') {
+        $bOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', (Join-Path $work "dev-session-budget-$bl"), '-Roots', $budgetRoot, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', $budgetCodex, '-SkipAppCaches', '-Lang', $bl)
+        Assert ($bOut.Length -le 5000 -and $bOut -match 'dev-artifacts\.json' -and $bOut -match '(未顯示|not shown)') "長路徑很多時文字輸出仍在預算內（$bl：$($bOut.Length) 字）"
+    }
     # 旁邊有 scan-git-projects.ps1 時（複製到測試資料夾模擬），git 專案裡的產物交給它，只計數
     $altScripts = Join-Path $work 'alt-scripts'; New-Item -ItemType Directory -Path $altScripts | Out-Null
     Copy-Item -LiteralPath (Join-Path $scripts 'scan-dev-artifacts.ps1'), (Join-Path $scripts 'common.ps1') -Destination $altScripts

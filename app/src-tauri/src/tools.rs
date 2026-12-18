@@ -67,6 +67,12 @@ fn obj(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
+/// scan_dev_artifacts 是否要自己列出 git 專案裡的建置產物。
+/// 桌面版不靠解開的腳本資料夾裡有沒有 scan-git-projects.ps1 判斷（舊檔可能殘留），而是看有沒有註冊 scan_git_projects 工具。
+fn dev_artifacts_include_git_repos() -> bool {
+    !specs().iter().any(|s| s.name == "scan_git_projects")
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     let apply = json!({ "type": "boolean", "description": "false (default) = dry run only. true = actually run it; the user must approve a Windows confirmation dialog first." });
     vec![
@@ -528,6 +534,9 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
             if let Some(h) = arg_i(args, "recentHours") {
                 a.push(PsArg::Int("RecentHours", h.clamp(1, 24 * 365)));
             }
+            if dev_artifacts_include_git_repos() {
+                a.push(PsArg::Switch("IncludeGitRepos"));
+            }
             Ok(finish(scripts::run(&root, "scan-dev-artifacts.ps1", &a)?, read_json(&session.join("dev-artifacts.json"))))
         }
         "scan_startup" => Ok(finish(scripts::run(&root, "scan-startup.ps1", &[sd(), lang_arg()])?, read_json(&session.join("startup.json")))),
@@ -907,6 +916,8 @@ mod tests {
     fn dev_artifacts_are_never_auto_cleanable() {
         let names: Vec<&str> = specs().iter().map(|s| s.name).collect();
         assert!(names.contains(&"scan_dev_artifacts"));
+        // 沒有註冊 scan_git_projects 時，git 專案裡的產物由 scan_dev_artifacts 自己列出（傳 -IncludeGitRepos）
+        assert_eq!(dev_artifacts_include_git_repos(), !names.contains(&"scan_git_projects"));
         // dev-artifacts.json 裡的項目不在 cleanup-targets.json，clear_folder／clean_old_files 一律拒絕
         let base = std::env::temp_dir().join(format!("pcc-dev-{}", std::process::id()));
         let target = base.join("proj").join("target");

@@ -6,6 +6,8 @@ authors = ["ChiJiun"]
 license = "MIT"
 repository = "https://github.com/ChiJiun/windows-pc-cleanup-skill"
 edition = "2024"
+# 有兩個執行檔（桌面版 pc-cleanup 與主控台版 pc-cleanup-cli），cargo run／tauri dev 預設執行桌面版
+default-run = "pc-cleanup"
 
 [lib]
 # 名稱加 _lib 是為了避免 Windows 上 lib 與 bin 同名衝突（cargo#8519）
@@ -26,7 +28,7 @@ base64 = "0.22"
 csv = "1"
 dirs = "6"
 regex = "1"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization", "Win32_System_Console"] }
 sha2 = "0.10"
 getrandom = "0.3"
 

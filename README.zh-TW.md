@@ -39,6 +39,12 @@
 
 把 `skills/windows-pc-cleanup` 整個資料夾複製到 `%USERPROFILE%\.claude\skills\`。
 
+### 其他 AI agent（MCP／命令列）
+
+桌面版的 `pc-cleanup.exe` 也可以當成 MCP server（`pc-cleanup.exe --mcp`），給 Claude Desktop、Claude Code、OpenAI Codex CLI、Cursor、VS Code／GitHub Copilot 等 MCP 用戶端使用；不支援 MCP 的 agent 可以用輸出 JSON 的主控台命令列工具（`pc-cleanup-cli.exe`）。各 agent 的設定方式、逾時設定與安全說明見 [docs/agent-integration.zh-TW.md](docs/agent-integration.zh-TW.md)。
+
+任何改動都要在 Windows 確認視窗按下「確定」。MCP 與 CLI 模式的工具結果**不會遮蔽**：本機路徑與檔名會原樣交給 MCP 用戶端。
+
 ## 使用
 
 在 Claude Code 中直接說，例如：

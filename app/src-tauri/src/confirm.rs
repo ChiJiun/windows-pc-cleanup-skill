@@ -10,6 +10,8 @@ pub enum Origin {
     Gui(isize),
     /// 外部 MCP 用戶端
     Mcp,
+    /// 命令列模式（pc-cleanup.exe --cli，通常是不支援 MCP 的 agent 或腳本）
+    Cli,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -60,6 +62,13 @@ pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning:
             "This request comes from an external AI client (MCP).\n\n"
         });
     }
+    if matches!(origin, Origin::Cli) {
+        body.push_str(if zh {
+            "這個要求來自命令列（pc-cleanup.exe --cli，可能是 AI agent 或腳本）。\n\n"
+        } else {
+            "This request comes from the command line (pc-cleanup.exe --cli, possibly an AI agent or a script).\n\n"
+        });
+    }
     body.push_str(&one_line(action));
     body.push_str("\n\n");
     for d in details {
@@ -79,7 +88,7 @@ pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning:
     let title = if zh { "Windows PC Cleanup：確認執行" } else { "Windows PC Cleanup: confirm" };
     let hwnd = match origin {
         Origin::Gui(h) => *h as *mut core::ffi::c_void,
-        Origin::Mcp => std::ptr::null_mut(),
+        Origin::Mcp | Origin::Cli => std::ptr::null_mut(),
     };
     let (b, t) = (wide(&body), wide(title));
     let style = MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND;

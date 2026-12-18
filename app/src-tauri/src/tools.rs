@@ -78,6 +78,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec { name: "scan_installed_apps", zh: "列出已安裝的程式（名稱、發行者、版本、安裝日期、大小、安裝位置、最後使用的線索），協助使用者判斷哪些又大又久沒用。只列出，不解除安裝；解除安裝請使用者自己到「設定 > 應用程式」處理。可能要 2～4 分鐘。唯讀。", en: "List installed programs (name, publisher, version, install date, size, location, last-used hints) to help the user spot large programs they no longer use. Lists only, never uninstalls; the user uninstalls from Settings > Apps. May take 2-4 minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_startup", zh: "列出開機啟動項目與登入時執行的排程工作。唯讀。", en: "List startup items and scheduled tasks that run at logon. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "health_check", zh: "軟硬體健康檢查：CPU、記憶體、磁碟健康與剩餘空間、電池、事件記錄、Defender、異常程序，以及效能設定（電源計畫、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式；只檢查不修改）。約 30 秒到數分鐘。唯讀。", en: "Hardware/software health check: CPU, memory, disk health and free space, battery, event logs, Defender, abnormal processes, plus performance settings (power plan, Storage Sense, non-Microsoft auto-start services, SSD TRIM, drive optimization schedule, background apps; checked, never changed). From about 30 seconds to a few minutes. Read-only.", schema: obj(json!({}), &[]) },
+        ToolSpec { name: "scan_memory", zh: "找出記憶體（特別是「已認可」commit）被誰吃掉：系統層數據（已認可／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區）、依應用程式彙總（子程序歸到根應用，例如 Claude、瀏覽器、VS Code）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序（可能洩漏）、WSL 用量與 .wslconfig 設定，並給出排序過的結論與預估可釋放量。sampleSeconds 是洩漏取樣秒數（預設 30，0 = 不取樣）。只讀取，不會結束程序或改設定；結束任何程序前必須先確認是誰的、是否有人在用。", en: "Find what is using memory, especially commit: system figures (commit and limit, page file, Standby/Modified, compressed memory, kernel pools), per-application totals (child processes grouped under their root app such as Claude, browsers, VS Code), leftover processes whose parent exited with their likely source, processes that kept growing while sampled (possible leaks), WSL usage and .wslconfig settings, plus ranked findings with estimated freeable memory. sampleSeconds is the leak sampling time (default 30, 0 = no sampling). Read-only: never ends processes or changes settings; before ending any process, confirm whose it is and whether anyone is using it.", schema: obj(json!({ "sampleSeconds": { "type": "integer" } }), &[]) },
         ToolSpec { name: "measure_free", zh: "量測各磁碟目前可用空間。唯讀。", en: "Measure current free space on each drive. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "clear_folder", zh: "清空一個快取資料夾的內容（保留資料夾本身，直接刪除、不進資源回收筒）。path 必須是 scan_cleanup_targets 結果中 Action 為 clear-folder 的 RealPath。相關程式執行中時會中止。", en: "Empty a cache folder (keeps the folder; deletes directly, not to the Recycle Bin). path must be the RealPath of a scan_cleanup_targets item whose Action is clear-folder. Aborts if related apps are running.", schema: obj(json!({ "path": { "type": "string" }, "processNames": { "type": "array", "items": { "type": "string" } }, "apply": apply }), &["path"]) },
         ToolSpec { name: "clean_old_files", zh: "刪除資料夾中超過 N 天的舊檔（預設直接刪除；recycle=true 改送資源回收筒）。path 必須是 scan_cleanup_targets 結果中 Action 為 clean-old-files 的 RealPath。", en: "Delete files older than N days in a folder (deleted directly by default; recycle=true sends them to the Recycle Bin). path must be the RealPath of a scan_cleanup_targets item whose Action is clean-old-files.", schema: obj(json!({ "path": { "type": "string" }, "olderThanDays": { "type": "integer" }, "excludeTopLevel": { "type": "array", "items": { "type": "string" } }, "recycle": { "type": "boolean" }, "apply": apply }), &["path"]) },
@@ -144,7 +145,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
 }
 
-fn is_inside(child: &Path, parent: &Path) -> bool {
+pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
     let (c, p) = (child.to_string_lossy().to_lowercase(), parent.to_string_lossy().to_lowercase());
     let p = p.trim_end_matches('\\');
     c.len() > p.len() + 1 && c.starts_with(p) && c.as_bytes()[p.len()] == b'\\'
@@ -516,6 +517,13 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
         "scan_installed_apps" => Ok(finish(scripts::run(&root, "scan-installed-apps.ps1", &[sd(), lang_arg()])?, read_json(&session.join("installed-apps.json")))),
         "scan_startup" => Ok(finish(scripts::run(&root, "scan-startup.ps1", &[sd(), lang_arg()])?, read_json(&session.join("startup.json")))),
         "health_check" => Ok(finish(scripts::run(&root, "health-check.ps1", &[sd(), lang_arg()])?, read_json(&session.join("health.json")))),
+        "scan_memory" => {
+            let mut a = vec![sd(), lang_arg()];
+            if let Some(s) = arg_i(args, "sampleSeconds") {
+                a.push(PsArg::Int("SampleSeconds", s.clamp(0, 120)));
+            }
+            Ok(finish(scripts::run(&root, "scan-memory.ps1", &a)?, read_json(&session.join("memory.json"))))
+        }
         "clear_folder" => {
             let (path, target) = catalog_target(&session, arg_s(args, "path"), "clear-folder", zh)?;
             // 確認視窗與紀錄用掃描清單裡的名稱，不用呼叫端提供的文字（避免誤導使用者）
@@ -878,6 +886,15 @@ mod tests {
         for n in ["scan_system_items", "scan_installed_apps", "scan_large_items", "health_check"] {
             assert!(names.contains(&n), "{n}");
         }
+    }
+
+    #[test]
+    fn scan_memory_is_registered_and_read_only() {
+        let specs = specs();
+        let s = specs.iter().find(|s| s.name == "scan_memory").expect("scan_memory");
+        assert!(s.zh.contains("唯讀") || s.zh.contains("只讀取"));
+        assert!(s.en.contains("Read-only"));
+        assert!(s.schema["properties"].get("apply").is_none(), "scan_memory 不能有 apply");
     }
 
     #[test]

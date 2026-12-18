@@ -67,6 +67,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-app-data.ps1` | 用**通則**找空間，不需要逐一記住每個程式：依名稱找快取資料夾（`AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`ShaderCache`、`DXCache`、`Cache`…，以及 `~\.cache` 底下每個工具的資料夾）；同一層有較新版本、而且 90 天沒有任何檔案變動的舊版本（例如 `IntelliJIdea2026.3` 旁的 `IntelliJIdea2024.1`、`chromium-1140` 旁的 `chromium-1091`）；大型資料夾（`~\.ollama`、`~\.android`、`AppData` 裡的大資料夾）與其中多少比例很久沒動 | 在 `scan-cleanup-targets.ps1` 之後執行，已列過的位置不會重複列。已知程式在 `Hint` 附上官方清理方式（Playwright、JetBrains、Ollama、DirectX 著色器快取、編輯器擴充功能、Android、Docker、LM Studio、Hugging Face）。項目是 A 類（瀏覽器核心與顯示卡快取）或 B 類 |
 | `scan-git-projects.ps1` | 使用者資料夾與各磁碟根目錄底下所有 git 專案與 worktree：每個資料夾的內容有沒有推送（預設不連網，依上次 fetch 的資料；加 `-Fetch` 會**先對每個遠端 fetch**，關閉帳密提示並有逾時）、有沒有合併進預設分支、有沒有未提交／未追蹤／stash／只存在本機的被忽略檔案，並給出判斷：`keep`、`keep-artifacts-ok`、`removable` 或 `prune` 與原因。也列出被 gitignore 排除、且和專案檔相符的專案產物（`node_modules`、`target`、`.venv`、`bin`／`obj`…） | 預設不連網，所以主資料夾一律 `keep`（`fetch-skipped`）。使用者同意後加 `-Fetch`：只更新遠端追蹤分支（不加 `--prune`、不合併、不觸發自動 gc／maintenance）。專案自己設定裡會執行的指令（`core.fsmonitor`、filter、hook、認證程式、`core.sshCommand`、`uploadpack`）不會執行。資料夾裡有 junction／符號連結，或被忽略的資料夾裡藏有其他 git 專案時，一律不判為 `removable`。`-Roots` 只掃專案所在位置。連不到遠端時會標示並改用上次 fetch 的資料 |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
+| `scan-memory.ps1` | 記憶體元兇：已認可（commit）／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區；依應用程式彙總（子程序歸到根應用）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序、WSL 用量與 `.wslconfig` | 預設取樣 30 秒（`-SampleSeconds 0` 不取樣）。使用者說「記憶體不夠」「電腦很卡」時優先跑。只讀取，結果寫進 `memory.json` |
 
 `scan-system-items.ps1` 另外回報 Compact OS 是否開啟（`compact-os`，附系統磁碟剩餘空間）；這是可以建議的設定，不是要刪除的東西。
 
@@ -120,6 +121,8 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 2. 使用者要求「看工作管理員」時，可以用 computer use 打開工作管理員並截圖。**注意：** 系統管理員帳號下的工作管理員是以提高的權限執行，Windows 的 UIPI 會擋掉 computer use 的點擊與按鍵，所以只能看到預設畫面。這時改用效能計數器（`health-check.ps1` 已內建）補足，並告訴使用者原因。不要嘗試繞過。
 3. CPU 很高但工作管理員前幾名都很低時，代表負載被大量小程序分攤。看 `health.json` 的 `cpu.topProcesses`（依程式名稱合併）和 `duplicateProcesses`（同一個指令重複啟動 4 次以上）。
 4. 解讀規則與常見誤判見 [references/zh-TW/health-check-guide.md](references/zh-TW/health-check-guide.md)。
+5. 記憶體問題（已認可快滿、可用記憶體很少、電腦卡）跑 `scan-memory.ps1`。`health-check.ps1` 會沿用 30 分鐘內的 `memory.json`，沒有時會用不取樣的快速模式補跑一次（不含洩漏偵測）。依 `findings` 的順序向使用者說明「是誰、佔多少、為什麼是問題、建議做法、需要使用者做什麼」，預估可釋放量要標明是估計值。
+6. **結束任何程序之前**（包括孤兒程序、殘留的 bash／node／python）：先確認是誰的、是否有人在用。AI agent session（Claude、Codex、Gemini 等）、開發伺服器、編輯器可能是使用者或其他 agent 正在用的，`scan-memory.ps1` 會在結論中標註「可能有人在使用」。只把命令列、啟動時間、可能來源列給使用者，由使用者決定並自己結束；不要替使用者結束程序，也不要執行 `wsl --shutdown` 或修改 `.wslconfig`、分頁檔設定。
 
 ### 6. HTML 總整報告
 

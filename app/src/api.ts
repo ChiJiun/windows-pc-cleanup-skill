@@ -36,6 +36,7 @@ export type ToolName =
   | "scan_dev_artifacts"
   | "scan_startup"
   | "health_check"
+  | "scan_memory"
   | "measure_free"
   | "clear_folder"
   | "clean_old_files"

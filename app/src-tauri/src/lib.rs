@@ -1,5 +1,6 @@
 //! Tauri 桌面程式進入點與前端可呼叫的 command。合約見 app/src/api.ts。
 
+mod cli;
 mod confirm;
 mod connect;
 mod llm;
@@ -208,8 +209,30 @@ async fn mcp_config() -> Result<String, String> {
     serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())
 }
 
-pub fn run_mcp() {
-    mcp::serve();
+/// 無視窗模式共用：載入設定，再套用命令列的 --lang en|zh-TW（只影響這次執行，不寫回設定）
+fn headless_core(args: &[String]) -> Core {
+    let core = Core::new();
+    if let Some(l) = args.iter().position(|a| a == "--lang").and_then(|i| args.get(i + 1))
+        && let Ok(mut s) = core.settings.lock()
+    {
+        s.lang = if l == "en" { "en".into() } else { "zh-TW".into() };
+    }
+    core
+}
+
+/// pc-cleanup.exe --mcp：stdio MCP server
+pub fn run_mcp(args: &[String]) {
+    mcp::serve(headless_core(args));
+}
+
+/// pc-cleanup.exe --cli ...：args 是 --cli 之後的參數，回傳結束代碼
+pub fn run_cli(args: &[String]) -> i32 {
+    cli::run(&headless_core(args), args)
+}
+
+/// 參數擺放錯誤時：輸出 JSON 錯誤並回傳結束代碼 2（不載入設定、不開視窗）
+pub fn cli_usage_error(message: &str) -> i32 {
+    cli::print_usage_error(message)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

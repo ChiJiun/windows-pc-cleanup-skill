@@ -225,7 +225,7 @@ public static class PccWalker {
                             uint a = d.Attr;
                             string full = dir + @"\" + name;
                             bool isLink = (a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0;
-                            if (!isLink && String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase)) { lock (res.GitMarkers) { if (res.GitMarkers.Count < 50) res.GitMarkers.Add(full); } }
+                            if (!isLink && String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase)) { lock (res.GitMarkers) { if (res.GitMarkers.Count < 2000) res.GitMarkers.Add(full); } }
                             if (!isLink) {
                                 bool isD = (a & DIR) != 0;
                                 if (!isD && String.Equals(name, "HEAD", StringComparison.OrdinalIgnoreCase)) bHead = true;
@@ -233,7 +233,7 @@ public static class PccWalker {
                                 else if (isD && String.Equals(name, "refs", StringComparison.OrdinalIgnoreCase)) bRefs = true;
                             }
                             if ((a & DIR) != 0) {
-                                if (isLink) { links++; lock (res.LinkSamples) { if (res.LinkSamples.Count < 20) res.LinkSamples.Add(full); } continue; }
+                                if (isLink) { links++; lock (res.LinkSamples) { if (res.LinkSamples.Count < 2000) res.LinkSamples.Add(full); } continue; }
                                 if (sk.Contains(full)) continue;
                                 kids.Add(new KeyValuePair<string, int[]>(full, isParent ? Add(bk, NewBucket(dir, full, false)) : bk));
                                 continue;
@@ -251,7 +251,7 @@ public static class PccWalker {
                         } while (FindNextFileW(h, out d));
                     } finally { FindClose(h); }
                     // .git 資料夾本身也有 HEAD、objects、refs，已經以名稱記錄過，不重複記成 bare repo
-                    if (bHead && bObjects && bRefs && !dir.EndsWith(@"\.git", StringComparison.OrdinalIgnoreCase)) { lock (res.GitMarkers) { if (res.GitMarkers.Count < 50) res.GitMarkers.Add(dir); } }
+                    if (bHead && bObjects && bRefs && !dir.EndsWith(@"\.git", StringComparison.OrdinalIgnoreCase)) { lock (res.GitMarkers) { if (res.GitMarkers.Count < 2000) res.GitMarkers.Add(dir); } }
                     bytes += dirBytes; files += dirFiles;
                     if (isParent && dirFiles > 0) { bk = Add(bk, NewBucket(dir, Show(dir), true)); }
                     if (dirFiles > 0) for (int i = 0; i < bk.Length; i++) {
@@ -695,6 +695,51 @@ function Find-PccNamedItems {
     [PccFinder]::Find($Root, $MaxDepth, [string[]]@($Match), [bool]$MatchFiles, [string[]]@($SkipNames), [string[]]@($SkipPaths), $MaxDirs)
 }
 
+# ---- 找 git 專案的預設範圍 ----
+# 預設只找常見的開發資料夾，不掃整個使用者資料夾或磁碟根目錄：下載、桌面、OneDrive、暫存、AppData 這類放別人給的檔案或同步資料的地方不找，
+# 避免對來路不明的 repo 執行 git（repo 的設定可能指到網路位置）。使用者可用 -Roots 自己指定其他位置。
+$script:PccGitScanSkipNames = @('Downloads', 'Desktop', '桌面', '下載', 'Temp', 'OneDrive', 'AppData')
+$script:PccGitDevFolderNames = @('source', 'repos', 'Code', 'Projects', 'dev', 'GitHub')
+$script:PccGitDriveFolderNames = @('Code', 'src', 'repos', 'Projects', 'dev', 'GitHub')
+function Get-PccGitScanExcludedPaths {
+    # 不找 git 專案的位置（完整路徑）：下載、桌面、OneDrive、暫存資料夾、AppData
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('LocalApplicationData'), [Environment]::GetFolderPath('ApplicationData'),
+            $env:TEMP, $env:TMP, $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($f) { $list.Add($f.TrimEnd('\')) } }
+    $dlKey = '{374DE290-123F-4565-9164-39C4925E467B}'
+    $dl = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name $dlKey -ErrorAction SilentlyContinue).$dlKey
+    if ($dl) { $list.Add($dl.TrimEnd('\')) }
+    if ($env:USERPROFILE) { foreach ($n in 'Downloads', 'Desktop', 'AppData', 'OneDrive') { $list.Add([System.IO.Path]::Combine($env:USERPROFILE, $n)) } }
+    @($list | Select-Object -Unique)
+}
+function Get-PccGitDefaultRoots {
+    # 預設要找 git 專案的資料夾：使用者資料夾底下的 source、repos、Code、Projects、dev、GitHub 與「文件\GitHub」，
+    # 以及每顆磁碟根目錄的 Code、src、repos、Projects、dev、GitHub。只列出存在的資料夾；在 Excluded 底下、在網路上的不列出（放在 Skipped）。
+    param([string]$UserProfile = $env:USERPROFILE, [string]$Documents = [Environment]::GetFolderPath('MyDocuments'),
+        [string[]]$DriveRoots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\" }), [string[]]$Excluded = (Get-PccGitScanExcludedPaths))
+    $cand = New-Object System.Collections.Generic.List[string]
+    if ($UserProfile) {
+        foreach ($n in $script:PccGitDevFolderNames) { $cand.Add([System.IO.Path]::Combine($UserProfile, $n)) }
+        $cand.Add([System.IO.Path]::Combine($UserProfile, 'Documents', 'GitHub'))
+    }
+    if ($Documents) { $cand.Add([System.IO.Path]::Combine($Documents, 'GitHub')) }
+    foreach ($d in $DriveRoots) { if ($d) { foreach ($n in $script:PccGitDriveFolderNames) { $cand.Add([System.IO.Path]::Combine($d, $n)) } } }
+    $roots = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $cand) {
+        if (-not (Test-Path -LiteralPath $c -PathType Container)) { continue }
+        $real = Resolve-PccRealPath $c
+        if (-not $real) { continue }
+        if (Test-PccPathRemote $real) { $skipped.Add([pscustomobject]@{ Path = $c; Reason = 'network' }); continue }
+        $real = Get-PccResolved $real
+        if (@($Excluded | Where-Object { $_ -and ((Test-PccUnder $real $_) -or (Test-PccUnder $c $_)) }).Count) { $skipped.Add([pscustomobject]@{ Path = $c; Reason = 'excluded' }); continue }
+        if (@($roots | Where-Object { Test-PccUnder $real $_ }).Count) { continue }
+        foreach ($r in @($roots | Where-Object { Test-PccUnder $_ $real })) { [void]$roots.Remove($r) }
+        $roots.Add($real)
+    }
+    [pscustomobject]@{ Roots = $roots.ToArray(); Skipped = $skipped.ToArray() }
+}
+
 # ---- 網路路徑預檢（不經過 git） ----
 # git 讀設定與物件時會照路徑開檔：repo 設定或 .git 檔裡的 UNC 路徑（\\主機\分享）會讓 git 經 SMB 連到其他電腦（可能送出 NTLM 認證）。
 # 執行任何 git 指令前，先由 PowerShell 自己讀這些檔案檢查；本身也不會跟著 UNC 或指向網路的連結去讀檔。
@@ -744,9 +789,8 @@ function ConvertFrom-PccGitConfigValue([string]$Raw) {
     while ($i -lt $Raw.Length) {
         $c = $Raw[$i]
         if ($c -eq '\' -and $i + 1 -lt $Raw.Length) {
-            $n = $Raw[$i + 1]
-            $map = @{ 'n' = "`n"; 't' = "`t"; 'b' = "`b"; '\' = '\'; '"' = '"' }
-            if ($map.ContainsKey([string]$n)) { [void]$sb.Append($map[[string]$n]) } else { [void]$sb.Append($n) }
+            $n = [string]$Raw[$i + 1]
+            if ($n -ceq 'n' -or $n -ceq 't' -or $n -ceq 'b') { [void]$sb.Append(' ') } else { [void]$sb.Append($n) }
             $i += 2; $trailWs = 0; continue
         }
         if ($c -eq '"') { $inQ = -not $inQ; $i++; $trailWs = 0; continue }
@@ -758,39 +802,77 @@ function ConvertFrom-PccGitConfigValue([string]$Raw) {
     if ($trailWs) { $s = $s.Substring(0, $s.Length - $trailWs) }
     $s.Trim()
 }
-function Get-PccGitConfigEntries([string]$File) {
-    # 讀 git 設定檔（不經過 git），回傳 Key（小寫的區段.名稱；子區段保留原樣）與 Value。行尾反斜線的接續行會合併。
-    $text = try { [System.IO.File]::ReadAllText($File) } catch { return @() }
-    $lines = New-Object System.Collections.Generic.List[string]
-    $buf = ''
-    foreach ($l in ($text -split "`r?`n")) {
-        $m = [regex]::Match($l, '(\\+)$')
-        if ($m.Success -and ($m.Groups[1].Length % 2) -eq 1) { $buf += $l.Substring(0, $l.Length - 1); continue }
-        $lines.Add($buf + $l); $buf = ''
+function Get-PccGitLineProblem([string]$Line, [switch]$Config) {
+    # 極保守的逐行檢查（不模擬 git 的完整解析）：可疑就回傳說明，否則回傳 $null。
+    # - 行尾是反斜線（git 的接續行；含註解行）、含 %(prefix)、含 file:
+    # - 含兩個連續的分隔字元（\\、//、\/、/\），「協定://」（兩個字母以上、不是 file）除外。設定檔先依 git 規則處理跳脫字元與引號再檢查
+    # - 任何 X:\ 形式的磁碟代號是網路磁碟機
+    if ($Line -match '\\\s*$') { return 'line ends with a backslash (continuation)' }
+    if ($Line -match '%\(prefix\)') { return 'contains %(prefix)' }
+    if ($Line -match '(?i)file:') { return 'contains file:' }
+    $t = $Line
+    if ($Config) {
+        $t = [regex]::Replace($t, '\\(.)', [System.Text.RegularExpressions.MatchEvaluator] {
+            param($m)
+            $ch = $m.Groups[1].Value
+            if ($ch -ceq 'n' -or $ch -ceq 't' -or $ch -ceq 'b') { ' ' } elseif ($ch -eq '\' -or $ch -eq '"') { $ch } else { $m.Value }
+        })
     }
-    if ($buf) { $lines.Add($buf) }
+    $t = $t.Replace('"', '')
+    $u = [regex]::Replace($t, '(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]+://', [System.Text.RegularExpressions.MatchEvaluator] { param($m) '' })
+    if ($u -match '[\\/]{2}') { return 'two consecutive path separators (possible UNC path)' }
+    foreach ($m in [regex]::Matches($t, '(?<![A-Za-z0-9])([A-Za-z]):[\\/]')) {
+        try { if ((New-Object System.IO.DriveInfo ($m.Groups[1].Value)).DriveType -eq [System.IO.DriveType]::Network) { return "network drive $($m.Groups[1].Value):" } } catch { }
+    }
+    $null
+}
+function Get-PccNonEmptyLines([string]$File) { try { @([System.IO.File]::ReadAllLines($File) | Where-Object { $_.Trim() }) } catch { @() } }
+function Test-PccGitRawFile([string]$File, [switch]$Config, [string]$Label) {
+    # 讀一個 git 會讀的檔案的原始文字並逐行檢查；回傳發現的問題（字串）。檔案本身在網路上、是連結、讀不到都算問題。
+    $name = if ($Label) { $Label } else { $File }
+    if (Test-PccPathRemote $File) { return @("network: $name is on the network ($File)") }
+    $attr = try { [System.IO.File]::GetAttributes($File) } catch { return @("unverified: $name could not be read") }
+    if ($attr -band [System.IO.FileAttributes]::ReparsePoint) { return @("unverified: $name is a junction or symbolic link") }
+    # 直接在 try 裡指定：只有一行時才不會被展開成字串
+    $lines = $null
+    try { $lines = [System.IO.File]::ReadAllLines($File) } catch { return @("unverified: $name could not be read") }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $why = Get-PccGitLineProblem $lines[$i] -Config:$Config
+        if ($why) {
+            $kind = if ($why -match 'separators|network drive') { 'network' } else { 'unverified' }
+            $out.Add("${kind}: $name line $($i + 1): $why")
+        }
+    }
+    @($out)
+}
+function Get-PccGitConfigEntries([string]$File) {
+    # 讀 git 設定檔（呼叫前先用 Test-PccGitRawFile 確認沒有接續行等可疑寫法）：一行一個，回傳 Key 與 Value。
+    # 區段標頭看不懂時回傳一個 Key 為 '?' 的項目，呼叫端視為無法確認。
+    $lines = $null
+    try { $lines = [System.IO.File]::ReadAllLines($File) } catch { return @([pscustomobject]@{ Key = '?'; Value = 'unreadable' }) }
     $section = ''
     foreach ($raw in $lines) {
         $l = $raw.Trim()
         if (-not $l -or $l[0] -eq '#' -or $l[0] -eq ';') { continue }
         if ($l[0] -eq '[') {
             $m = [regex]::Match($l, '^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$')
-            if (-not $m.Success) { $section = '?'; continue }
+            if (-not $m.Success) { [pscustomobject]@{ Key = '?'; Value = $l }; $section = '?'; continue }
             $section = $m.Groups[1].Value.ToLowerInvariant()
             if ($m.Groups[2].Success) { $section += '.' + ($m.Groups[2].Value -replace '\\(.)', '$1') }
             $l = $m.Groups[3].Value.Trim()
             if (-not $l -or $l[0] -eq '#' -or $l[0] -eq ';') { continue }
         }
         $m = [regex]::Match($l, '^([A-Za-z][A-Za-z0-9-]*)\s*(?:=(.*))?$')
-        if (-not $m.Success) { continue }
+        if (-not $m.Success) { [pscustomobject]@{ Key = '?'; Value = $l }; continue }
         [pscustomobject]@{ Key = "$section.$($m.Groups[1].Value.ToLowerInvariant())"; Value = $(if ($m.Groups[2].Success) { ConvertFrom-PccGitConfigValue $m.Groups[2].Value } else { '' }) }
     }
 }
 function Resolve-PccGitPath([string]$Value, [string]$Base) {
-    # git 設定裡的路徑：~ 是使用者資料夾，相對路徑以 Base 為準；%(prefix)/ 是 git 安裝位置（本機）
+    # git 設定裡的路徑：~ 是使用者資料夾，相對路徑以 Base 為準。%(prefix) 由逐行檢查擋下，這裡原樣回傳（不會被當成本機）
     $v = $Value.Trim()
-    if (-not $v -or $v.StartsWith('%(prefix)')) { return $null }
-    if ($v -match '^([A-Za-z]:|\\\\|//)' -or $v -match '^(?i)file:') { return $v }
+    if (-not $v) { return $null }
+    if ($v -match '^([A-Za-z]:|[\\/]{2})' -or $v -match '^(?i)file:' -or $v.StartsWith('%(')) { return $v }
     try {
         if ($v -match '^~[/\\]') { return [System.IO.Path]::Combine($env:USERPROFILE, $v.Substring(2)) }
         if (-not $Base) { return $v }
@@ -798,30 +880,54 @@ function Resolve-PccGitPath([string]$Value, [string]$Base) {
         [System.IO.Path]::Combine($Base, $v)
     } catch { $v }
 }
+function Get-PccWalkNetworkRisk($Walk) {
+    # 走訪結果（Invoke-PccWalk）裡 git 可能會讀到的東西：資料夾連結指向哪裡、每個 .git 檔的內容、每個 .git 資料夾或 bare repo 的 commondir。
+    # 太多而沒有全部記錄時，視為無法確認。
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($Walk.SkippedLinks -gt $Walk.LinkSamples.Count) { $out.Add("unverified: too many junctions or symbolic links to check ($($Walk.SkippedLinks))") }
+    foreach ($l in $Walk.LinkSamples) {
+        $t = Get-PccLinkTarget $l
+        if (-not $t) { $out.Add("unverified: link target could not be read: $l") }
+        elseif (Test-PccPathRemote $t) { $out.Add("network: link points to the network: $l -> $t") }
+    }
+    if ($Walk.GitMarkers.Count -ge 2000) { $out.Add('unverified: too many git repositories inside to check') }
+    foreach ($g in $Walk.GitMarkers) {
+        if (Test-Path -LiteralPath $g -PathType Leaf) { foreach ($x in (Test-PccGitRawFile $g -Label $g)) { $out.Add($x) } }
+        else {
+            $cf = [System.IO.Path]::Combine($g, 'commondir')
+            if (Test-Path -LiteralPath $cf -PathType Leaf) { foreach ($x in (Test-PccGitRawFile $cf -Label $cf)) { $out.Add($x) } }
+        }
+    }
+    @($out)
+}
 function Get-PccGitNetworkRisk {
-    # 在 Path（或它往上第一個 git 專案）執行 git 前的預檢：回傳會連到其他電腦的設定（「設定 = 值」），沒有就回傳空陣列。
-    # 檢查：專案本身的位置、.git 檔的 gitdir、commondir、config／config.worktree 與它們 include／includeIf 的檔案（遞迴）、
-    # core.worktree／excludesFile／attributesFile／hooksPath、objects/info/alternates（遞迴）與 http-alternates、
-    # 其他 worktree 的紀錄（worktrees/*/gitdir），以及 .gitmodules 列出的子模組的 .git 檔。
+    # 在 Path（或它往上第一個 git 專案）執行 git 前的預檢，採極保守規則（不模擬 git 的完整解析）。回傳發現的問題，沒有就回傳空陣列。
+    # 每筆以「network:」（確定指到網路）或「unverified:」（無法確認安全）開頭。
+    # 檢查：專案位置；.git 檔；commondir；config、config.worktree 與 include／includeIf 找得到的檔案（最多 10 層）；
+    # objects/info/alternates（遞迴）、http-alternates；worktrees/*/gitdir；.gitmodules；git 資料夾裡的連結。
+    # 這些檔案逐行用 Get-PccGitLineProblem 檢查；設定裡指到路徑的鍵（include、core.worktree、excludesFile、attributesFile、hooksPath、
+    # mailmap.file）再解析成實際位置，確認不在網路上、路徑上沒有指向網路的連結。
     param([Parameter(Mandatory)][string]$Path)
     $found = New-Object System.Collections.Generic.List[string]
-    if (Test-PccPathRemote $Path) { $found.Add("path = $Path"); return @($found) }
-    $dir = try { [System.IO.Path]::GetFullPath($Path) } catch { return @($found) }
+    $addAll = { param($list) foreach ($x in @($list)) { if ($x) { $found.Add($x) } } }
+    if (Test-PccPathRemote $Path) { $found.Add("network: the folder is on the network ($Path)"); return @($found) }
+    $dir = try { [System.IO.Path]::GetFullPath($Path) } catch { $found.Add("unverified: invalid path ($Path)"); return @($found) }
     if ($dir.Length -gt 3) { $dir = $dir.TrimEnd('\') }
-    $readFirst = { param($f) try { @([System.IO.File]::ReadAllLines($f) | Where-Object { $_.Trim() })[0] } catch { $null } }
     # 和 git 一樣從這個資料夾往上找 .git（檔案或資料夾）或 bare repo
     $gitDir = $null; $work = $null
     while ($dir) {
         $dg = [System.IO.Path]::Combine($dir, '.git')
-        if (Test-PccPathRemote $dg) { $found.Add(".git = $dg"); return @($found) }
-        if (Test-Path -LiteralPath $dg -PathType Container) { $gitDir = $dg; $work = $dir; break }
-        if (Test-Path -LiteralPath $dg -PathType Leaf) {
-            $line = & $readFirst $dg
-            if ($line -match '^\s*gitdir:\s*(.+?)\s*$') {
-                $gd = Resolve-PccGitPath $Matches[1] $dir
-                if (Test-PccPathRemote $gd) { $found.Add("gitdir (.git) = $($Matches[1])"); return @($found) }
-                $gitDir = $gd; $work = $dir
-            }
+        if (Test-PccPathRemote $dg) { $found.Add("network: .git points to the network ($dg)"); return @($found) }
+        $attr = try { [System.IO.File]::GetAttributes($dg) } catch { $null }
+        if ($null -ne $attr) {
+            if ($attr -band [System.IO.FileAttributes]::ReparsePoint) { $found.Add("unverified: .git is a junction or symbolic link ($dg)"); return @($found) }
+            if ($attr -band [System.IO.FileAttributes]::Directory) { $gitDir = $dg; $work = $dir; break }
+            & $addAll (Test-PccGitRawFile $dg -Label $dg)
+            if ($found.Count) { return @($found) }
+            $line = @(Get-PccNonEmptyLines $dg)
+            if ($line.Count -ne 1 -or $line[0] -notmatch '^gitdir: (.+?)\s*$') { $found.Add("unverified: .git file is not a single gitdir line ($dg)"); return @($found) }
+            $gitDir = Resolve-PccGitPath $Matches[1] $dir; $work = $dir
+            if (Test-PccPathRemote $gitDir) { $found.Add("network: gitdir points to the network ($gitDir)"); return @($found) }
             break
         }
         if ((Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, 'HEAD')) -PathType Leaf) -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, 'objects')) -PathType Container) -and (Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, 'refs')) -PathType Container)) { $gitDir = $dir; break }
@@ -829,91 +935,127 @@ function Get-PccGitNetworkRisk {
         if (-not $parent -or $parent -eq $dir) { break }
         $dir = $parent
     }
-    if (-not $gitDir -or -not (Test-Path -LiteralPath $gitDir -PathType Container)) { return @($found) }
+    if (-not $gitDir) { return @($found) }
+    # 走訪需要完整、正規化的路徑（gitdir 可能是相對路徑或用 /）
+    $gitDir = try { [System.IO.Path]::GetFullPath($gitDir).TrimEnd('\') } catch { $found.Add("unverified: invalid gitdir ($gitDir)"); return @($found) }
+    if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) { return @($found) }
     $common = $gitDir
     $cdf = [System.IO.Path]::Combine($gitDir, 'commondir')
-    if (Test-Path -LiteralPath $cdf -PathType Leaf) {
-        $v = & $readFirst $cdf
-        if ($v) {
-            $c = Resolve-PccGitPath $v.Trim() $gitDir
-            if (Test-PccPathRemote $c) { $found.Add("commondir = $v"); return @($found) }
-            $common = $c
-        }
+    if (Test-Path -LiteralPath $cdf) {
+        & $addAll (Test-PccGitRawFile $cdf -Label 'commondir')
+        if ($found.Count) { return @($found) }
+        $v = @(Get-PccNonEmptyLines $cdf)
+        if ($v.Count -ne 1) { $found.Add('unverified: commondir is not a single line'); return @($found) }
+        $common = Resolve-PccGitPath $v[0].Trim() $gitDir
+        if (Test-PccPathRemote $common) { $found.Add("network: commondir points to the network ($common)"); return @($found) }
+        $common = try { [System.IO.Path]::GetFullPath($common).TrimEnd('\') } catch { $found.Add("unverified: invalid commondir ($common)"); return @($found) }
+        if (-not (Test-Path -LiteralPath $common -PathType Container)) { $found.Add("unverified: commondir does not exist ($common)"); return @($found) }
+    }
+    # git 資料夾裡的連結（git 會跟著讀）。gitDir 通常在 common 的 worktrees 底下，只走一次
+    $gitDirs = @($common); if (-not (Test-PccUnder $gitDir $common)) { $gitDirs += $gitDir }
+    foreach ($gd in $gitDirs) {
+        $gw = Invoke-PccWalk -Root $gd
+        if ($gw.SkippedLinks -gt 0) { $found.Add("unverified: junction or symbolic link inside the git folder ($(@($gw.LinkSamples)[0]))") }
+        if ($gw.Errors -gt 0) { $found.Add("unverified: $($gw.Errors) folders inside the git folder could not be read") }
     }
     # 設定檔與 include 鏈（includeIf 不管條件一律檢查）
+    $pathKeys = @('core.worktree', 'core.excludesfile', 'core.attributesfile', 'core.hookspath', 'mailmap.file')
     $visited = @{}
     $queue = New-Object System.Collections.Generic.Queue[object]
-    foreach ($f in @(([System.IO.Path]::Combine($common, 'config')), ([System.IO.Path]::Combine($common, 'config.worktree')), ([System.IO.Path]::Combine($gitDir, 'config.worktree')))) { $queue.Enqueue(@($f, 0)) }
+    foreach ($f in @([System.IO.Path]::Combine($common, 'config'), [System.IO.Path]::Combine($common, 'config.worktree'), [System.IO.Path]::Combine($gitDir, 'config.worktree'))) { $queue.Enqueue(@($f, 0, $false)) }
+    if ($work) { $queue.Enqueue(@([System.IO.Path]::Combine($work, '.gitmodules'), 0, $true)) }
     while ($queue.Count) {
-        $item = $queue.Dequeue(); $f = $item[0]; $depth = $item[1]
+        $item = $queue.Dequeue(); $f = $item[0]; $depth = $item[1]; $isModules = $item[2]
         $k = $f.ToLowerInvariant()
         if ($visited.ContainsKey($k)) { continue }
         $visited[$k] = $true
-        if (Test-PccPathRemote $f) { $found.Add("include = $f"); continue }
-        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+        if (Test-PccPathRemote $f) { $found.Add("network: config file is on the network ($f)"); continue }
+        if (-not (Test-Path -LiteralPath $f)) { continue }   # git 會略過不存在的 include
+        $probs = @(Test-PccGitRawFile $f -Config -Label $f)
+        if ($probs.Count) { & $addAll $probs; continue }
         foreach ($e in (Get-PccGitConfigEntries $f)) {
+            if ($e.Key -eq '?' -or $e.Key.StartsWith('?.')) { $found.Add("unverified: unsupported config syntax in $f ($($e.Value))"); break }
+            if ($isModules) { continue }
             $key = $e.Key.ToLowerInvariant()
-            $base = $null; $isInc = $false
-            if ($key -eq 'include.path' -or $key -match '^includeif\..*\.path$') { $base = [System.IO.Path]::GetDirectoryName($f); $isInc = $true }
-            elseif ($key -eq 'core.worktree') { $base = $gitDir }
-            elseif ($key -in 'core.excludesfile', 'core.attributesfile', 'core.hookspath') { $base = $(if ($work) { $work } else { $gitDir }) }
-            else { continue }
+            $isInc = ($key -eq 'include.path' -or $key -match '^includeif\..*\.path$')
+            if (-not $isInc -and $pathKeys -notcontains $key) { continue }
+            $base = if ($isInc) { [System.IO.Path]::GetDirectoryName($f) } elseif ($key -eq 'core.worktree') { $gitDir } elseif ($work) { $work } else { $gitDir }
             $target = Resolve-PccGitPath $e.Value $base
-            if (Test-PccPathRemote $target) { $found.Add("$($e.Key) = $($e.Value)"); continue }
-            if ($isInc -and $target) {
-                if ($depth -ge 10) { $found.Add("$($e.Key) = $($e.Value) (include too deep)"); continue }
-                $queue.Enqueue(@($target, ($depth + 1)))
+            if (-not $target) { continue }
+            if ($target.StartsWith('%(')) { $found.Add("unverified: $($e.Key) = $($e.Value)"); continue }
+            if (Test-PccPathRemote $target) { $found.Add("network: $($e.Key) = $($e.Value)"); continue }
+            if ($isInc) {
+                if ($depth -ge 10) { $found.Add("unverified: include too deep ($($e.Value))"); continue }
+                $queue.Enqueue(@($target, ($depth + 1), $false))
             }
         }
     }
-    # 物件庫的 alternates（遞迴）
+    # 物件庫的 alternates（遞迴）與 http-alternates
     $objQueue = New-Object System.Collections.Generic.Queue[object]
-    $objQueue.Enqueue(@(([System.IO.Path]::Combine($common, 'objects')), 0))
+    $objQueue.Enqueue(@([System.IO.Path]::Combine($common, 'objects'), 0))
     $seenObj = @{}
     while ($objQueue.Count) {
         $item = $objQueue.Dequeue(); $od = $item[0]; $depth = $item[1]
         if ($seenObj.ContainsKey($od.ToLowerInvariant())) { continue }
         $seenObj[$od.ToLowerInvariant()] = $true
-        $ha = [System.IO.Path]::Combine($od, 'info\http-alternates')
-        if ((Test-Path -LiteralPath $ha -PathType Leaf) -and (Get-Item -LiteralPath $ha -Force).Length -gt 0) { $found.Add("objects/info/http-alternates = $ha") }
+        if (Test-PccPathRemote $od) { $found.Add("network: alternate object folder is on the network ($od)"); continue }
+        if (Test-Path -LiteralPath ([System.IO.Path]::Combine($od, 'info\http-alternates'))) { $found.Add('unverified: objects/info/http-alternates exists') }
         $af = [System.IO.Path]::Combine($od, 'info\alternates')
-        if (-not (Test-Path -LiteralPath $af -PathType Leaf)) { continue }
-        foreach ($line in @(try { [System.IO.File]::ReadAllLines($af) } catch { @() })) {
+        if (-not (Test-Path -LiteralPath $af)) { continue }
+        $probs = @(Test-PccGitRawFile $af -Label $af)
+        if ($probs.Count) { & $addAll $probs; continue }
+        foreach ($line in @(Get-PccNonEmptyLines $af)) {
             $v = $line.Trim()
             if (-not $v -or $v.StartsWith('#')) { continue }
-            if ($v.StartsWith('"')) { $v = ConvertFrom-PccGitConfigValue $v }
+            if ($v.StartsWith('"')) { $found.Add("unverified: quoted alternates entry ($v)"); continue }
             $alt = Resolve-PccGitPath $v $od
-            if (Test-PccPathRemote $alt) { $found.Add("objects/info/alternates = $v"); continue }
-            if ($depth -ge 5) { $found.Add("objects/info/alternates = $v (too deep)"); continue }
+            if (Test-PccPathRemote $alt) { $found.Add("network: objects/info/alternates = $v"); continue }
+            if ($depth -ge 5) { $found.Add("unverified: alternates too deep ($v)"); continue }
             if ($alt) { $objQueue.Enqueue(@($alt, ($depth + 1))) }
         }
     }
     # 其他 worktree 的位置（git worktree list／prune 會去檢查）
     $wtd = [System.IO.Path]::Combine($common, 'worktrees')
-    if ((Test-Path -LiteralPath $wtd -PathType Container) -and -not (Test-PccPathRemote $wtd)) {
-        foreach ($d in @(Get-ChildItem -LiteralPath $wtd -Directory -Force -ErrorAction SilentlyContinue)) {
-            if (Test-PccPathRemote $d.FullName) { $found.Add("worktrees/$($d.Name) = $($d.FullName)"); continue }
+    if (Test-Path -LiteralPath $wtd -PathType Container) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $wtd -Force -ErrorAction SilentlyContinue)) {
+            if (-not $d.PSIsContainer) { continue }
+            $wcd = [System.IO.Path]::Combine($d.FullName, 'commondir')
+            if (Test-Path -LiteralPath $wcd) { & $addAll (Test-PccGitRawFile $wcd -Label "worktrees/$($d.Name)/commondir") }
             $gf = [System.IO.Path]::Combine($d.FullName, 'gitdir')
-            if (-not (Test-Path -LiteralPath $gf -PathType Leaf)) { continue }
-            $v = & $readFirst $gf
-            if ($v -and (Test-PccPathRemote (Resolve-PccGitPath $v.Trim() $d.FullName))) { $found.Add("worktrees/$($d.Name)/gitdir = $($v.Trim())") }
+            if (-not (Test-Path -LiteralPath $gf)) { continue }
+            $probs = @(Test-PccGitRawFile $gf -Label "worktrees/$($d.Name)/gitdir")
+            if ($probs.Count) { & $addAll $probs; continue }
+            $v = @(Get-PccNonEmptyLines $gf)
+            if ($v.Count -ne 1) { $found.Add("unverified: worktrees/$($d.Name)/gitdir is not a single line"); continue }
+            if (Test-PccPathRemote (Resolve-PccGitPath $v[0].Trim() $d.FullName)) { $found.Add("network: worktrees/$($d.Name)/gitdir = $($v[0].Trim())") }
         }
     }
-    # 子模組的 .git 檔（git status 會讀子模組的 HEAD）
-    if ($work) {
-        $gm = [System.IO.Path]::Combine($work, '.gitmodules')
-        if (Test-Path -LiteralPath $gm -PathType Leaf) {
-            foreach ($e in (Get-PccGitConfigEntries $gm)) {
-                if ($e.Key -notmatch '^submodule\..*\.path$' -or -not $e.Value) { continue }
-                $sg = try { [System.IO.Path]::Combine($work, $e.Value, '.git') } catch { continue }
-                if (Test-PccPathRemote $sg) { $found.Add("submodule .git = $sg"); continue }
-                if (-not (Test-Path -LiteralPath $sg -PathType Leaf)) { continue }
-                $line = & $readFirst $sg
-                if ($line -match '^\s*gitdir:\s*(.+?)\s*$' -and (Test-PccPathRemote (Resolve-PccGitPath $Matches[1] ([System.IO.Path]::GetDirectoryName($sg))))) { $found.Add("submodule gitdir = $($Matches[1])") }
-            }
+    # .gitmodules 列出的子模組的 .git 檔（沒列在 .gitmodules 的 gitlink 由呼叫端走訪工作目錄時找出，見 Get-PccWalkNetworkRisk）
+    $gm = if ($work) { [System.IO.Path]::Combine($work, '.gitmodules') } else { $null }
+    if ($gm -and $visited.ContainsKey($gm.ToLowerInvariant()) -and (Test-Path -LiteralPath $gm -PathType Leaf) -and -not @($found).Count) {
+        foreach ($e in (Get-PccGitConfigEntries $gm)) {
+            if ($e.Key -notmatch '^submodule\..*\.path$' -or -not $e.Value) { continue }
+            $sg = try { [System.IO.Path]::Combine($work, $e.Value, '.git') } catch { $found.Add("unverified: submodule path ($($e.Value))"); continue }
+            if (Test-PccPathRemote $sg) { $found.Add("network: submodule .git = $sg"); continue }
+            if (-not (Test-Path -LiteralPath $sg -PathType Leaf)) { continue }
+            $probs = @(Test-PccGitRawFile $sg -Label "submodule .git ($($e.Value))")
+            if ($probs.Count) { & $addAll $probs; continue }
+            $line = @(Get-PccNonEmptyLines $sg)
+            if ($line.Count -eq 1 -and $line[0] -match '^gitdir: (.+?)\s*$' -and (Test-PccPathRemote (Resolve-PccGitPath $Matches[1] ([System.IO.Path]::GetDirectoryName($sg))))) { $found.Add("network: submodule gitdir = $($Matches[1])") }
         }
     }
     @($found)
+}
+function Get-PccGitNetworkRiskCached([string]$Path) {
+    # 同一個程序裡，同一個資料夾只預檢一次（掃描與 Invoke-PccGit 共用）
+    if (-not $script:PccNetRisk) { $script:PccNetRisk = @{} }
+    $rk = $Path.ToLowerInvariant()
+    if (-not $script:PccNetRisk.ContainsKey($rk)) { $script:PccNetRisk[$rk] = @(Get-PccGitNetworkRisk -Path $Path) }
+    @($script:PccNetRisk[$rk])
+}
+function Get-PccNetworkReasonCode([string[]]$Findings) {
+    # 有確定指到網路的項目用 network-path，否則（只是無法確認）用 unverified-paths
+    if (@($Findings | Where-Object { $_ -like 'network:*' }).Count) { 'network-path' } else { 'unverified-paths' }
 }
 
 # ---- 執行 git ----
@@ -931,17 +1073,16 @@ function Invoke-PccGit {
     # Config：額外的 -c 參數（Get-PccGitGuard 產生，用來覆寫 repo 設定裡的 filter 指令）。
     # 執行前先做網路路徑預檢（Get-PccGitNetworkRisk，同一個 Repo 只做一次）；有網路路徑就不執行 git，Err 以「network-path:」開頭。
     param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutSeconds = 30, [string[]]$Config = @())
-    if (-not $script:PccNetRisk) { $script:PccNetRisk = @{} }
-    $rk = $Repo.ToLowerInvariant()
-    if (-not $script:PccNetRisk.ContainsKey($rk)) { $script:PccNetRisk[$rk] = @(Get-PccGitNetworkRisk -Path $Repo) }
-    if ($script:PccNetRisk[$rk].Count) { return [pscustomobject]@{ Code = -1; Out = ''; Err = 'network-path: ' + ($script:PccNetRisk[$rk] -join '; '); TimedOut = $false } }
+    $nr = @(Get-PccGitNetworkRiskCached $Repo)
+    if ($nr.Count) { return [pscustomobject]@{ Code = -1; Out = ''; Err = (Get-PccNetworkReasonCode $nr) + ': ' + ($nr -join '; '); TimedOut = $false } }
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $git) { return [pscustomobject]@{ Code = -1; Out = ''; Err = 'git not found'; TimedOut = $false } }
     $safe = @('--no-pager', '-C', $Repo, '-c', 'core.quotepath=off', '-c', 'credential.interactive=never', '-c', 'color.ui=false',
         '-c', 'core.fsmonitor=false', '-c', "core.hooksPath=$script:PccNoHooksDir", '-c', 'log.showSignature=false', '-c', 'core.askPass=',
         '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=never', '-c', 'protocol.git.allow=never', '-c', 'protocol.ssh.allow=never',
         '-c', 'protocol.http.allow=never', '-c', 'protocol.https.allow=never', '-c', 'protocol.ext.allow=never',
-        '-c', 'status.showUntrackedFiles=normal', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false')
+        '-c', 'status.showUntrackedFiles=normal', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
+        '-c', 'log.mailmap=false', '-c', 'mailmap.file=', '-c', 'mailmap.blob=')
     $all = $safe + @($Config) + $Arguments
     # Windows PowerShell 5.1 沒有 ArgumentList，自己依 Windows 命令列規則加引號
     $quoted = foreach ($a in $all) {
@@ -1071,17 +1212,21 @@ function Get-PccWorktreeState {
     # 用 git status 讀出 worktree 的狀態：已修改、未追蹤、被忽略的本機檔案、被忽略的專案產物資料夾、被忽略但可重新產生的項目（Rebuildable）。
     # Nested：放在這個資料夾裡的其他專案或 worktree（不算在這個 worktree 裡）。
     # --untracked-files=normal：repo 設了 status.showUntrackedFiles=no 時也要看到未追蹤的檔案。
-    # --ignore-submodules=dirty：只比較子模組的 HEAD 與上層記錄的提交（含已暫存的子模組指標變更），不進入子模組執行 git status
-    # （子模組自己的設定不經過 Get-PccGitGuard）；子模組裡的修改由子模組被當成資料夾裡的其他專案另外檢查。
+    # --ignore-submodules=all：完全不碰子模組（不讀子模組的 .git 檔與設定，避免被導到網路位置）。
+    # 改用 ls-files -s 數出索引裡的 gitlink（子模組或巢狀 repo 的指標，模式 160000，含沒列在 .gitmodules 的）放在 Gitlinks；
+    # 呼叫端只要 Gitlinks 大於 0 就保留，因此已暫存的子模組指標變更不會被漏掉。
     param([Parameter(Mandatory)][string]$Path, [string[]]$Nested = @())
-    $state = [pscustomobject]@{ Ok = $false; Error = ''; Modified = 0; Untracked = 0
+    $state = [pscustomobject]@{ Ok = $false; Error = ''; Modified = 0; Untracked = 0; Gitlinks = 0
         IgnoredLocal = (New-Object System.Collections.Generic.List[string]); ArtifactDirs = (New-Object System.Collections.Generic.List[object])
         Rebuildable = (New-Object System.Collections.Generic.List[object]) }
     $guard = Get-PccGitGuard -Repo $Path
     if (-not $guard.Ok) { $state.Error = $guard.Error; return $state }
-    $st = Invoke-PccGit -Repo $Path -Config $guard.Config -Arguments @('status', '--porcelain=v1', '--ignored', '--untracked-files=normal', '--ignore-submodules=dirty', '--no-renames') -TimeoutSeconds 120
+    $st = Invoke-PccGit -Repo $Path -Config $guard.Config -Arguments @('status', '--porcelain=v1', '--ignored', '--untracked-files=normal', '--ignore-submodules=all', '--no-renames') -TimeoutSeconds 120
     $state.Ok = ($st.Code -eq 0); $state.Error = $st.Err
     if (-not $state.Ok) { return $state }
+    $ls = Invoke-PccGit -Repo $Path -Config $guard.Config -Arguments @('ls-files', '-s') -TimeoutSeconds 120
+    if ($ls.Code -ne 0) { $state.Ok = $false; $state.Error = $ls.Err; return $state }
+    $state.Gitlinks = @(Get-PccGitLines $ls.Out | Where-Object { $_.StartsWith('160000 ') }).Count
     foreach ($l in (Get-PccGitLines $st.Out)) {
         if ($l.Length -lt 4) { continue }
         $xy = $l.Substring(0, 2); $rel = $l.Substring(3).Trim('"')

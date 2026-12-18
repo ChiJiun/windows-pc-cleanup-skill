@@ -36,8 +36,9 @@ function Get-LinkProblem([string]$Dir, [string]$What, $Walk = $null) {
 
 if ($Prune) {
     if (-not $Repo) { Stop-With (Msg '-Prune 需要 -Repo（專案資料夾）' '-Prune needs -Repo (the repository folder)') '' }
+    # 預檢會讀 git 會讀的設定與指標檔，並走訪 git 資料夾（含 worktrees\<名稱> 管理資料夾）找連結；全部通過才執行 git
     $nr = @(Get-PccGitNetworkRisk -Path $Repo)
-    if ($nr.Count) { Stop-With (Msg "專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer") $Repo }
+    if ($nr.Count) { Stop-With (Msg "專案的 git 設定或資料夾有網路路徑或無法確認的項目（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository's git settings or folders contain network paths or items that cannot be verified ($($nr -join '; ')); git was not run to avoid connecting to another computer") $Repo }
     $dry = Invoke-PccGit -Repo $Repo -Arguments @('worktree', 'prune', '--dry-run', '--verbose') -TimeoutSeconds 60
     if ($dry.Code -ne 0) { Stop-With ((Msg 'git 無法讀取這個專案：' 'git could not read this repository: ') + $dry.Err) $Repo }
     $list = @(Get-PccGitLines ("$($dry.Out)`n$($dry.Err)"))
@@ -66,14 +67,29 @@ if (-not $Path) { Stop-With (Msg '需要 -Path（worktree 資料夾），或 -Re
 $full = try { [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { $Path }
 # 在網路位置上、或 git 設定裡有網路路徑：不執行 git（避免連到其他電腦）
 $nr = @(Get-PccGitNetworkRisk -Path $full)
-if ($nr.Count) { Stop-With (Msg "這個 worktree 或它的專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "this worktree or its repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer") $full }
+if ($nr.Count) { Stop-With (Msg "這個 worktree 或它的專案的 git 設定有網路路徑或無法確認的項目（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "this worktree or its repository's git settings contain network paths or items that cannot be verified ($($nr -join '; ')); git was not run to avoid connecting to another computer") $full }
 if (-not (Test-Path -LiteralPath $full -PathType Container)) { Stop-With (Msg "$full 不存在；資料夾已刪除時改用 -Repo <專案> -Prune" "$full does not exist; if the folder is already gone, use -Repo <repository> -Prune") $full }
+# 短檔名（例如 RUNNER~1）、junction 都還原成實際位置再比較
+$full = Get-PccResolved $full
+
+# 執行任何 git（包含 status）之前，先走訪整個 worktree（不跟進連結）並檢查：只在雲端的檔案被 git 讀取會觸發下載；
+# 讀不到的資料夾無法確認裡面沒有連結；連結、巢狀的 .git（子模組、沒列在 .gitmodules 的 gitlink、node_modules 裡的專案）
+# 可能把 git 導到網路位置，git worktree remove 也會跟進 junction 刪掉外部的資料、連同裡面的其他 git 專案一起刪掉
+$walk = Invoke-PccWalk -Root $full
+if ($walk.CloudOnlyFiles -gt 0) { Stop-With (Msg '有只在雲端的檔案（例如 OneDrive），為避免觸發下載而沒有檢查' 'it has cloud-only files (for example OneDrive); not checked to avoid downloading them') $full }
+if ($walk.Errors -gt 0) { Stop-With (Msg "有 $($walk.Errors) 個資料夾讀不到，無法確認裡面沒有連結或其他專案" "$($walk.Errors) folders could not be read, so links and other repositories cannot be ruled out") $full }
+$wr = @(Get-PccWalkNetworkRisk $walk)
+if ($wr.Count) { Stop-With (Msg "worktree 裡的連結或 .git 檔指到網路位置或無法確認（$($wr -join '；')），為避免連到其他電腦而沒有執行 git" "links or .git files in the worktree point at network locations or cannot be verified ($($wr -join '; ')); git was not run to avoid connecting to another computer") $full }
+$problems = @()
+$lp = Get-LinkProblem $full (Msg '這個 worktree' 'this worktree') $walk; if ($lp) { $problems += $lp }
+$innerGit = @($walk.GitMarkers | Where-Object { $_ -ne (Join-Path $full '.git') })
+if ($innerGit.Count) { $problems += (Msg "裡面有其他 git 專案：$(@($innerGit | Select-Object -First 3) -join ', ')" "it contains other git repositories: $(@($innerGit | Select-Object -First 3) -join ', ')") }
+if ($problems.Count) { Stop-With ($problems -join (Msg '；' '; ')) $full }
+
 $rp = Invoke-PccGit -Repo $full -Arguments @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir') -TimeoutSeconds 30
 $lines = Get-PccGitLines $rp.Out
 if ($rp.Code -ne 0 -or $lines.Count -lt 3) { Stop-With ((Msg '不是 git worktree，或 git 無法讀取：' 'not a git worktree, or git could not read it: ') + $rp.Err) $full }
 $top = ConvertTo-WinPath $lines[0]; $gitDir = ConvertTo-WinPath $lines[1]; $common = ConvertTo-WinPath $lines[2]
-# 短檔名（例如 RUNNER~1）、junction 都還原成實際位置再比較
-$full = Get-PccResolved $full
 if ((Get-PccResolved $top) -ne $full) { Stop-With (Msg "這不是 worktree 的最上層資料夾（最上層是 $top）" "this is not the top folder of a worktree (the top is $top)") $full }
 if ($gitDir -eq $common) { Stop-With (Msg '這是專案的主資料夾，不是另外建立的 worktree；本工具不會刪除整個專案' 'this is the main folder of the repository, not an added worktree; this tool never deletes a whole repository') $full }
 
@@ -90,18 +106,12 @@ $mainWt = $entries | Where-Object { -not $_.Bare } | Select-Object -First 1
 if (-not $me) { Stop-With (Msg 'git 的 worktree 清單裡找不到這個資料夾' 'git''s worktree list does not include this folder') $full }
 if ($me.Locked) { Stop-With (Msg 'worktree 被鎖定（git worktree lock），請先確認為什麼要鎖定' 'the worktree is locked (git worktree lock); check why it was locked first') $full }
 
-# 先走訪整個 worktree（不跟進連結），再執行 git status：只在雲端的檔案被 git 讀取會觸發下載，讀不到的資料夾無法確認裡面沒有連結
-$walk = Invoke-PccWalk -Root $full
-if ($walk.CloudOnlyFiles -gt 0) { Stop-With (Msg '有只在雲端的檔案（例如 OneDrive），為避免觸發下載而沒有檢查' 'it has cloud-only files (for example OneDrive); not checked to avoid downloading them') $full }
-if ($walk.Errors -gt 0) { Stop-With (Msg "有 $($walk.Errors) 個資料夾讀不到，無法確認裡面沒有連結或其他專案" "$($walk.Errors) folders could not be read, so links and other repositories cannot be ruled out") $full }
-$problems = @()
-# git worktree remove 會跟進 junction 刪掉外部的資料，也會刪掉被忽略資料夾裡的其他 git 專案與 git 管理資料夾（<git 目錄>\worktrees\<名稱>）
-$lp = Get-LinkProblem $full (Msg '這個 worktree' 'this worktree') $walk; if ($lp) { $problems += $lp }
-$lp = Get-LinkProblem $gitDir (Msg "git 管理資料夾 $gitDir" "the git admin folder $gitDir"); if ($lp) { $problems += $lp }
-$innerGit = @($walk.GitMarkers | Where-Object { $_ -ne (Join-Path $full '.git') })
-if ($innerGit.Count) { $problems += (Msg "裡面有其他 git 專案：$(@($innerGit | Select-Object -First 3) -join ', ')" "it contains other git repositories: $(@($innerGit | Select-Object -First 3) -join ', ')") }
+# git worktree remove 也會刪掉 git 管理資料夾（<git 目錄>\worktrees\<名稱>）：裡面有連結就不做（預檢已檢查，這裡依 git 回報的位置再確認一次）
+$lp = Get-LinkProblem $gitDir (Msg "git 管理資料夾 $gitDir" "the git admin folder $gitDir"); if ($lp) { Stop-With $lp $full }
 $state = Get-PccWorktreeState -Path $full
 if (-not $state.Ok) { Stop-With ((Msg '無法讀取 git 狀態：' 'could not read git status: ') + $state.Error) $full }
+# status 不檢查子模組：索引裡有子模組或巢狀 repo 的指標（gitlink）就不移除
+if ($state.Gitlinks) { $problems += (Msg "索引裡有 $($state.Gitlinks) 個子模組或巢狀 repo 的指標（gitlink），沒有檢查它們的狀態" "the index has $($state.Gitlinks) submodule or nested repository pointers (gitlinks) whose state was not checked") }
 if ($state.Modified) { $problems += (Msg "$($state.Modified) 個檔案有未提交的修改" "$($state.Modified) files have uncommitted changes") }
 if ($state.Untracked) { $problems += (Msg "$($state.Untracked) 個未追蹤的項目" "$($state.Untracked) untracked items") }
 if ($state.IgnoredLocal.Count) { $problems += (Msg "被忽略但只存在本機的檔案：$(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')" "ignored files that exist only here: $(@($state.IgnoredLocal | Select-Object -First 5) -join ', ')") }

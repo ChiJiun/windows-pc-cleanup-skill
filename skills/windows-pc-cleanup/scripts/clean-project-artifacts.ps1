@@ -38,8 +38,9 @@ foreach ($p in $Path) {
     }
     if (-not $reason) {
         $parent = Split-Path $full -Parent; $leaf = Split-Path $full -Leaf
+        # 走訪與預檢都通過後才執行 git（rev-parse、check-ignore、ls-files 只讀專案的設定、索引與上層的 .gitignore，不進入產物資料夾）
         $nr = @(Get-PccGitNetworkRisk -Path $parent)
-        if ($nr.Count) { $reason = Msg "專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer" }
+        if ($nr.Count) { $reason = Msg "專案的 git 設定有網路路徑或無法確認的項目（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository's git settings contain network paths or items that cannot be verified ($($nr -join '; ')); git was not run to avoid connecting to another computer" }
     }
     if (-not $reason) {
         $w = Invoke-PccGit -Repo $parent -Arguments @('rev-parse', '--is-inside-work-tree') -TimeoutSeconds 30

@@ -223,6 +223,13 @@ if ($gitProj -and $gitProj.PSObject.Properties['repos'] -and @($gitProj.repos).C
     $remoteText = @{ recorded = (Msg '依上次 fetch 的紀錄' 'Based on the last fetch'); stale = (Msg '遠端紀錄太舊或時間不明' 'Remote record too old or of unknown age'); none = (Msg '沒有遠端追蹤分支的紀錄' 'No remote-tracking record'); 'no-remote' = (Msg '沒有遠端' 'No remote'); error = (Msg '無法讀取' 'Unreadable') }
     $gs = $gitProj.summary
     A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案與 worktree' 'Git repositories and worktrees'), (Enc (Msg "共 $($gs.repos) 個專案、$($gs.worktrees) 個資料夾；可移除 $($gs.removable) 個（$(Format-PccSize $gs.removableBytes)），可清除紀錄 $($gs.prune) 個，可清的專案產物 $(Format-PccSize $gs.artifactBytes)。「已推送」指分支的提交都在它的 upstream（本機的遠端追蹤分支）上；掃描不連網，依上次 fetch 的紀錄，可能不是最新，需要最新狀態請自己 git fetch 後重掃。移除 worktree 會保留分支；刪除主資料夾會連同所有分支與 stash 一起刪除，本工具不會自動刪除專案。" "$($gs.repos) repositories, $($gs.worktrees) folders; $($gs.removable) removable ($(Format-PccSize $gs.removableBytes)), $($gs.prune) records to prune, $(Format-PccSize $gs.artifactBytes) of cleanable project artifacts. ""Pushed"" means every commit of a branch is on its upstream (the local remote-tracking branch); the scan never goes online, so this is based on the last fetch and may be out of date; run git fetch yourself and scan again for current status. Removing a worktree keeps its branch; deleting a main folder deletes every branch and stash with it, and this tool never deletes a repository automatically.")))
+    if ($gitProj.PSObject.Properties['scope'] -and $gitProj.scope) {
+        # 實際找專案的範圍（預設只找常見的開發資料夾，不找下載、桌面、OneDrive、暫存、AppData）
+        $sc = $gitProj.scope
+        $scopeHead = if ($sc.default) { Msg '掃描範圍（預設的開發資料夾；下載、桌面、OneDrive、暫存、AppData 不掃）：' 'Scanned (default developer folders; Downloads, Desktop, OneDrive, temp and AppData are not scanned): ' } else { Msg '掃描範圍（-Roots 指定）：' 'Scanned (from -Roots): ' }
+        $scopeList = if (@($sc.roots).Count) { (@($sc.roots) | ForEach-Object { "<code>$(Enc $_)</code>" }) -join ', ' } else { Enc (Msg '（沒有）' '(none)') }
+        A ('<p class="note">{0}{1}</p>' -f (Enc $scopeHead), $scopeList)
+    }
     A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th></tr></thead><tbody>' -f (Msg '資料夾' 'Folder'), (Msg '判斷' 'Verdict'), (Msg '大小' 'Size'), (Msg '遠端' 'Remote'), (Msg '原因與可清的產物' 'Reasons and cleanable artifacts'))
     foreach ($r in @($gitProj.repos)) {
         foreach ($w in @($r.Worktrees)) {

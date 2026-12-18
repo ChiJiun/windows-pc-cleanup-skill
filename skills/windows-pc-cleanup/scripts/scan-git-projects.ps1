@@ -1,13 +1,16 @@
 ﻿# 唯讀：找出電腦上的 git 專案與 worktree，用 git 判斷有沒有推送、合併，是否需要保留。
 # 不 fetch、不使用網路協定：不執行 fetch、ls-remote 或任何遠端相關的程式（認證程式、ssh、remote helper）。
-# 專案本身或它的 git 設定（include、gitdir、alternates 等）指到網路路徑（UNC、網路磁碟機）時，不對它執行 git，直接保留（network-path）。
+# 執行任何 git 前先由 PowerShell 讀 git 會讀的設定與指標檔（極保守規則，見 common.ps1 的 Get-PccGitNetworkRisk）：
+# 指到網路路徑（UNC、網路磁碟機）或有無法確認的寫法（接續行、%(prefix)、連續兩個斜線等）時，不對它執行 git，直接保留（network-path／unverified-paths）。
+# 預設只找常見的開發資料夾（見 common.ps1 的 Get-PccGitDefaultRoots），不找下載、桌面、OneDrive、暫存、AppData。
 # 「有沒有推送」依本機留著的遠端追蹤分支（上次 fetch 或 push 時的紀錄）判斷，可能不是最新；結果會附上紀錄的時間。
 # 需要最新狀態時，由使用者自己在專案裡執行 git fetch 後重新掃描。
 # repo 自己設定裡會執行指令的項目（core.fsmonitor、filter、hook 等）不會執行，見 common.ps1 的 Invoke-PccGit 與 Get-PccGitGuard。
 # 本腳本只讀取與量測，不刪除任何東西。清理專案產物用 clean-project-artifacts.ps1，移除 worktree 用 remove-worktree.ps1，兩者都要確認後才會動作。
 param(
     [Parameter(Mandatory)][string]$SessionDir,
-    # 要找專案的位置；預設是使用者資料夾，以及每顆本機固定磁碟的根目錄（略過 Windows、Program Files、ProgramData、Users）
+    # 要找專案的位置；預設只找常見的開發資料夾（使用者資料夾底下的 source、repos、Code、Projects、dev、GitHub、文件\GitHub，
+    # 以及每顆本機固定磁碟根目錄的 Code、src、repos、Projects、dev、GitHub）。指定其他位置時，不要指到下載資料夾等放來路不明檔案的地方
     [string[]]$Roots,
     [int]$MaxDepth = 8,
     # 遠端追蹤分支的紀錄超過這幾天，就不拿來判斷主資料夾能不能移除（一律保留）
@@ -36,17 +39,22 @@ $gitVersion = ((Invoke-PccGit -Repo $env:SystemRoot -Arguments @('--version') -T
 # ---- 要掃描的位置 ----
 $skipNames = @('.git', 'node_modules', 'AppData', '$Recycle.Bin', 'System Volume Information', '.cache', '.cargo', '.rustup', '.nuget',
     '.gradle', '.m2', '.npm', '.pnpm-store', '.conda', 'anaconda3', 'miniconda3', 'scoop', '.nvm', '.pyenv', '.vscode', '.cursor',
-    'target', '.venv', 'venv', '__pycache__', '.tox', 'site-packages', 'PCCleanup')
+    'target', '.venv', 'venv', '__pycache__', '.tox', 'site-packages', 'PCCleanup') + $script:PccGitScanSkipNames
+# 下載、桌面、OneDrive、暫存、AppData：預設範圍與 -Roots 底下都不進入（-Roots 本身直接指到這些位置時除外）
+$excludedPaths = @(Get-PccGitScanExcludedPaths)
 $rootSpecs = New-Object System.Collections.Generic.List[object]
+$scopeSkipped = @()
 if ($Roots) {
-    foreach ($r in $Roots) { if (Test-Path -LiteralPath $r) { $rootSpecs.Add(@{ Path = (Resolve-PccRealPath $r); Depth = $MaxDepth; Skip = @() }) } }
-} else {
-    $rootSpecs.Add(@{ Path = $env:USERPROFILE; Depth = $MaxDepth; Skip = @() })
-    foreach ($d in Get-PccDriveSnapshot) {
-        $dr = "$($d.Drive)\"
-        $skip = @('Windows', 'Program Files', 'Program Files (x86)', 'ProgramData', 'Users', 'Recovery', 'PerfLogs') | ForEach-Object { Join-Path $dr $_ }
-        $rootSpecs.Add(@{ Path = $dr; Depth = [math]::Min($MaxDepth, 6); Skip = @($skip + $env:USERPROFILE) })
+    foreach ($r in $Roots) {
+        if (-not (Test-Path -LiteralPath $r)) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'missing' }; continue }
+        $rp = Resolve-PccRealPath $r
+        if (Test-PccPathRemote $rp) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'network' }; continue }
+        $rootSpecs.Add(@{ Path = $rp; Depth = $MaxDepth; Skip = @($excludedPaths | Where-Object { -not (Test-PccUnder $rp $_) }) })
     }
+} else {
+    $dr = Get-PccGitDefaultRoots -Excluded $excludedPaths
+    foreach ($p in $dr.Roots) { $rootSpecs.Add(@{ Path = $p; Depth = $MaxDepth; Skip = $excludedPaths }) }
+    $scopeSkipped = @($dr.Skipped)
 }
 
 # ---- 找出含 .git 的資料夾 ----
@@ -81,6 +89,7 @@ $reasonText = @{
     'git-error'          = (Msg 'git 無法讀取這個專案' 'git could not read this repository')
     'dubious-ownership'  = (Msg 'git 認為擁有者不明（dubious ownership），沒有更改安全設定，無法判斷' 'git reports dubious ownership; the safety setting was not changed, so it cannot be checked')
     'nested-repos'       = (Msg '資料夾裡還有其他 git 專案或 worktree' 'contains other git repositories or worktrees')
+    'unverified-paths'   = (Msg '專案的 git 設定或指標檔有無法確認安全的寫法（例如接續行、%(prefix)、連續兩個斜線、連結或讀不到的檔案），為避免連到其他電腦而沒有執行 git' 'a git setting or pointer file of the repository uses a form that cannot be verified as safe (for example a continuation line, %(prefix), two slashes in a row, a link or an unreadable file); git was not run to avoid connecting to another computer')
     'network-path'       = (Msg '專案本身或它的 git 設定指到網路位置（UNC 路徑或網路磁碟機），為避免連到其他電腦而沒有執行 git' 'the repository, or a path in its git settings, is on the network (UNC path or network drive); git was not run to avoid connecting to another computer')
     'local-refs'         = (Msg '有提交只在本機的 tag 或其他 ref（例如 refs/notes、自訂的 refs/…）上，不在任何遠端追蹤分支' 'has commits that exist only on local tags or other refs (for example refs/notes or custom refs/...), not on any remote-tracking branch')
     'self-remote'        = (Msg '有分支的 upstream 是指回這個專案自己的遠端（例如 git remote add self .），不能證明已推送' 'some branches track a remote that points back at this repository (for example git remote add self .), which does not prove they are pushed')
@@ -99,8 +108,8 @@ $errorRepos = New-Object System.Collections.Generic.List[object]
 $allTops = New-Object System.Collections.Generic.List[string]
 foreach ($p in $hitPaths) {
     # 執行 git 前先預檢網路路徑（不經過 git）；有就不對這個專案執行任何 git 指令
-    $nr = @(Get-PccGitNetworkRisk -Path $p)
-    if ($nr.Count) { $errorRepos.Add([pscustomobject]@{ Path = $p; Error = 'network-path'; Detail = ($nr -join '; ') }); continue }
+    $nr = @(Get-PccGitNetworkRiskCached $p)
+    if ($nr.Count) { $errorRepos.Add([pscustomobject]@{ Path = $p; Error = (Get-PccNetworkReasonCode $nr); Detail = ($nr -join '; ') }); continue }
     $r = Invoke-PccGit -Repo $p -Arguments @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir') -TimeoutSeconds 30
     if ($r.Code -ne 0 -and $r.Err -match 'path-format') {
         # 較舊的 git 沒有 --path-format
@@ -166,6 +175,8 @@ foreach ($g in $groups.Values) {
         elseif ($u -match '^[A-Za-z][\w+.-]*://' -or $u -match '^[^\\/]{2,}:') { continue }   # 其他協定或 host:path
         $lp = try { [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($mainPath, ($u -replace '/', '\'))).TrimEnd('\') } catch { $null }
         if (-not $lp) { continue }
+        # junction 或短檔名的別名也還原成實際位置再比較（網路路徑在預檢就已擋下，這裡不會去讀）
+        if (-not (Test-PccPathRemote $lp) -and (Test-Path -LiteralPath $lp)) { $lp = Get-PccResolved $lp }
         $lp2 = $lp -replace '\\\.git$', ''
         if ($lp -ieq $mainPath -or $lp2 -ieq $mainPath -or $lp -ieq $g.Common -or (Test-PccUnder $lp $mainPath) -or (Test-PccUnder $lp $g.Common)) { $rn }
     })
@@ -274,21 +285,27 @@ foreach ($g in $groups.Values) {
         $reasons = New-Object System.Collections.Generic.List[string]
         $info = [ordered]@{
             Path = $w.Path; IsMain = $isMain; Exists = $exists; Branch = $w.Branch; Detached = $w.Detached; Locked = $w.Locked; Prunable = $w.Prunable
-            LastCommit = ''; LastWrite = ''; Modified = 0; Untracked = 0; IgnoredLocal = @(); Links = @(); HeadUnpushed = -1; HeadMerged = $false
+            LastCommit = ''; LastWrite = ''; Modified = 0; Untracked = 0; Gitlinks = 0; IgnoredLocal = @(); Links = @(); HeadUnpushed = -1; HeadMerged = $false
             Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0; Verdict = ''; Tier = ''; Reasons = @(); ReasonText = @()
         }
-        $netRisk = if ($exists) { @(Get-PccGitNetworkRisk -Path $w.Path) } else { @() }
-        if (-not $exists) {
-            $info.Verdict = 'prune'; $info.Tier = 'A'; $reasons.Add('missing')
-        } elseif ($netRisk.Count) {
-            # 這個 worktree 的 .git 檔或設定指到網路位置：不走訪、不執行 git
-            $info.Verdict = 'keep'; $info.Tier = ''; $reasons.Add('network-path')
-        } else {
+        $netRisk = if ($exists) { @(Get-PccGitNetworkRiskCached $w.Path) } else { @() }
+        $walk = $null
+        if ($exists -and -not $netRisk.Count) {
             # 大小：不重複計算放在這個資料夾裡的其他 worktree 或專案
             $nested = @(@($wtPaths) + @($allTops) | Select-Object -Unique | Where-Object { $_ -ne $w.Path -and (Test-PccUnder $_ $w.Path) })
             # .git 另外量：fetch、gc 會更新裡面的檔案，不能拿來判斷「最近有沒有在用」
             $dotGit = Join-Path $w.Path '.git'
             $walk = Invoke-PccWalk -Root $w.Path -Skip (@($nested) + $dotGit) -OlderThan $recentCut
+            # 執行 git 前，再檢查走訪看到的連結指向哪裡，以及每個 .git 檔（子模組、沒列在 .gitmodules 的 gitlink、node_modules 裡的專案）
+            $netRisk = @(Get-PccWalkNetworkRisk $walk)
+        }
+        if (-not $exists) {
+            $info.Verdict = 'prune'; $info.Tier = 'A'; $reasons.Add('missing')
+        } elseif ($netRisk.Count) {
+            # 這個 worktree 的 .git 檔、設定或裡面的連結指到網路位置或無法確認：不執行任何 git
+            $info.Verdict = 'keep'; $info.Tier = ''; $reasons.Add((Get-PccNetworkReasonCode $netRisk))
+            if ($walk) { $info.Bytes = [int64]$walk.Bytes; $info.Links = @($walk.LinkSamples | Select-Object -First 5) }
+        } else {
             # 走訪不跟進連結，也不會進入找專案時略過的資料夾（例如 node_modules）：在這裡補查連結與藏在裡面的其他 git 專案
             $innerGit = @($walk.GitMarkers | Where-Object { $_ -ne $dotGit })
             $info.Links = @($walk.LinkSamples | Select-Object -First 5)
@@ -306,7 +323,7 @@ foreach ($g in $groups.Values) {
             else {
                 $state = Get-PccWorktreeState -Path $w.Path -Nested $nested
                 if (-not $state.Ok) { $reasons.Add('git-error') }
-                $info.Modified = $state.Modified; $info.Untracked = $state.Untracked
+                $info.Modified = $state.Modified; $info.Untracked = $state.Untracked; $info.Gitlinks = $state.Gitlinks
                 $info.IgnoredLocal = @($state.IgnoredLocal | Select-Object -First 20)
                 $arts = foreach ($a in $state.ArtifactDirs) {
                     $aw = Invoke-PccWalk -Root $a.Path
@@ -322,7 +339,8 @@ foreach ($g in $groups.Values) {
             }
             if ($w.Locked) { $reasons.Add('locked') }
             # 刪除這個資料夾會連同裡面的其他專案或 worktree 一起刪掉
-            if ($nested.Count -or $innerGit.Count) { $reasons.Add('nested-repos') }
+            # Gitlinks：索引裡的子模組或巢狀 repo 指標（status 不檢查子模組，有就一律保留）
+            if ($nested.Count -or $innerGit.Count -or $info.Gitlinks) { $reasons.Add('nested-repos') }
             # git worktree remove 會跟進 junction 刪掉外部的資料，有連結就不判為可移除
             if ($walk.SkippedLinks -gt 0) { $reasons.Add('links') }
             if ($isSub) { $reasons.Add('submodule') }
@@ -367,7 +385,7 @@ foreach ($g in $groups.Values) {
             } else { $info.Verdict = 'removable'; $info.Tier = 'B' }
         }
         $info.Reasons = @($reasons)
-        $info.ReasonText = @($reasons | ForEach-Object { if ($_ -eq 'network-path') { "$($reasonText[$_])$(Msg '：' ': ')$($netRisk -join '; ')" } else { $reasonText[$_] } })
+        $info.ReasonText = @($reasons | ForEach-Object { if ($_ -in 'network-path', 'unverified-paths') { "$($reasonText[$_])$(Msg '：' ': ')$($netRisk -join '; ')" } else { $reasonText[$_] } })
         $wtOut.Add([pscustomobject]$info)
     }
 
@@ -383,7 +401,7 @@ foreach ($e in $errorRepos) {
     $repos.Add([pscustomobject]@{
         Name = (Split-Path $e.Path -Leaf); MainPath = $e.Path; GitDir = ''; IsSubmodule = $false; Remotes = @(); RemoteStatus = 'error'; LastFetch = ''; DefaultBranch = ''
         UnpushedTotal = -1; StashCount = 0; Branches = @(); Error = $e.Detail
-        Worktrees = @([pscustomobject]@{ Path = $e.Path; IsMain = $true; Exists = $true; Verdict = 'keep'; Tier = ''; Reasons = @($e.Error); ReasonText = @($(if ($e.Error -eq 'network-path') { "$($reasonText[$e.Error])$(Msg '：' ': ')$($e.Detail)" } else { $reasonText[$e.Error] })); Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0 })
+        Worktrees = @([pscustomobject]@{ Path = $e.Path; IsMain = $true; Exists = $true; Verdict = 'keep'; Tier = ''; Reasons = @($e.Error); ReasonText = @($(if ($e.Error -in 'network-path', 'unverified-paths') { "$($reasonText[$e.Error])$(Msg '：' ': ')$($e.Detail)" } else { $reasonText[$e.Error] })); Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0 })
     })
 }
 
@@ -397,6 +415,9 @@ $result = [ordered]@{
         note = (Msg "依上次 fetch 的紀錄判斷，可能不是最新。紀錄超過 $MaxRemoteAgeDays 天或沒有 upstream 的專案主資料夾一律保留；需要最新狀態請自己在專案裡執行 git fetch 後重新掃描。" "Based on the last fetch, which may be out of date. Main folders whose record is older than $MaxRemoteAgeDays days, or that have branches without an upstream, are always kept; for current status run git fetch yourself in the repository and scan again.") }
     recentDays = $RecentDays
     roots = @($rootInfo)
+    # 實際找專案的範圍：default 表示用預設的開發資料夾清單；skippedRoots 是沒有掃的位置（在排除清單、網路上或不存在）
+    scope = [ordered]@{ default = (-not $Roots); roots = @($rootInfo | ForEach-Object Path); skippedRoots = @($scopeSkipped)
+        excludedNames = @($script:PccGitScanSkipNames); excludedPaths = @($excludedPaths) }
     durationSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
     repos = $repos.ToArray()
     summary = [ordered]@{
@@ -416,6 +437,9 @@ $result = [ordered]@{
 Save-PccJson $result (Join-Path $SessionDir 'git-projects.json')
 
 $verdictLabel = @{ keep = (Msg '保留' 'keep'); 'keep-artifacts-ok' = (Msg '保留（產物可清）' 'keep (artifacts ok)'); removable = (Msg '可移除' 'removable'); prune = (Msg '清除紀錄' 'prune record') }
+if ($Roots) { Msg '掃描範圍（-Roots 指定）：' 'Scanned (from -Roots):' } else { Msg '掃描範圍（預設的開發資料夾；下載、桌面、OneDrive、暫存、AppData 不掃，其他位置用 -Roots 指定）：' 'Scanned (default developer folders; Downloads, Desktop, OneDrive, temp and AppData are not scanned; use -Roots for other places):' }
+if ($rootInfo) { foreach ($ri in @($rootInfo)) { "  $($ri.Path)" } } else { Msg '  （沒有找到任何預設的開發資料夾）' '  (none of the default developer folders exist)' }
+foreach ($sk in @($scopeSkipped)) { Msg "  略過：$($sk.Path)（$($sk.Reason)）" "  skipped: $($sk.Path) ($($sk.Reason))" }
 Msg "找到 $($repos.Count) 個 git 專案、$($allWt.Count) 個資料夾（含 worktree）。" "Found $($repos.Count) git repositories and $($allWt.Count) folders (including worktrees)."
 foreach ($r in $repos) {
     $when = if ($r.LastFetch) { $r.LastFetch -replace 'T.*$', '' } else { Msg '時間不明' 'unknown time' }

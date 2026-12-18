@@ -36,6 +36,8 @@ function Get-LinkProblem([string]$Dir, [string]$What, $Walk = $null) {
 
 if ($Prune) {
     if (-not $Repo) { Stop-With (Msg '-Prune 需要 -Repo（專案資料夾）' '-Prune needs -Repo (the repository folder)') '' }
+    $nr = @(Get-PccGitNetworkRisk -Path $Repo)
+    if ($nr.Count) { Stop-With (Msg "專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer") $Repo }
     $dry = Invoke-PccGit -Repo $Repo -Arguments @('worktree', 'prune', '--dry-run', '--verbose') -TimeoutSeconds 60
     if ($dry.Code -ne 0) { Stop-With ((Msg 'git 無法讀取這個專案：' 'git could not read this repository: ') + $dry.Err) $Repo }
     $list = @(Get-PccGitLines ("$($dry.Out)`n$($dry.Err)"))
@@ -62,6 +64,9 @@ if ($Prune) {
 
 if (-not $Path) { Stop-With (Msg '需要 -Path（worktree 資料夾），或 -Repo 加 -Prune' 'Needs -Path (the worktree folder), or -Repo with -Prune') '' }
 $full = try { [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { $Path }
+# 在網路位置上、或 git 設定裡有網路路徑：不執行 git（避免連到其他電腦）
+$nr = @(Get-PccGitNetworkRisk -Path $full)
+if ($nr.Count) { Stop-With (Msg "這個 worktree 或它的專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "this worktree or its repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer") $full }
 if (-not (Test-Path -LiteralPath $full -PathType Container)) { Stop-With (Msg "$full 不存在；資料夾已刪除時改用 -Repo <專案> -Prune" "$full does not exist; if the folder is already gone, use -Repo <repository> -Prune") $full }
 $rp = Invoke-PccGit -Repo $full -Arguments @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir') -TimeoutSeconds 30
 $lines = Get-PccGitLines $rp.Out

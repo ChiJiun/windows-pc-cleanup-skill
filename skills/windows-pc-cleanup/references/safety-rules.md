@@ -30,9 +30,10 @@ Approval covers only what was asked at that moment. For example, approving "Cate
 - Report estimates to make the numbers look better; report only measured values, and label any estimate as such.
 - Clean temp data or processes of AI tools, IDEs, or dev servers that are currently running.
 - Delete a whole git repository by script, or remove a worktree with `--force`. A repository marked `removable` is still deleted by the user.
-- Treat a repository as safe to delete when it has uncommitted, untracked or stashed changes, unpushed commits, no remote, gitignored files that exist only there (such as `.env`), or when the local remote-tracking record cannot confirm it is pushed (a branch without an upstream, an upstream ref that is gone, a record older than 30 days or of unknown age). Those are always `keep`.
+- Treat a repository as safe to delete when it has uncommitted, untracked or stashed changes, unpushed commits, no remote, gitignored files that exist only there (such as `.env`), or when the local remote-tracking record cannot confirm it is pushed (a branch without an upstream, an upstream ref that is gone, a record older than 30 days or of unknown age, a branch not merged into the default branch, commits only on local tags or other non-branch refs). Those are always `keep`.
 - Remove a worktree when it, or its git admin folder (`.git/worktrees/<name>`), contains junctions or symbolic links, or when it contains another git repository; delete a project artifact folder that contains a `.git` or a bare repository.
 - Run commands named in a repository's own git config (fsmonitor, filters, hooks) while scanning or removing, or run any network git command (`fetch`, `ls-remote`, `push`) in a repository; see `cleanup-catalog.md`. When current remote status is needed, the user runs `git fetch` themselves and scans again.
+- Run git in a repository that is on a network location or whose files name a network path (UNC path, `file://host/`, network drive); git would connect to that computer. Such repositories are `keep` (`network-path`).
 - Change git's safety settings (for example `safe.directory`) to read a repository git refuses.
 
 ## Dry runs and logging

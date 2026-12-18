@@ -10,7 +10,7 @@
 
 | 階段 | 內容 |
 |---|---|
-| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（涵蓋所有瀏覽器設定檔、通訊軟體與開發工具；npm／pip／uv／pnpm／go 用官方指令查實際位置；會辨識 junction 實際所在磁碟、程式是否使用中）、所有固定磁碟（含 C 槽）的大型檔案與資料夾大小、系統層項目（Windows.old、休眠檔／分頁檔、還原點、WinSxS、當機傾印等，需要管理員的值標成「需要管理員才能查看」而不會失敗）、已安裝程式與最後使用線索、開機啟動項與排程；用通則找快取、程式舊版本與大型資料（不需要逐一記住每個程式）；git 專案與 worktree（不連網，依上次 fetch 的遠端追蹤分支）判斷有沒有未推送、未合併或只在本機的內容，給出保留／可移除的判斷與可清的專案產物 |
+| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（涵蓋所有瀏覽器設定檔、通訊軟體與開發工具；npm／pip／uv／pnpm／go 用官方指令查實際位置；會辨識 junction 實際所在磁碟、程式是否使用中）、所有固定磁碟（含 C 槽）的大型檔案與資料夾大小、系統層項目（Windows.old、休眠檔／分頁檔、還原點、WinSxS、當機傾印等，需要管理員的值標成「需要管理員才能查看」而不會失敗）、已安裝程式與最後使用線索、開機啟動項與排程；用通則找快取、程式舊版本與大型資料（不需要逐一記住每個程式）；git 專案與 worktree（不 fetch、不使用網路協定，依上次 fetch 的遠端追蹤分支；設定指到網路路徑的專案會跳過）判斷有沒有未推送、未合併或只在本機的內容，給出保留／可移除的判斷與可清的專案產物 |
 | 分級建議 | A 類低風險快取、B 類要你判斷（虛擬機、模擬器、遊戲、舊環境、程式舊版本、已全部推送的 git 資料夾、專案產物）、C 類需系統管理員或只能你自己做 |
 | 清理 | 試跑 → 確認 → 執行；能進資源回收筒就不永久刪除；用官方指令與官方解除安裝程式 |
 | 檔案整理 | 依類型＋主題產生預覽、敏感檔集中並提醒、重複檔以 SHA256 判斷；附還原腳本 |
@@ -62,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDi
 powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # 不連網；需要最新狀態請先自己 git fetch
+powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # 不 fetch；需要最新狀態請先自己 git fetch
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```

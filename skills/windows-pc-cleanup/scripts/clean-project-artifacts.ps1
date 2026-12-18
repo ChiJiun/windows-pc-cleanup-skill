@@ -16,8 +16,12 @@ $failed = 0
 foreach ($p in $Path) {
     $full = try { [System.IO.Path]::GetFullPath($p).TrimEnd('\') } catch { $p }
     $reason = $null
-    $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
-    if (-not $item) { $reason = Msg '不存在' 'does not exist' }
+    # 網路位置或專案設定裡有網路路徑：不讀取、不執行 git（避免連到其他電腦）
+    $item = $null
+    if (Test-PccPathRemote $full) { $reason = Msg '在網路位置上' 'is on a network location' }
+    else { $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue }
+    if ($reason) { }
+    elseif (-not $item) { $reason = Msg '不存在' 'does not exist' }
     elseif (-not $item.PSIsContainer) { $reason = Msg '不是資料夾' 'is not a folder' }
     elseif (Test-PccReparsePoint $item) { $reason = Msg '是 junction 或符號連結' 'is a junction or symbolic link' }
     $kind = $null
@@ -34,6 +38,10 @@ foreach ($p in $Path) {
     }
     if (-not $reason) {
         $parent = Split-Path $full -Parent; $leaf = Split-Path $full -Leaf
+        $nr = @(Get-PccGitNetworkRisk -Path $parent)
+        if ($nr.Count) { $reason = Msg "專案設定裡有網路路徑（$($nr -join '；')），為避免連到其他電腦而沒有執行 git" "the repository settings contain network paths ($($nr -join '; ')); git was not run to avoid connecting to another computer" }
+    }
+    if (-not $reason) {
         $w = Invoke-PccGit -Repo $parent -Arguments @('rev-parse', '--is-inside-work-tree') -TimeoutSeconds 30
         if ($w.Code -ne 0 -or $w.Out.Trim() -ne 'true') { $reason = Msg '不在 git 專案裡，無法確認是產物' 'is not inside a git repository, so it cannot be confirmed as an artifact' }
         else {

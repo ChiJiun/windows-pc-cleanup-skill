@@ -34,7 +34,7 @@ cd src-tauri && cargo test
 
 ## Release
 
-Push a tag such as `app-v0.1.0`. `.github/workflows/release-app.yml` builds the portable exe, the console CLI (`pc-cleanup-cli.exe`) and the installer, writes `SHA256SUMS.txt`, and creates a **draft** release for a maintainer to review and publish.
+Push a tag such as `app-v0.2.0` (matching the version in `tauri.conf.json`). `.github/workflows/release-app.yml` builds the portable exe, the console CLI (`pc-cleanup-cli.exe`) and the installer, writes `SHA256SUMS.txt`, and creates a **draft** release for a maintainer to review and publish.
 
 ## Code signing
 
@@ -75,7 +75,7 @@ Set your account names in `src/funding.ts` (desktop app) and `.github/FUNDING.ym
 
 ### 發佈
 
-推送 `app-v0.1.0` 這類標籤後，`.github/workflows/release-app.yml` 會：
+推送 `app-v0.2.0` 這類標籤（版本要和 `tauri.conf.json` 一致）後，`.github/workflows/release-app.yml` 會：
 1. 建置免安裝版 exe、主控台版 CLI（`pc-cleanup-cli.exe`）與安裝檔。
 2. 產生 `SHA256SUMS.txt`。
 3. 建立**草稿** Release，由維護者檢查後再發佈。

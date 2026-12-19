@@ -813,14 +813,33 @@ function Get-PccDriveProblem([string]$Letter, [int]$Depth = 0) {
     $script:PccDriveCheck[$L] = $why
     $why
 }
+# 只做字串正規化（處理 .、..、多餘的分隔符號），不碰檔案系統。
+# GetFullPath 遇到含 ~ 的路徑會當成 8.3 短檔名、呼叫 GetLongPathName 查檔案系統（可能經 junction 或網路磁碟機連到外部主機），
+# 所以先把 ~ 換成佔位字元（Get-PccUnsafePathReason 已拒絕含佔位字元的輸入），正規化後再換回來；短檔名保持原樣，由呼叫端逐段檢查。
+function ConvertTo-PccLexicalFullPath([string]$Path) {
+    $ph = [string][char]0xE000
+    [System.IO.Path]::GetFullPath($Path.Replace('~', $ph)).Replace($ph, '~')
+}
+# 呼叫端傳入的路徑：相對路徑用目前資料夾補成完整路徑（Path.Combine 只做字串處理）；
+# 其他形式（UNC、\\?\、//主機、\ 開頭、C:相對路徑）原樣回傳，交給 Get-PccUnsafePathReason 拒絕。不碰檔案系統。
+function ConvertTo-PccArgPath([string]$Path) {
+    if (-not $Path -or $Path -match '^([A-Za-z]:|[\\/])') { return $Path }
+    $base = (Get-Location).ProviderPath
+    if (-not $base) { return $Path }
+    [System.IO.Path]::Combine($base, $Path)
+}
 function Get-PccUnsafePathReason([string]$Path, [int]$Depth = 0) {
     # 白名單：完整路徑必須是「X:\」開頭、所在磁碟通過 Get-PccDriveProblem，且沿途的 junction／符號連結目標也符合同樣條件。
     # 路徑尾端不存在的部分不檢查（git 開檔會在本機失敗）；其他讀不到的情況、其他種類的 reparse point 都不接受。沒問題回傳 $null。
+    # 順序：先只看字串（形式與字元），再只看磁碟代號（DriveType、QueryDosDevice），都通過後才正規化路徑、逐段讀屬性，
+    # 避免 UNC、網路磁碟機上的路徑在檢查前就被開啟（例如 GetFullPath 展開 8.3 短檔名時會經 SMB 連到外部主機）。
     if ($Depth -gt 8) { return 'too many nested links' }
     if (-not $Path) { return 'empty path' }
     if ($Path -notmatch '^[A-Za-z]:[\\/]') { return 'not an absolute path on a drive letter' }
-    if ($Path -match '[\x00-\x1f\x7f?*"<>|]' -or $Path.IndexOf(':', 2) -ge 0) { return 'contains characters that are not allowed in a local path' }
-    $full = try { [System.IO.Path]::GetFullPath($Path) } catch { return 'invalid path' }
+    if ($Path -match '[\x00-\x1f\x7f?*"<>|\uE000]' -or $Path.IndexOf(':', 2) -ge 0) { return 'contains characters that are not allowed in a local path' }
+    $dp = Get-PccDriveProblem $Path.Substring(0, 1) $Depth
+    if ($dp) { return $dp }
+    $full = try { ConvertTo-PccLexicalFullPath $Path } catch { return 'invalid path' }
     if ($full -notmatch '^[A-Za-z]:\\') { return 'not an absolute path on a drive letter' }
     $dp = Get-PccDriveProblem $full.Substring(0, 1) $Depth
     if ($dp) { return $dp }

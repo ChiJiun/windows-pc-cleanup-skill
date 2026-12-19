@@ -34,6 +34,8 @@ export type ToolName =
   | "scan_system_items"
   | "scan_installed_apps"
   | "scan_dev_artifacts"
+  | "scan_git_projects"
+  | "scan_app_data"
   | "scan_startup"
   | "health_check"
   | "scan_memory"

@@ -10,7 +10,7 @@ pub enum Origin {
     Gui(isize),
     /// 外部 MCP 用戶端
     Mcp,
-    /// 命令列模式（pc-cleanup.exe --cli，通常是不支援 MCP 的 agent 或腳本）
+    /// 命令列模式（pc-cleanup-cli.exe 或 pc-cleanup.exe --cli，通常是不支援 MCP 的 agent 或腳本）
     Cli,
 }
 
@@ -64,9 +64,9 @@ pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning:
     }
     if matches!(origin, Origin::Cli) {
         body.push_str(if zh {
-            "這個要求來自命令列（pc-cleanup.exe --cli，可能是 AI agent 或腳本）。\n\n"
+            "這個要求來自命令列（pc-cleanup-cli.exe 或 pc-cleanup.exe --cli，可能是 AI agent 或腳本）。\n\n"
         } else {
-            "This request comes from the command line (pc-cleanup.exe --cli, possibly an AI agent or a script).\n\n"
+            "This request comes from the command line (pc-cleanup-cli.exe or pc-cleanup.exe --cli, possibly an AI agent or a script).\n\n"
         });
     }
     body.push_str(&one_line(action));

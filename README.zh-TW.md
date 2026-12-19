@@ -24,7 +24,7 @@
 - 可選的 AI 助理：Claude、ChatGPT、Gemini、Grok、Ollama、LM Studio。
 - MCP server 模式（`pc-cleanup.exe --mcp`）。
 
-任何改動仍然要經過 Windows 確認視窗。git 專案掃描與通則掃描目前還沒有放進桌面版的畫面，要透過 skill 或腳本使用。建置好的版本會以 GitHub Release 草稿發佈。
+任何改動仍然要經過 Windows 確認視窗。git 專案掃描與通則掃描目前還沒有放進桌面版的畫面，可以透過 skill、腳本，或讓 agent 經 MCP／命令列呼叫（`scan_git_projects`、`scan_app_data`）使用。建置好的版本會以 GitHub Release 草稿發佈。
 
 ## 安裝
 

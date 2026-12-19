@@ -19,7 +19,7 @@ Docs and script output are available in English and Traditional Chinese (see [La
 
 ## Desktop app (preview)
 
-A standalone Windows app built on the same scripts lives in [`app/`](app/README.md): a cleanup wizard that works without AI, an optional AI assistant (Claude, ChatGPT, Gemini, Grok, Ollama, LM Studio), and an MCP server mode (`pc-cleanup.exe --mcp`). Every change still requires a Windows confirmation dialog. The app does not show the git project scan or the general-rule scan yet; those are in the skill and scripts. Builds are published as draft GitHub Releases.
+A standalone Windows app built on the same scripts lives in [`app/`](app/README.md): a cleanup wizard that works without AI, an optional AI assistant (Claude, ChatGPT, Gemini, Grok, Ollama, LM Studio), and an MCP server mode (`pc-cleanup.exe --mcp`). Every change still requires a Windows confirmation dialog. The app's screens do not show the git project scan or the general-rule scan yet; they are available in the skill and scripts, and to agents through MCP and the command line (`scan_git_projects`, `scan_app_data`). Builds are published as draft GitHub Releases.
 
 ## Installation
 

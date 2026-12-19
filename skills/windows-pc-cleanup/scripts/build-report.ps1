@@ -27,6 +27,19 @@ $apps = Read-PccJson (Join-Path $SessionDir 'installed-apps.json')
 $dev = Read-PccJson (Join-Path $SessionDir 'dev-artifacts.json')
 $appData = Read-PccJson (Join-Path $SessionDir 'app-data.json')
 $gitProj = Read-PccJson (Join-Path $SessionDir 'git-projects.json')
+# scan-git-projects.ps1 與 scan-dev-artifacts.ps1 都找到的建置產物：依正規化後的完整路徑合併，只在 Git 專案表格顯示一次，開發產物的合計扣掉
+function Get-PccReportKey([string]$Path) {
+    if (-not $Path) { return '' }
+    $p = $Path -replace '^\\\\\?\\', ''
+    try { $p = [System.IO.Path]::GetFullPath($p) } catch { }
+    $p.TrimEnd('\').ToLowerInvariant()
+}
+$gitArtKeys = @{}
+if ($gitProj -and $gitProj.PSObject.Properties['projects']) { foreach ($pr in @($gitProj.projects)) { foreach ($a in @($pr.Artifacts)) { if ($a -and $a.Path) { $gitArtKeys[(Get-PccReportKey $a.Path)] = $true } } } }
+$devDup = @{}
+if ($dev -and $dev.PSObject.Properties['gitRepoArtifacts'] -and $dev.gitRepoArtifacts) {
+    foreach ($g in @($dev.gitRepoArtifacts.items)) { if ($g -and $g.Path) { $k = Get-PccReportKey $g.Path; if ($gitArtKeys.ContainsKey($k)) { $devDup[$k] = $g } } }
+}
 $actions = @(Read-PccActions $SessionDir)
 $nowDrives = @(Get-PccDriveSnapshot)
 
@@ -237,7 +250,13 @@ if ($gitProj -and $gitProj.PSObject.Properties['projects'] -and @($gitProj.proje
         $notes = @()
         foreach ($a in @($pr.Artifacts)) {
             $rb = if ($a.Rebuild) { ' <span class="note">(' + (Enc $a.Rebuild) + ')</span>' } else { '' }
-            $notes += "$(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))$rb"
+            $both = ''
+            $dk = Get-PccReportKey $a.Path
+            if ($devDup.ContainsKey($dk)) {
+                $both = ' <span class="chip">' + (Msg '開發產物掃描也找到' 'also found by the build artifact scan') + '</span>'
+                if ($devDup[$dk].InUse) { $both += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' }
+            }
+            $notes += "$(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))$rb$both"
         }
         if ($pr.Links) { $notes += Enc (Msg "裡面有 $($pr.Links) 個連結，未展開" "$($pr.Links) links inside, not followed") }
         A ("<tr><td>{0}</td><td class=""num"">{1}</td><td>{2}</td><td>{3}</td></tr>" -f $what, (Enc (Sz $pr.Bytes)), (Enc $day), ($notes -join '<br>'))
@@ -284,10 +303,15 @@ if ($apps -and $apps.apps) {
 if ($dev -and $dev.PSObject.Properties['items']) {
     $devCat = @{ 'dev-build' = (Msg '建置產物' 'Build artifact'); 'ai-workspace' = (Msg 'AI 工作區' 'AI workspace'); 'image' = (Msg '映像／封存' 'Image/archive') }
     $dt = $dev.totals
-    $sum = Msg "合計 $(Format-PccSize $dt.bytes)（巢狀項目只算外層）；風險 A $(Format-PccSize $dt.byRisk.A)、B $(Format-PccSize $dt.byRisk.B)；看起來正在使用 $($dt.inUseCount) 項、$(Format-PccSize $dt.inUseBytes)。" "Total $(Format-PccSize $dt.bytes) (nested items counted once); risk A $(Format-PccSize $dt.byRisk.A), B $(Format-PccSize $dt.byRisk.B); looks in use: $($dt.inUseCount) items, $(Format-PccSize $dt.inUseBytes)."
+    # 和 Git 專案表格重複的產物：不在這裡顯示，合計也扣掉（大小只算一次）
+    $dupList = @($devDup.Values)
+    $dupBytes = [int64]0; $dupA = [int64]0; $dupB = [int64]0; $dupUseBytes = [int64]0; $dupUse = 0
+    foreach ($g in $dupList) { $dupBytes += [int64]$g.Bytes; if ($g.Risk -eq 'A') { $dupA += [int64]$g.Bytes } elseif ($g.Risk -eq 'B') { $dupB += [int64]$g.Bytes }; if ($g.InUse) { $dupUse++; $dupUseBytes += [int64]$g.Bytes } }
+    $sum = Msg "合計 $(Format-PccSize ([int64]$dt.bytes - $dupBytes))（巢狀項目只算外層）；風險 A $(Format-PccSize ([int64]$dt.byRisk.A - $dupA))、B $(Format-PccSize ([int64]$dt.byRisk.B - $dupB))；看起來正在使用 $([int]$dt.inUseCount - $dupUse) 項、$(Format-PccSize ([int64]$dt.inUseBytes - $dupUseBytes))。" "Total $(Format-PccSize ([int64]$dt.bytes - $dupBytes)) (nested items counted once); risk A $(Format-PccSize ([int64]$dt.byRisk.A - $dupA)), B $(Format-PccSize ([int64]$dt.byRisk.B - $dupB)); looks in use: $([int]$dt.inUseCount - $dupUse) items, $(Format-PccSize ([int64]$dt.inUseBytes - $dupUseBytes))."
+    if ($dupList.Count) { $sum += ' ' + (Msg "另有 $($dupList.Count) 個 git 專案裡的產物（$(Format-PccSize $dupBytes)）兩支掃描都找到，只列在上方「Git 專案」表格（標示「開發產物掃描也找到」），這裡的合計已扣除。" "$($dupList.Count) artifacts inside git repositories ($(Format-PccSize $dupBytes)) were found by both scans; they are shown only in the Git repositories table above (marked ""also found by the build artifact scan"") and are not included in this total.") }
     A ('<h3>{0}</h3><p class="note">{1}</p><p class="note">{2}</p>' -f (Msg '開發產物與 AI 工具工作區（只列出，未清理）' 'Build artifacts and AI tool workspaces (listed only, nothing cleaned)'), (Enc $sum), (Msg '這些項目不會被自動清理。標示「使用中」的項目（正在執行的 session、任務、建置）不能動；其他項目也要先和使用者確認「刪除前要先確認的事」。' 'None of these are cleaned automatically. Items marked "in use" (running sessions, tasks, builds) must not be touched; for the rest, go through the checklist with the user first.'))
     A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg '類別' 'Category'), (Msg '項目與路徑' 'Item and path'), (Msg '大小' 'Size'), (Msg '風險' 'Risk'), (Msg '最後寫入' 'Last write'), (Msg '建議做法與刪除前確認' 'Suggested method and checks'))
-    foreach ($d in (@($dev.items) | Select-Object -First 25)) {
+    foreach ($d in (@($dev.items | Where-Object { -not $devDup.ContainsKey((Get-PccReportKey $_.Path)) }) | Select-Object -First 25)) {
         $what = "$(Enc $d.Name)<div><code>$(Enc $d.Path)</code></div>"
         if ($d.InUse) { $what += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' + "<div class=""note"">$(Enc (@($d.InUseReasons) -join '; '))</div>" }
         $how = Enc $d.Method

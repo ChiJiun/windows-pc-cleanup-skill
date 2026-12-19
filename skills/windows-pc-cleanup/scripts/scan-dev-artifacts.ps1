@@ -1,6 +1,6 @@
 ﻿# 唯讀：找出 AI 工具工作區（Claude Code 暫存 session、Codex 任務、AI 桌面程式在 Packages 裡的快取）、大型映像／封存檔（稀疏檔以實際佔用計算），
-# 以及不在 git 專案裡的開發建置產物（Rust target、node_modules、Python venv 等），標出實際佔用、最後寫入、是否看起來正在使用、風險等級與建議清理方式。
-# scan-git-projects.ps1 掃描範圍（預設的開發資料夾）裡的 git 專案，裡面的產物由它列出，這裡只計數；範圍外的照常列出。加 -IncludeGitRepos 全部列出。
+# 以及開發建置產物（Rust target、node_modules、Python venv 等，git 專案裡的也列出並標出所屬專案），標出實際佔用、最後寫入、是否看起來正在使用、風險等級與建議清理方式。
+# 和 scan-git-projects.ps1 都找到的產物，由 build-report.ps1 依完整路徑合併成一筆。
 # 只讀取：不刪除、不搬移、不改設定；不執行 npm、cargo、git 等任何外部工具。
 # 結果只寫進工作階段資料夾的 dev-artifacts.json。掃整顆磁碟可能要數分鐘，建議在背景執行。
 param(
@@ -15,10 +15,8 @@ param(
     [int]$MinArchiveMB = 1024,
     # 小於這個大小的建置產物不逐項列出，只計入各類合計
     [int]$MinItemMB = 10,
-    # 也列出 git 專案（含 worktree）裡的建置產物；預設 scan-git-projects.ps1 掃描範圍裡的交給它列出
+    # 相容用，已沒有作用：git 專案裡的建置產物現在一律列出
     [switch]$IncludeGitRepos,
-    # scan-git-projects.ps1 的掃描範圍（它用 -Roots 時傳同樣的位置）；預設是它的預設開發資料夾。範圍外的 git 專案裡的產物仍由這裡列出
-    [string[]]$GitProjectRoots,
     # AI 工具工作區的位置；預設是 %TEMP%\claude、~\.claude\projects、文件\Codex（測試或特殊安裝時可以改）
     [string]$ClaudeTempDir,
     [string]$ClaudeProjectsDir,
@@ -33,9 +31,8 @@ $SessionDir = Get-PccSessionDir $SessionDir
 $t0 = Get-Date
 $recentCut = (Get-Date).AddHours(-$RecentHours)
 $minItem = [int64]$MinItemMB * 1MB
-# 分工的前提是旁邊有 scan-git-projects.ps1、scan-app-data.ps1；沒有時這支腳本自己列出，避免漏掉
+# 分工的前提是旁邊有 scan-app-data.ps1；沒有時這支腳本自己找 AppData 裡的 AI 程式快取，避免漏掉
 $hasGitProjects = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'scan-git-projects.ps1')
-if (-not $hasGitProjects) { $IncludeGitRepos = $true }
 $hasAppData = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'scan-app-data.ps1')
 
 if (-not ('PccDevWalker' -as [type])) {
@@ -144,7 +141,8 @@ public static class PccDevWalker {
 
     // 實際佔用：只有稀疏（SPARSE）或壓縮（COMPRESSED）的檔案才查 GetCompressedFileSizeW，其他檔案的名目大小就是實際大小
     static long RealSize(string full, long len, uint attr) {
-        if ((attr & (SPARSE | COMPRESSED)) == 0) return len;
+        // 符號連結等 reparse point 不查：GetCompressedFileSizeW 會開啟連結的目標
+        if ((attr & REPARSE) != 0 || (attr & (SPARSE | COMPRESSED)) == 0) return len;
         long a = PccDevNative.Allocated(full);
         return (a >= 0 && a < len) ? a : len;
     }
@@ -334,6 +332,7 @@ public static class PccDevWalker {
             return inherited;
         }
         // repoRoot：最外層的 git 專案資料夾（不在 git 專案裡時為 null）
+        static bool IsGit(string name) { return name.Equals(".git", StringComparison.OrdinalIgnoreCase); }
         void Hit(string path, string kind, int pf, int of, string repoRoot) {
             PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
             lock (res.Hits) res.Hits.Add(h);
@@ -378,13 +377,13 @@ public static class PccDevWalker {
                                 uint a = d.Attr;
                                 if ((a & DIR) != 0) {
                                     // .git 是 junction／符號連結也算 git 專案（不跟進）
-                                    if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; if (name == ".git") own |= F_GITDIR; continue; }
-                                    if (name == ".git") { own |= F_GITDIR; continue; }
+                                    if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; if (IsGit(name)) own |= F_GITDIR; continue; }
+                                    if (IsGit(name)) { own |= F_GITDIR; continue; }
                                     if (name == "conda-meta") own |= F_PYHOME;
                                     subs.Add(name);
                                     continue;
                                 }
-                                if (name == ".git") own |= F_GITFILE;
+                                if (IsGit(name)) own |= F_GITFILE;
                                 own |= FileFlag(name);
                                 if ((a & (OFFLINE | RECALL_ON_DATA)) != 0) continue;
                                 long thr = Threshold(name);
@@ -521,13 +520,25 @@ function Format-PccDate($d) { if ($null -eq $d -or $d -eq [datetime]::MinValue) 
 Write-Verbose ("[{0:N1}s] 根目錄" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 根目錄 ----
 if (-not $Roots) { $Roots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\" }) }
+# 只接受本機固定磁碟上的位置（不是 UNC、網路磁碟機、抽取式磁碟，路徑上的連結也不能指到這些地方）；先檢查再開啟
+$skippedPaths = New-Object System.Collections.Generic.List[object]
+function Test-PccLocalArg([string]$Path, [string]$Param) {
+    $full = try { [System.IO.Path]::GetFullPath($Path) } catch { $Path }
+    $why = Get-PccUnsafePathReason $full
+    if ($why) { $skippedPaths.Add([pscustomobject]@{ Param = $Param; Path = $Path; Reason = $why }); return $false }
+    $true
+}
+$Roots = @($Roots | Where-Object { Test-PccLocalArg $_ '-Roots' })
+if ($ClaudeTempDir -and -not (Test-PccLocalArg $ClaudeTempDir '-ClaudeTempDir')) { $ClaudeTempDir = $null; $noClaudeTemp = $true }
+if ($ClaudeProjectsDir -and -not (Test-PccLocalArg $ClaudeProjectsDir '-ClaudeProjectsDir')) { $ClaudeProjectsDir = $null }
+if ($CodexDirs) { $CodexDirs = @($CodexDirs | Where-Object { Test-PccLocalArg $_ '-CodexDirs' }); if (-not $CodexDirs) { $noCodex = $true } }
 $resolved = @(foreach ($r in $Roots) { $real = Resolve-PccRealPath $r; if ($real) { $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) } })
 $walkRoots = @($resolved | Where-Object { $x = Get-PccNorm $_; -not ($resolved | Where-Object { $o = Get-PccNorm $_; $o -ne $x -and $x.StartsWith($o + '\') }) } | Sort-Object { Get-PccNorm $_ } -Unique)
 
 # ---- AI 工具工作區的位置（走訪時跳過，另外逐一計算） ----
-if (-not $ClaudeTempDir -and $env:TEMP) { $ClaudeTempDir = Join-Path $env:TEMP 'claude' }
+if (-not $ClaudeTempDir -and -not $noClaudeTemp -and $env:TEMP) { $ClaudeTempDir = Join-Path $env:TEMP 'claude' }
 $claudeTemp = if ($ClaudeTempDir) { Resolve-PccRealPath $ClaudeTempDir } else { $null }
-if (-not $CodexDirs) { $CodexDirs = @((Join-Path $env:USERPROFILE 'Documents\Codex'), (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex')) }
+if (-not $CodexDirs -and -not $noCodex) { $CodexDirs = @((Join-Path $env:USERPROFILE 'Documents\Codex'), (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex')) }
 $codexRoots = @($CodexDirs | ForEach-Object { Resolve-PccRealPath $_ } | Where-Object { $_ } | Sort-Object { Get-PccNorm $_ } -Unique)
 
 # 完全不進入：系統資料夾、資源回收筒、系統還原資料，以及另外計算的 AI 工作區
@@ -640,32 +651,9 @@ $kindInfo = @{
 Write-Verbose ("[{0:N1}s] 建置產物" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 建置產物 ----
 $hits = @(@($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique)
-# git 專案裡的產物：scan-git-projects.ps1 也會找到並列出的（在它的掃描範圍裡、它認得的產物）就交給它（git-projects.json），
-# 這裡只計數，避免重複列出與重複加總；它找不到的（範圍外、路徑上有它不進入的資料夾、它不認得的種類）照常在這裡列出
-$gitScope = @(); $gitExcluded = @()
-if (-not $IncludeGitRepos) {
-    $gitScope = @(if ($GitProjectRoots) { foreach ($g in $GitProjectRoots) { Get-PccResolved $g } } else { (Get-PccGitDefaultRoots).Roots })
-    $gitExcluded = @(Get-PccGitScanExcludedPaths)
-}
-function Test-PccListedByGitScan($Hit) {
-    # 判斷 scan-git-projects.ps1 會不會找到這個產物所在的 git 專案：看最外層的專案資料夾（RepoRoot）
-    $repo = $Hit.RepoRoot
-    if (-not $repo) { return $false }
-    foreach ($g in $gitScope) {
-        if (-not (Test-PccUnder $repo $g)) { continue }
-        if (@($gitExcluded | Where-Object { $_ -and -not (Test-PccUnder $g $_) -and (Test-PccUnder $repo $_) }).Count) { return $false }
-        # 找專案時它不進入這些名稱的資料夾（下載、桌面、Temp、OneDrive、AppData），路徑上有的專案它找不到；專案裡面的產物則不受影響
-        $rel = $repo.Substring([math]::Min($repo.Length, $g.TrimEnd('\').Length)).Trim('\')
-        if ($rel) { foreach ($s in $rel.Split('\')) { foreach ($n in $script:PccGitScanSkipNames) { if ($s -like $n) { return $false } } } }
-        # 它只列出依名稱與專案檔認得的產物；CACHEDIR.TAG、dist 這類它不認得的，留在這裡列出
-        return [bool](Get-PccArtifactKind $Hit.Path)
-    }
-    $false
-}
-$inGitRepoSkipped = 0
-if ($gitScope.Count) {
-    $hits = @(foreach ($hh in $hits) { if ($hh.InRepo -and (Test-PccListedByGitScan $hh)) { $inGitRepoSkipped++ } else { $hh } })
-}
+# git 專案（含 worktree）裡的產物也一律列出，並標出所屬專案（InGitRepo、GitRepo）。scan-git-projects.ps1 也會列出其中一部分；
+# 不預測它會列出哪些（範圍、略過的名稱、深度都可能不同），兩份結果由 build-report.ps1 依完整路徑去重，寧可重複也不遺漏
+$gitRepoArts = New-Object System.Collections.Generic.List[object]
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}
 $allForTotal = New-Object System.Collections.Generic.List[object]
@@ -679,6 +667,7 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     $risk = $info.Risk
     if ($h.Kind -eq 'node-modules' -and -not ($h.ParentFlags -band [PccDevWalker]::F_LOCK)) { $risk = 'B' }
     $allForTotal.Add([pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; Category = 'dev-build'; Risk = $risk; InUse = $false })
+    $gr = $null; if ($h.InRepo) { $gr = [pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; GitRepo = $h.RepoRoot; Risk = $risk; InUse = $false }; $gitRepoArts.Add($gr) }
     if ($s.Bytes -lt $minItem) {
         if (-not $small.ContainsKey($h.Kind)) { $small[$h.Kind] = [pscustomobject]@{ Kind = $h.Kind; Label = $info.Label; Count = 0; Bytes = [int64]0 } }
         $small[$h.Kind].Count++; $small[$h.Kind].Bytes += [int64]$s.Bytes
@@ -687,7 +676,7 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     $reasons = @(Get-PccUsers -Path $h.Path -Project $project)
     $recent = [int64]$s.RecentBytes -gt 0
     if ($recent) { $reasons += (Msg "最近 $RecentHours 小時內有寫入" "written in the last $RecentHours hours") }
-    $allForTotal[$allForTotal.Count - 1].InUse = [bool]$reasons.Count
+    $allForTotal[$allForTotal.Count - 1].InUse = [bool]$reasons.Count; if ($gr) { $gr.InUse = [bool]$reasons.Count }
     $extra = [ordered]@{}
     if ($h.Kind -eq 'node-modules') { $extra.hasLockfile = [bool]($h.ParentFlags -band [PccDevWalker]::F_LOCK) }
     if ($h.Kind -eq 'python-venv') { $extra.projectHasRequirements = [bool]($h.ParentFlags -band ([PccDevWalker]::F_PYREQ -bor [PccDevWalker]::F_PYPROJ -bor [PccDevWalker]::F_SETUP)) }
@@ -696,6 +685,7 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
         Category = 'dev-build'; Kind = $h.Kind; Name = $info.Label; Path = $h.Path; Project = $project
         Bytes = [int64]$s.Bytes; Files = [int64]$s.Files; LastWrite = (Format-PccDate $s.NewestWrite)
         InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = $risk; Method = $info.Method; CheckBefore = @($info.Check); Extra = $extra
+        InGitRepo = [bool]$h.InRepo; GitRepo = $h.RepoRoot
     })
 }
 
@@ -934,7 +924,7 @@ foreach ($x in ($allForTotal | Sort-Object { (Get-PccNorm $_.Path).Length })) {
     $distinct.Add($x)
 }
 function Get-PccSum($rows) { $s = [int64]0; foreach ($r in $rows) { $s += [int64]$r.Bytes }; $s }
-$catNames = [ordered]@{ 'dev-build' = $(if ($IncludeGitRepos) { Msg '開發建置產物' 'Build artifacts' } else { Msg '開發建置產物（git 專案外）' 'Build artifacts (outside git repos)' }); 'ai-workspace' = (Msg 'AI 工具工作區' 'AI tool workspaces'); 'image' = (Msg '大型映像與封存' 'Large images and archives') }
+$catNames = [ordered]@{ 'dev-build' = (Msg '開發建置產物' 'Build artifacts'); 'ai-workspace' = (Msg 'AI 工具工作區' 'AI tool workspaces'); 'image' = (Msg '大型映像與封存' 'Large images and archives') }
 $byCat = [ordered]@{}; foreach ($k in $catNames.Keys) { $rows = @($distinct | Where-Object Category -eq $k); $byCat[$k] = [ordered]@{ bytes = (Get-PccSum $rows); count = @($allForTotal | Where-Object Category -eq $k).Count } }
 $byRisk = [ordered]@{}; foreach ($r in 'A', 'B', 'C') { $byRisk[$r] = Get-PccSum @($distinct | Where-Object Risk -eq $r) }
 $inUseRows = @($distinct | Where-Object InUse)
@@ -949,14 +939,16 @@ $result = [ordered]@{
     smallItems = @($small.Values | Sort-Object Bytes -Descending)
     excludedImages = $excluded.ToArray()
     walk = @($scans | ForEach-Object { [ordered]@{ root = $_.Root; seconds = [math]::Round($_.Seconds, 1); dirs = $_.Dirs; unreadableDirs = $_.Errors; skippedLinks = $_.SkippedLinks; depthLimitedDirs = $_.DepthLimited; toolManagedSkipped = $_.ToolZoneSkipped; unreadableSamples = @($_.DeniedSamples) } })
-    includeGitRepos = [bool]$IncludeGitRepos
     gitProjectsScriptFound = $hasGitProjects; appDataScriptFound = $hasAppData
-    inGitRepoSkipped = [int64]$inGitRepoSkipped; gitProjectScope = @($gitScope)
+    # git 專案裡的建置產物（含小於 MinItemMB、沒有逐項列出的）：build-report.ps1 用來和 git-projects.json 依路徑去重
+    gitRepoArtifacts = [ordered]@{ count = $gitRepoArts.Count; bytes = (Get-PccSum $gitRepoArts); items = @($gitRepoArts | Sort-Object Bytes -Descending) }
+    # 不在本機固定磁碟上而沒有掃的位置（例如 UNC、網路磁碟機）
+    skippedPaths = $skippedPaths.ToArray()
     processesWithReadableCwd = $cwdReadable
     notes = @(
         (Msg '全部只讀取：沒有刪除、搬移或修改任何檔案，也沒有執行 npm、cargo、git 等工具。' 'Read-only: nothing was deleted, moved or changed, and no npm, cargo, git or similar tool was run.'),
         (Msg '合計只算最外層的項目（例如 Codex 任務裡的映像不重複相加）。' 'Totals count only the outermost items (an image inside a Codex task is not added twice).'),
-        $(if ($IncludeGitRepos) { Msg 'git 專案與 worktree 裡的建置產物也一併列出（沒有 scan-git-projects.ps1，或指定了 -IncludeGitRepos）；不執行 git，推送與合併狀態不在這裡判斷。' 'Build artifacts inside git repositories and worktrees are listed too (scan-git-projects.ps1 is not available, or -IncludeGitRepos was given); whether worktrees are pushed or merged is not judged here.' } else { Msg 'scan-git-projects.ps1 掃描範圍（gitProjectScope）裡的 git 專案，裡面的建置產物由它列在 git-projects.json，這裡只計數（inGitRepoSkipped），不重複列出也不計入合計；範圍外的 git 專案裡的產物照常列出。兩支腳本都不執行 git，是否已推送要使用者自己確認。' 'Build artifacts inside git repositories within the scan-git-projects.ps1 scope (gitProjectScope) are listed by it in git-projects.json; here they are only counted (inGitRepoSkipped), not listed or added to the totals. Artifacts in repositories outside that scope are listed here. Neither script runs git; the user checks whether work is pushed.' }),
+        (Msg 'git 專案（含 worktree）裡的建置產物也列出，標 InGitRepo 與 GitRepo（最外層的專案資料夾）；gitRepoArtifacts 列出全部（含沒有逐項列出的小項目）。同一次也跑了 scan-git-projects.ps1 時，兩邊都找到的產物由 build-report.ps1 依完整路徑合併成一筆，大小只算一次。兩支腳本都不執行 git，是否已推送要使用者自己確認。' 'Build artifacts inside git repositories and worktrees are listed too, marked InGitRepo with GitRepo (the outermost repository folder); gitRepoArtifacts lists all of them, including small ones not listed individually. If scan-git-projects.ps1 ran in the same session, build-report.ps1 merges artifacts found by both into one entry by full path, so they are counted once. Neither script runs git; the user checks whether work is pushed.'),
         (Msg 'AI 工作區（Claude session、Codex 任務）裡的 git 專案記在 Extra.containsGitRepos；若 scan-git-projects.ps1 的掃描範圍也包含這些位置，同一個專案會同時出現在 git-projects.json，大小不要重複相加。所有大小都是實際佔用（稀疏或壓縮的檔案只算實際配置的空間，省下的部分在 Extra.sparseSavedBytes）。工作區裡的 worktree 要先用 git worktree remove；Extra.unreadableDirs 大於 0 時不能確定裡面沒有 git 專案。' 'git repositories inside AI workspaces (Claude sessions, Codex tasks) are recorded in Extra.containsGitRepos; if scan-git-projects.ps1 also covers these locations, the same repository appears in git-projects.json too, so do not add the sizes twice. All sizes are actual allocation (sparse or compressed files count only allocated space; the difference is in Extra.sparseSavedBytes). Remove worktrees inside a workspace with git worktree remove first; if Extra.unreadableDirs is above 0 it is not certain there is no git repository inside.'),
         (Msg 'AppData、.vscode、.cargo、site-packages、Python 安裝與 conda 環境等程式自己管理的位置裡的 node_modules、venv、__pycache__ 是程式的一部分，不列出。' 'node_modules, venvs and __pycache__ inside locations managed by programs (AppData, .vscode, .cargo, site-packages, Python installs, conda environments, ...) are part of those programs and are not listed.'),
         (Msg '「使用中」是根據程序的工作目錄、執行檔、命令列與最近的寫入時間推測；讀不到工作目錄的程序（其他使用者、32 位元、受保護程序）不會被偵測到。' '"In use" is inferred from process working directories, executables, command lines and recent writes; processes whose working directory cannot be read (other users, 32-bit, protected) are not detected.'),
@@ -979,7 +971,8 @@ Add-PccLine (Msg "開發產物與 AI 工作區合計：$(Format-PccSize $result.
 Add-PccLine ('  ' + ((@($catNames.Keys | ForEach-Object { (Msg "$($catNames[$_]) $(Format-PccSize $byCat[$_].bytes)（$($byCat[$_].count) 項）" "$($catNames[$_]) $(Format-PccSize $byCat[$_].bytes) ($($byCat[$_].count))") })) -join $sep)) -Force
 Add-PccLine ('  ' + (Msg "風險 A $(Format-PccSize $byRisk.A)$sep B $(Format-PccSize $byRisk.B)；看起來正在使用 $($inUseRows.Count) 項 $(Format-PccSize $result.totals.inUseBytes)（不能動，要先問使用者）" "Risk A $(Format-PccSize $byRisk.A)$sep B $(Format-PccSize $byRisk.B); looks in use: $($inUseRows.Count) items, $(Format-PccSize $result.totals.inUseBytes) (do not touch; ask the user first)")) -Force
 foreach ($s in $result.walk) { Add-PccLine ('  ' + (Msg "$($s.root)：$($s.seconds) 秒，$($s.dirs) 個資料夾，讀不到 $($s.unreadableDirs) 個，超過深度未進入 $($s.depthLimitedDirs) 個" "$($s.root): $($s.seconds) s, $($s.dirs) folders, $($s.unreadableDirs) unreadable, $($s.depthLimitedDirs) beyond depth")) -Force }
-if ($result.inGitRepoSkipped) { Add-PccLine ('  ' + (Msg "git 專案裡的建置產物 $($result.inGitRepoSkipped) 個未列出（在 scan-git-projects.ps1 的範圍裡，見 git-projects.json）" "$($result.inGitRepoSkipped) build artifacts inside git repositories not listed (within the scan-git-projects.ps1 scope; see git-projects.json)")) -Force }
+if ($result.gitRepoArtifacts.count) { Add-PccLine ('  ' + (Msg "其中 git 專案裡的建置產物 $($result.gitRepoArtifacts.count) 項、$(Format-PccSize $result.gitRepoArtifacts.bytes)；和 scan-git-projects.ps1 重複的會在報告中合併" "of which $($result.gitRepoArtifacts.count) build artifacts, $(Format-PccSize $result.gitRepoArtifacts.bytes), are inside git repositories; ones also found by scan-git-projects.ps1 are merged in the report")) -Force }
+foreach ($sk in $result.skippedPaths) { Add-PccLine ('  ' + (Msg "略過 $($sk.Param) $($sk.Path)：不在本機固定磁碟上（$($sk.Reason)）" "skipped $($sk.Param) $($sk.Path): not on a local fixed drive ($($sk.Reason))")) -Force }
 $inUseMark = Msg '［使用中］' '[IN USE]'
 foreach ($k in $catNames.Keys) {
     $rows = @($result.items | Where-Object Category -eq $k)

@@ -18,7 +18,8 @@ foreach ($p in $Path) {
     $reason = $null
     # 網路位置或專案設定裡有網路路徑：不讀取、不執行 git（避免連到其他電腦）
     $item = $null
-    if (Test-PccPathRemote $full) { $reason = Msg '在網路位置上' 'is on a network location' }
+    $ur = Get-PccUnsafePathReason $full
+    if ($ur) { $reason = Msg "不在本機固定磁碟上，或路徑上的連結指到其他位置（$ur）" "is not on a local fixed drive, or a link on its path points elsewhere ($ur)" }
     else { $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue }
     if ($reason) { }
     elseif (-not $item) { $reason = Msg '不存在' 'does not exist' }

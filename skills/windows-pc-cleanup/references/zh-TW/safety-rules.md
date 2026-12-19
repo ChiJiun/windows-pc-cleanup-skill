@@ -33,7 +33,7 @@
 - 把有未提交、未追蹤、stash 的修改、未推送的提交、沒有遠端、只存在本機的被忽略檔案（例如 `.env`），或無法從本機的遠端追蹤紀錄確認已推送（有分支沒有 upstream、upstream 的 ref 已不存在、紀錄超過 30 天或時間不明、有分支沒合併進預設分支、有提交只在本機的 tag 或其他非分支 ref 上）的專案當成可以刪。這些一律是 `keep`。
 - 移除本身或它的 git 管理資料夾（`.git/worktrees/<名稱>`）裡有 junction、符號連結，或裡面有其他 git 專案的 worktree；刪除裡面有 `.git` 或 bare repo 的專案產物資料夾。
 - 掃描或移除時執行專案自己 git 設定裡指定的指令（fsmonitor、filter、hook），或在專案裡執行任何連網的 git 指令（`fetch`、`ls-remote`、`push`）；見 `cleanup-catalog.md`。需要最新的遠端狀態時，由使用者自己執行 `git fetch` 後重新掃描。
-- 對位在網路位置、或檔案裡寫了網路路徑（UNC 路徑、`file://主機/`、網路磁碟機）的專案執行 git；git 會連到那台電腦。檢查刻意採極保守規則：git 設定或指標檔裡任何一行含兩個連續的分隔字元（`https://` 這類網址協定除外）、`%(prefix)`、`file:` 或以反斜線結尾，以及無法確認的檔案或連結，也一律不執行 git。這類專案一律 `keep`（`network-path`／`unverified-paths`）。
+- 對位在網路位置、或檔案裡寫了網路路徑（UNC 路徑、`file://主機/`、網路磁碟機）的專案執行 git；git 會連到那台電腦。檢查採白名單：只有 repo 設定與指標檔裡寫的每個路徑都證明在本機固定磁碟上（不是 UNC 或裝置路徑、不在網路／抽取式／`subst` 到網路的磁碟上、路徑上的連結沒有指到其他地方）、檔案是一般的 UTF-8，而且其他設定行沒有像網路或裝置路徑的寫法（`https://` 這類網址協定以外的兩個連續分隔字元、`\??\`、`GLOBALROOT`、`%(prefix)`、`file:`、NUL 或以反斜線結尾），才執行 git。無法證明安全的一律不執行 git。這類專案一律 `keep`（`network-path`／`unverified-paths`）。
 - 到 `Downloads`（下載）、`Desktop`（桌面）、OneDrive、暫存資料夾或 `AppData` 裡找 git 專案。git 掃描預設只找常見的開發資料夾（見 cleanup-catalog）；`-Roots` 不要指到放來路不明檔案的地方。
 - 為了讀取 git 拒絕的專案而更改 git 的安全設定（例如 `safe.directory`）。
 

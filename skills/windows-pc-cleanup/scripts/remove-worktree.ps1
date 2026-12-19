@@ -47,7 +47,9 @@ if ($Prune) {
     # prune 會刪除 <git 目錄>\worktrees\<名稱> 管理資料夾：裡面有連結就不做
     $cd = Invoke-PccGit -Repo $Repo -Arguments @('rev-parse', '--path-format=absolute', '--git-common-dir') -TimeoutSeconds 30
     if ($cd.Code -ne 0 -or -not $cd.Out) { Stop-With ((Msg '無法取得 git 目錄：' 'could not find the git directory: ') + $cd.Err) $Repo }
-    $commonDir = ConvertTo-WinPath (@(Get-PccGitLines $cd.Out)[0])
+    # git 輸出的路徑要通過白名單（本機固定磁碟）才開啟
+    $commonDir = Get-PccSafeGitOutputPath (@(Get-PccGitLines $cd.Out)[0])
+    if (-not $commonDir) { Stop-With (Msg 'git 回報的 git 目錄不是允許的本機路徑' 'the git directory reported by git is not an allowed local path') $Repo }
     foreach ($l in $list) {
         if ($l -match '^Removing (?:worktrees/)?([^:]+):') {
             $p = Get-LinkProblem (Join-Path (Join-Path $commonDir 'worktrees') $Matches[1]) (Msg "worktree 紀錄 $($Matches[1])" "worktree record $($Matches[1])")
@@ -89,8 +91,10 @@ if ($problems.Count) { Stop-With ($problems -join (Msg '；' '; ')) $full }
 $rp = Invoke-PccGit -Repo $full -Arguments @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir') -TimeoutSeconds 30
 $lines = Get-PccGitLines $rp.Out
 if ($rp.Code -ne 0 -or $lines.Count -lt 3) { Stop-With ((Msg '不是 git worktree，或 git 無法讀取：' 'not a git worktree, or git could not read it: ') + $rp.Err) $full }
-$top = ConvertTo-WinPath $lines[0]; $gitDir = ConvertTo-WinPath $lines[1]; $common = ConvertTo-WinPath $lines[2]
-if ((Get-PccResolved $top) -ne $full) { Stop-With (Msg "這不是 worktree 的最上層資料夾（最上層是 $top）" "this is not the top folder of a worktree (the top is $top)") $full }
+# git 輸出的路徑要通過白名單（本機固定磁碟）才使用與開啟
+$top = Get-PccSafeGitOutputPath $lines[0]; $gitDir = Get-PccSafeGitOutputPath $lines[1]; $common = Get-PccSafeGitOutputPath $lines[2]
+if (-not $top -or -not $gitDir -or -not $common) { Stop-With (Msg "git 回報的路徑不是允許的本機路徑（$($lines -join '；')）" "git reported a path that is not an allowed local path ($($lines -join '; '))") $full }
+if ($top -ne $full) { Stop-With (Msg "這不是 worktree 的最上層資料夾（最上層是 $top）" "this is not the top folder of a worktree (the top is $top)") $full }
 if ($gitDir -eq $common) { Stop-With (Msg '這是專案的主資料夾，不是另外建立的 worktree；本工具不會刪除整個專案' 'this is the main folder of the repository, not an added worktree; this tool never deletes a whole repository') $full }
 
 # worktree 清單裡的資訊：鎖定、分支、主資料夾位置
@@ -101,7 +105,13 @@ foreach ($line in (Get-PccGitLines $wl.Out)) {
     if (-not $cur) { continue }
     if ($line -match '^branch refs/heads/(.+)$') { $cur.Branch = $Matches[1] } elseif ($line -eq 'detached') { $cur.Detached = $true } elseif ($line -match '^locked') { $cur.Locked = $true } elseif ($line -eq 'bare') { $cur.Bare = $true }
 }
-$me = $entries | Where-Object { (Get-PccResolved $_.Path) -eq $full } | Select-Object -First 1
+# worktree 清單裡任何一個路徑不是允許的本機路徑就不做（不還原、不開啟）
+foreach ($e in $entries) {
+    $sp = Get-PccSafeGitOutputPath $e.Path
+    if (-not $sp) { Stop-With (Msg "git 的 worktree 清單裡有不是允許的本機路徑：$($e.Path)" "git's worktree list has a path that is not an allowed local path: $($e.Path)") $full }
+    $e.Path = $sp
+}
+$me = $entries | Where-Object { $_.Path -eq $full } | Select-Object -First 1
 $mainWt = $entries | Where-Object { -not $_.Bare } | Select-Object -First 1
 if (-not $me) { Stop-With (Msg 'git 的 worktree 清單裡找不到這個資料夾' 'git''s worktree list does not include this folder') $full }
 if ($me.Locked) { Stop-With (Msg 'worktree 被鎖定（git worktree lock），請先確認為什麼要鎖定' 'the worktree is locked (git worktree lock); check why it was locked first') $full }

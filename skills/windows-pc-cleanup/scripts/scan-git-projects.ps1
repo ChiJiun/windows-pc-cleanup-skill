@@ -46,9 +46,11 @@ $rootSpecs = New-Object System.Collections.Generic.List[object]
 $scopeSkipped = @()
 if ($Roots) {
     foreach ($r in $Roots) {
-        if (-not (Test-Path -LiteralPath $r)) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'missing' }; continue }
-        $rp = Resolve-PccRealPath $r
-        if (Test-PccPathRemote $rp) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'network' }; continue }
+        # 先確認是本機固定磁碟上的路徑（白名單），才去開啟它；網路、抽取式磁碟等位置不掃
+        $rf = try { [System.IO.Path]::GetFullPath($r) } catch { $r }
+        if (Get-PccUnsafePathReason $rf) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'not-local' }; continue }
+        if (-not (Test-Path -LiteralPath $rf)) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'missing' }; continue }
+        $rp = Resolve-PccRealPath $rf
         $rootSpecs.Add(@{ Path = $rp; Depth = $MaxDepth; Skip = @($excludedPaths | Where-Object { -not (Test-PccUnder $rp $_) }) })
     }
 } else {
@@ -121,11 +123,16 @@ foreach ($p in $hitPaths) {
         $errorRepos.Add([pscustomobject]@{ Path = $p; Error = $code; Detail = ($r.Err -split "`n")[0] })
         continue
     }
-    # 短檔名（例如 RUNNER~1）與 junction 都還原成實際位置，各處比較路徑時才一致
-    $top = Get-PccResolved (ConvertTo-WinPath $lines[0])
+    # 短檔名（例如 RUNNER~1）與 junction 都還原成實際位置，各處比較路徑時才一致。
+    # git 輸出的路徑也要通過白名單（本機固定磁碟）才使用，PowerShell 不會去開啟不符合的路徑
+    $top = Get-PccSafeGitOutputPath (ConvertTo-WinPath $lines[0])
     $common = ConvertTo-WinPath $lines[1]
-    if (-not [System.IO.Path]::IsPathRooted($common)) { $common = [System.IO.Path]::GetFullPath((Join-Path $top $common)) }
-    $common = Get-PccResolved $common
+    if ($top -and $common -and $common -notmatch '^([A-Za-z]:|[\\/])') { $common = try { [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($top, $common)) } catch { $null } }
+    $common = Get-PccSafeGitOutputPath $common
+    if (-not $top -or -not $common) {
+        $errorRepos.Add([pscustomobject]@{ Path = $p; Error = 'unverified-paths'; Detail = "unverified: git reported a path that is not an allowed local path ($($lines[0]); $($lines[1]))" })
+        continue
+    }
     # 子資料夾裡剛好有 .git 檔案時，toplevel 可能不同；以 toplevel 為準
     $allTops.Add($top)
     $key = $common.ToLowerInvariant()
@@ -142,7 +149,12 @@ foreach ($g in $groups.Values) {
     $wts = New-Object System.Collections.Generic.List[object]
     $cur = $null
     foreach ($line in ("$($wl.Out)" -split "`r?`n")) {
-        if ($line -match '^worktree (.+)$') { $cur = [ordered]@{ Path = (Get-PccResolved (ConvertTo-WinPath $Matches[1])); Head = ''; Branch = ''; Detached = $false; Bare = $false; Locked = $false; Prunable = $false }; $wts.Add($cur); continue }
+        if ($line -match '^worktree (.+)$') {
+            # 不符合白名單的路徑不還原、不開啟，之後判為保留（unverified-paths）
+            $sp = Get-PccSafeGitOutputPath $Matches[1]
+            $cur = [ordered]@{ Path = $(if ($sp) { $sp } else { ConvertTo-WinPath $Matches[1] }); Unsafe = (-not $sp); Head = ''; Branch = ''; Detached = $false; Bare = $false; Locked = $false; Prunable = $false }
+            $wts.Add($cur); continue
+        }
         if (-not $cur) { continue }
         if ($line -match '^HEAD (\w+)') { $cur.Head = $Matches[1] }
         elseif ($line -match '^branch refs/heads/(.+)$') { $cur.Branch = $Matches[1] }
@@ -151,10 +163,10 @@ foreach ($g in $groups.Values) {
         elseif ($line -match '^locked') { $cur.Locked = $true }
         elseif ($line -match '^prunable') { $cur.Prunable = $true }
     }
-    if (-not $wts.Count) { foreach ($m in $g.Members) { $wts.Add([ordered]@{ Path = $m; Head = ''; Branch = ''; Detached = $false; Bare = $false; Locked = $false; Prunable = $false }) } }
+    if (-not $wts.Count) { foreach ($m in $g.Members) { $wts.Add([ordered]@{ Path = $m; Unsafe = $false; Head = ''; Branch = ''; Detached = $false; Bare = $false; Locked = $false; Prunable = $false }) } }
     $main = @($wts | Where-Object { -not $_.Bare })[0]
     $mainPath = if ($main) { $main.Path } else { $any }
-    $runIn = if (Test-Path -LiteralPath $mainPath) { $mainPath } else { $any }
+    $runIn = if ($main -and -not $main.Unsafe -and (Test-Path -LiteralPath $mainPath)) { $mainPath } else { $any }
 
     # ---- 遠端（不 fetch：只讀本機設定與遠端追蹤分支） ----
     $remoteNames = Get-PccGitLines (Invoke-PccGit -Repo $runIn -Arguments @('remote') -TimeoutSeconds 15).Out
@@ -176,7 +188,8 @@ foreach ($g in $groups.Values) {
         $lp = try { [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($mainPath, ($u -replace '/', '\'))).TrimEnd('\') } catch { $null }
         if (-not $lp) { continue }
         # junction 或短檔名的別名也還原成實際位置再比較（網路路徑在預檢就已擋下，這裡不會去讀）
-        if (-not (Test-PccPathRemote $lp) -and (Test-Path -LiteralPath $lp)) { $lp = Get-PccResolved $lp }
+        $lpSafe = Get-PccSafeGitOutputPath $lp
+        if ($lpSafe) { $lp = $lpSafe }
         $lp2 = $lp -replace '\\\.git$', ''
         if ($lp -ieq $mainPath -or $lp2 -ieq $mainPath -or $lp -ieq $g.Common -or (Test-PccUnder $lp $mainPath) -or (Test-PccUnder $lp $g.Common)) { $rn }
     })
@@ -281,14 +294,14 @@ foreach ($g in $groups.Values) {
     foreach ($w in $wts) {
         if ($w.Bare) { continue }
         $isMain = ($w.Path -eq $mainPath)
-        $exists = Test-Path -LiteralPath $w.Path
+        $exists = if ($w.Unsafe) { $true } else { Test-Path -LiteralPath $w.Path }
         $reasons = New-Object System.Collections.Generic.List[string]
         $info = [ordered]@{
             Path = $w.Path; IsMain = $isMain; Exists = $exists; Branch = $w.Branch; Detached = $w.Detached; Locked = $w.Locked; Prunable = $w.Prunable
             LastCommit = ''; LastWrite = ''; Modified = 0; Untracked = 0; Gitlinks = 0; IgnoredLocal = @(); Links = @(); HeadUnpushed = -1; HeadMerged = $false
             Bytes = [int64]0; Artifacts = @(); ArtifactBytes = [int64]0; Verdict = ''; Tier = ''; Reasons = @(); ReasonText = @()
         }
-        $netRisk = if ($exists) { @(Get-PccGitNetworkRiskCached $w.Path) } else { @() }
+        $netRisk = if ($w.Unsafe) { @("unverified: git reported a worktree path that is not an allowed local path ($($w.Path))") } elseif ($exists) { @(Get-PccGitNetworkRiskCached $w.Path) } else { @() }
         $walk = $null
         if ($exists -and -not $netRisk.Count) {
             # 大小：不重複計算放在這個資料夾裡的其他 worktree 或專案

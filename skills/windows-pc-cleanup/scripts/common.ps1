@@ -110,6 +110,8 @@ public class PccBucket { public string Parent; public string Path; public bool L
 public class PccWalkResult {
     public string Root; public long Bytes; public long Files; public long Dirs; public int Errors; public int SkippedLinks;
     public long CloudOnlyBytes; public long CloudOnlyFiles; public long OldBytes; public long OldFiles; public double Seconds;
+    // NewestFileTime：走訪到的檔案（不含只在雲端的檔案）中最新的修改時間（FILETIME；0 表示沒有檔案）
+    public long NewestFileTime;
     public List<string> DeniedSamples = new List<string>();
     public List<PccBigFile> BigFiles = new List<PccBigFile>();
     public List<PccBucket> Buckets = new List<PccBucket>();
@@ -190,7 +192,7 @@ public static class PccWalker {
         PccBucket Bucket(int i) { lock (res.Buckets) { return res.Buckets[i]; } }
 
         public void Run() {
-            long bytes = 0, files = 0, dirs = 0, cloudB = 0, cloudF = 0, oldB = 0, oldF = 0; int errors = 0, links = 0;
+            long bytes = 0, files = 0, dirs = 0, cloudB = 0, cloudF = 0, oldB = 0, oldF = 0, newest = 0; int errors = 0, links = 0;
             List<KeyValuePair<string, int[]>> kids = new List<KeyValuePair<string, int[]>>();
             while (true) {
                 KeyValuePair<string, int[]> cur;
@@ -229,6 +231,7 @@ public static class PccWalker {
                             dirBytes += len; dirFiles++;
                             long wt = ((long)(uint)d.Written.dwHighDateTime << 32) | (uint)d.Written.dwLowDateTime;
                             if (wt < oldCut) { oldB += len; oldF++; }
+                            if (wt > newest && wt <= MaxFileTime) newest = wt;
                             if (minBig > 0 && len >= minBig) {
                                 PccBigFile f = new PccBigFile(); f.Path = full; f.Bytes = len;
                                 f.LastWrite = SafeFileTime(wt);
@@ -253,6 +256,7 @@ public static class PccWalker {
             lock (res) {
                 res.Bytes += bytes; res.Files += files; res.Dirs += dirs; res.Errors += errors; res.SkippedLinks += links;
                 res.CloudOnlyBytes += cloudB; res.CloudOnlyFiles += cloudF; res.OldBytes += oldB; res.OldFiles += oldF;
+                if (newest > res.NewestFileTime) res.NewestFileTime = newest;
             }
         }
     }
@@ -586,4 +590,319 @@ function Remove-PccTree {
         } catch { $errors++; if (-not $firstError) { $firstError = $_.Exception.Message } }
     }
     if ($errors) { throw (Msg "有 $errors 個項目無法刪除（被占用或沒有權限）：$firstError" "$errors items could not be deleted (in use or access denied): $firstError") }
+}
+
+# ---- 依名稱找資料夾（git 專案、快取資料夾的通則掃描共用） ----
+function Initialize-PccFinder {
+    # 廣度優先走訪，找出名稱符合的項目。規則與 PccWalker 一致：不跟隨 junction／符號連結（名稱代理類型的 reparse point）。
+    # 找到的資料夾本身不再往下走（例如找到 Cache 就不進 Cache 裡面），但它的上層會繼續往下，
+    # 所以 repo 裡的 .claude\worktrees\<名稱> 這類放在專案底下的 worktree 也找得到。
+    if ('PccFinder' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
+public class PccFindHit { public string Path; public string Parent; public string Name; public bool IsDir; public bool IsLink; public int Depth; }
+public class PccFindResult { public List<PccFindHit> Hits = new List<PccFindHit>(); public bool Truncated; public long Dirs; public int Errors; public int SkippedLinks; }
+public static class PccFinder {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct FindData {
+        public uint Attr; public FT Created; public FT Accessed; public FT Written;
+        public uint SizeHigh; public uint SizeLow; public uint Reserved0; public uint Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AltName;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindFirstFileExW(string name, int infoLevel, out FindData data, int searchOp, IntPtr filter, int flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool FindNextFileW(IntPtr h, out FindData data);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr h);
+    const uint DIR = 0x10, REPARSE = 0x400, NAME_SURROGATE = 0x20000000;
+    static string Long(string p) {
+        if (p.StartsWith(@"\\?\")) return p;
+        if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
+        return @"\\?\" + p;
+    }
+    static string Trim(string p) { string t = p.TrimEnd('\\'); return t.Length == 0 ? p : t; }
+
+    // root：起點。maxDepth：最多往下幾層（root 的子項目是第 1 層）。match：要找的名稱（不分大小寫）。
+    // matchFiles：檔案也算（git worktree 的 .git 是檔案）。skipNames：不進入的資料夾名稱（以 * 結尾的是名稱前綴）。skipPaths：不進入的完整路徑。
+    // maxDirs：最多列舉幾個資料夾，超過就停止並標記 Truncated。
+    // reportLinks：名稱符合的 junction／符號連結（資料夾或檔案）也列入 Hits（IsLink = true），但不跟進、不讀內容；預設略過。
+    public static PccFindResult Find(string root, int maxDepth, string[] match, bool matchFiles, string[] skipNames, string[] skipPaths, long maxDirs) {
+        return Find(root, maxDepth, match, matchFiles, skipNames, skipPaths, maxDirs, false);
+    }
+    public static PccFindResult Find(string root, int maxDepth, string[] match, bool matchFiles, string[] skipNames, string[] skipPaths, long maxDirs, bool reportLinks) {
+        PccFindResult res = new PccFindResult();
+        HashSet<string> m = new HashSet<string>(match ?? new string[0], StringComparer.OrdinalIgnoreCase);
+        HashSet<string> sn = new HashSet<string>(skipNames ?? new string[0], StringComparer.OrdinalIgnoreCase);
+        List<string> snPrefix = new List<string>();
+        foreach (string s in sn) if (s.Length > 1 && s.EndsWith("*")) snPrefix.Add(s.Substring(0, s.Length - 1));
+        HashSet<string> sp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (skipPaths != null) foreach (string s in skipPaths) if (!String.IsNullOrEmpty(s)) sp.Add(Trim(s));
+        Queue<KeyValuePair<string, int>> q = new Queue<KeyValuePair<string, int>>();
+        string r0 = Trim(root);
+        if (r0.EndsWith(":")) r0 += @"\";
+        q.Enqueue(new KeyValuePair<string, int>(r0, 0));
+        while (q.Count > 0) {
+            if (maxDirs > 0 && res.Dirs >= maxDirs) { res.Truncated = true; break; }
+            KeyValuePair<string, int> cur = q.Dequeue();
+            string dir = cur.Key; int depth = cur.Value;
+            FindData d;
+            IntPtr h = FindFirstFileExW(Long(dir.TrimEnd('\\') + @"\*"), 1, out d, 0, IntPtr.Zero, 2);
+            if (h == new IntPtr(-1)) {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 2 && err != 18) res.Errors++;
+                continue;
+            }
+            res.Dirs++;
+            try {
+                do {
+                    string name = d.Name;
+                    if (name == "." || name == "..") continue;
+                    bool isDir = (d.Attr & DIR) != 0;
+                    string full = dir.TrimEnd('\\') + @"\" + name;
+                    bool isLink = (d.Attr & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0;
+                    if (reportLinks && isLink && m.Contains(name)) {
+                        PccFindHit lh = new PccFindHit(); lh.Path = full; lh.Parent = dir; lh.Name = name; lh.IsDir = isDir; lh.IsLink = true; lh.Depth = depth + 1;
+                        res.Hits.Add(lh);
+                        continue;
+                    }
+                    if (isDir && isLink) { res.SkippedLinks++; continue; }
+                    if (m.Contains(name) && (isDir || matchFiles)) {
+                        PccFindHit hit = new PccFindHit(); hit.Path = full; hit.Parent = dir; hit.Name = name; hit.IsDir = isDir; hit.IsLink = isLink; hit.Depth = depth + 1;
+                        res.Hits.Add(hit);
+                        continue;
+                    }
+                    if (!isDir) continue;
+                    if (sn.Contains(name) || sp.Contains(full)) continue;
+                    bool pre = false;
+                    foreach (string x in snPrefix) if (name.StartsWith(x, StringComparison.OrdinalIgnoreCase)) { pre = true; break; }
+                    if (pre) continue;
+                    if (depth + 1 < maxDepth) q.Enqueue(new KeyValuePair<string, int>(full, depth + 1));
+                } while (FindNextFileW(h, out d));
+            } catch (Exception) { res.Errors++; }
+            finally { FindClose(h); }
+        }
+        return res;
+    }
+}
+'@
+}
+
+function Find-PccNamedItems {
+    param([string]$Root, [int]$MaxDepth = 8, [string[]]$Match, [switch]$MatchFiles, [string[]]$SkipNames = @(), [string[]]$SkipPaths = @(), [int64]$MaxDirs = 200000, [switch]$ReportLinks)
+    Initialize-PccFinder
+    [PccFinder]::Find($Root, $MaxDepth, [string[]]@($Match), [bool]$MatchFiles, [string[]]@($SkipNames), [string[]]@($SkipPaths), $MaxDirs, [bool]$ReportLinks)
+}
+
+# ---- 找 git 專案的預設範圍 ----
+# 預設只找常見的開發資料夾，不掃整個使用者資料夾或磁碟根目錄：下載、桌面、OneDrive、暫存、AppData 這類放別人給的檔案或同步資料的地方不找，
+# 這些地方的專案常常來自別人，列出來也沒有幫助。使用者可用 -Roots 自己指定其他位置。
+$script:PccGitScanSkipNames = @('Downloads', 'Desktop', '桌面', '下載', 'Temp', 'OneDrive', 'OneDrive - *', 'AppData')
+$script:PccGitDevFolderNames = @('source', 'repos', 'Code', 'Projects', 'dev', 'GitHub')
+$script:PccGitDriveFolderNames = @('Code', 'src', 'repos', 'Projects', 'dev', 'GitHub')
+function Get-PccGitScanExcludedPaths {
+    # 不找 git 專案的位置（完整路徑）：下載、桌面、OneDrive、暫存資料夾、AppData
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('LocalApplicationData'), [Environment]::GetFolderPath('ApplicationData'),
+            $env:TEMP, $env:TMP, $env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($f) { $list.Add($f.TrimEnd('\')) } }
+    $dlKey = '{374DE290-123F-4565-9164-39C4925E467B}'
+    $dl = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name $dlKey -ErrorAction SilentlyContinue).$dlKey
+    if ($dl) { $list.Add($dl.TrimEnd('\')) }
+    if ($env:USERPROFILE) {
+        foreach ($n in 'Downloads', 'Desktop', 'AppData', 'OneDrive') { $list.Add([System.IO.Path]::Combine($env:USERPROFILE, $n)) }
+        # 商用帳號的「OneDrive - 公司名」
+        foreach ($d in @(Get-ChildItem -LiteralPath $env:USERPROFILE -Directory -Force -Filter 'OneDrive*' -ErrorAction SilentlyContinue)) { $list.Add($d.FullName) }
+    }
+    @($list | Select-Object -Unique)
+}
+function Get-PccGitDefaultRoots {
+    # 預設要找 git 專案的資料夾：使用者資料夾底下的 source、repos、Code、Projects、dev、GitHub 與「文件\GitHub」，
+    # 以及每顆磁碟根目錄的 Code、src、repos、Projects、dev、GitHub。只列出存在的資料夾；在 Excluded 底下、不在本機固定磁碟上的不列出（放在 Skipped）。
+    param([string]$UserProfile = $env:USERPROFILE, [string]$Documents = [Environment]::GetFolderPath('MyDocuments'),
+        [string[]]$DriveRoots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\" }), [string[]]$Excluded = (Get-PccGitScanExcludedPaths))
+    $cand = New-Object System.Collections.Generic.List[string]
+    if ($UserProfile) {
+        foreach ($n in $script:PccGitDevFolderNames) { $cand.Add([System.IO.Path]::Combine($UserProfile, $n)) }
+        $cand.Add([System.IO.Path]::Combine($UserProfile, 'Documents', 'GitHub'))
+    }
+    if ($Documents) { $cand.Add([System.IO.Path]::Combine($Documents, 'GitHub')) }
+    foreach ($d in $DriveRoots) { if ($d) { foreach ($n in $script:PccGitDriveFolderNames) { $cand.Add([System.IO.Path]::Combine($d, $n)) } } }
+    $roots = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $cand) {
+        # 先確認是本機固定磁碟上的路徑（白名單），才去開啟它
+        if (Get-PccUnsafePathReason $c) { $skipped.Add([pscustomobject]@{ Path = $c; Reason = 'not-local' }); continue }
+        if (-not (Test-Path -LiteralPath $c -PathType Container)) { continue }
+        $real = Resolve-PccRealPath $c
+        if (-not $real) { continue }
+        $real = Get-PccResolved $real
+        if (@($Excluded | Where-Object { $_ -and ((Test-PccUnder $real $_) -or (Test-PccUnder $c $_)) }).Count) { $skipped.Add([pscustomobject]@{ Path = $c; Reason = 'excluded' }); continue }
+        if (@($roots | Where-Object { Test-PccUnder $real $_ }).Count) { continue }
+        foreach ($r in @($roots | Where-Object { Test-PccUnder $_ $real })) { [void]$roots.Remove($r) }
+        $roots.Add($real)
+    }
+    [pscustomobject]@{ Roots = $roots.ToArray(); Skipped = $skipped.ToArray() }
+}
+
+# ---- 本機路徑檢查（掃描起點用） ----
+# 要掃描的位置必須在本機固定磁碟上：不是 UNC、網路磁碟機、抽取式磁碟、subst 到網路的磁碟，路徑上的 junction／符號連結也不能指到這些位置。
+# 只讀屬性與連結本身記錄的目標，不跟進連結去開啟目標。
+function Get-PccLinkTarget([string]$Path) {
+    # 只讀連結本身記錄的目標，不跟進；不是 junction／符號連結（例如 OneDrive 的雲端檔）時回傳 $null
+    try {
+        $i = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        $t = if ($i.PSObject.Properties['LinkTarget'] -and $i.LinkTarget) { $i.LinkTarget } elseif ($i.PSObject.Properties['Target']) { @($i.Target)[0] } else { $null }
+        if (-not $t) { return $null }
+        $t = "$t"
+        # \\?\、\??\ 前綴：UNC 改寫成 \\主機\…（會被判為網路），磁碟路徑去掉前綴
+        if ($t -match '^(?:\\\\\?\\|\\\?\?\\)UNC\\(.*)$') { return ('\\' + $Matches[1]) }
+        if ($t -match '^(?:\\\\\?\\|\\\?\?\\)([A-Za-z]:\\.*)$') { return $Matches[1] }
+        if ($t -match '^([A-Za-z]:|\\|/)') { return $t }
+        [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Path), $t)
+    } catch { $null }
+}
+function Initialize-PccDosDevice {
+    if ('PccDosDevice' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PccDosDevice {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint QueryDosDeviceW(string name, [Out] char[] buffer, int max);
+    // 磁碟代號（例如 "C:"）對應的裝置；subst 會是 \??\D:\資料夾 或 \??\UNC\主機\分享
+    public static string[] Query(string name) {
+        char[] buf = new char[32768];
+        uint n = QueryDosDeviceW(name, buf, buf.Length);
+        if (n == 0) return null;
+        return new string(buf, 0, (int)n).Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+    }
+}
+'@
+}
+function Get-PccDriveProblem([string]$Letter, [int]$Depth = 0) {
+    # 磁碟必須是本機固定磁碟（DriveType Fixed），且對應到本機的磁碟區（\Device\HarddiskVolumeN），
+    # 或 subst 到另一個也符合條件的本機路徑。沒問題回傳 $null。結果在同一個程序裡快取。
+    $L = $Letter.ToUpperInvariant()
+    if (-not $script:PccDriveCheck) { $script:PccDriveCheck = @{} }
+    if ($script:PccDriveCheck.ContainsKey($L)) { return $script:PccDriveCheck[$L] }
+    $why = $null
+    try {
+        $dt = (New-Object System.IO.DriveInfo $L).DriveType
+        if ($dt -ne [System.IO.DriveType]::Fixed) { $why = "drive ${L}: is $dt, not a fixed local drive" }
+    } catch { $why = "drive ${L}: could not be checked" }
+    if (-not $why) {
+        Initialize-PccDosDevice
+        $targets = [PccDosDevice]::Query("${L}:")
+        if (-not $targets) { $why = "drive ${L}: could not be queried" }
+        else {
+            foreach ($t in $targets) {
+                if ($t -match '^\\Device\\HarddiskVolume\d+$') { continue }
+                if ($t -match '^\\\?\?\\([A-Za-z]:\\.*)$' -and $Depth -lt 4) {
+                    $r = Get-PccUnsafePathReason $Matches[1] ($Depth + 1)
+                    if ($r) { $why = "drive ${L}: is substituted for $t ($r)"; break }
+                    continue
+                }
+                $why = "drive ${L}: maps to $t"; break
+            }
+        }
+    }
+    $script:PccDriveCheck[$L] = $why
+    $why
+}
+function Get-PccUnsafePathReason([string]$Path, [int]$Depth = 0) {
+    # 白名單：完整路徑必須是「X:\」開頭、所在磁碟通過 Get-PccDriveProblem，且沿途的 junction／符號連結目標也符合同樣條件。
+    # 路徑尾端不存在的部分不檢查（git 開檔會在本機失敗）；其他讀不到的情況、其他種類的 reparse point 都不接受。沒問題回傳 $null。
+    if ($Depth -gt 8) { return 'too many nested links' }
+    if (-not $Path) { return 'empty path' }
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return 'not an absolute path on a drive letter' }
+    if ($Path -match '[\x00-\x1f\x7f?*"<>|]' -or $Path.IndexOf(':', 2) -ge 0) { return 'contains characters that are not allowed in a local path' }
+    $full = try { [System.IO.Path]::GetFullPath($Path) } catch { return 'invalid path' }
+    if ($full -notmatch '^[A-Za-z]:\\') { return 'not an absolute path on a drive letter' }
+    $dp = Get-PccDriveProblem $full.Substring(0, 1) $Depth
+    if ($dp) { return $dp }
+    $cur = $full.Substring(0, 3)
+    foreach ($part in ($full.Substring(3) -split '\\' | Where-Object { $_ })) {
+        $cur = [System.IO.Path]::Combine($cur, $part)
+        $attr = $null
+        try { $attr = [System.IO.File]::GetAttributes($cur) }
+        catch [System.IO.FileNotFoundException] { return $null }
+        catch [System.IO.DirectoryNotFoundException] { return $null }
+        catch { return "could not read $cur" }
+        if ($attr -band [System.IO.FileAttributes]::ReparsePoint) {
+            $it = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+            $lt = if ($it -and $it.PSObject.Properties['LinkType']) { "$($it.LinkType)" } else { '' }
+            if ($lt -ne 'Junction' -and $lt -ne 'SymbolicLink') { return "reparse point that is not a junction or symbolic link: $cur" }
+            $t = Get-PccLinkTarget $cur
+            if (-not $t) { return "link target could not be read: $cur" }
+            $r = Get-PccUnsafePathReason $t ($Depth + 1)
+            if ($r) { return "link $cur -> ${t}: $r" }
+        }
+    }
+    $null
+}
+
+# 專案產物：資料夾名稱 + 同層必須有的標記檔（參考 kondo 的做法）。標記檔可用萬用字元。
+# 只用名稱與標記檔判斷，不問 git（不知道它是否被 .gitignore 排除），所以只列出大小供參考，不會自動刪除。
+$script:PccArtifactRules = @(
+    @{ name = 'node_modules'; markers = @('package.json'); kind = 'Node.js' }
+    @{ name = '.next'; markers = @('package.json'); kind = 'Next.js' }
+    @{ name = '.nuxt'; markers = @('package.json'); kind = 'Nuxt' }
+    @{ name = '.svelte-kit'; markers = @('package.json'); kind = 'SvelteKit' }
+    @{ name = '.angular'; markers = @('angular.json'); kind = 'Angular' }
+    @{ name = '.parcel-cache'; markers = @('package.json'); kind = 'Parcel' }
+    @{ name = '.turbo'; markers = @('package.json', 'turbo.json'); kind = 'Turborepo' }
+    @{ name = 'target'; markers = @('Cargo.toml'); kind = 'Rust' }
+    @{ name = 'target'; markers = @('pom.xml'); kind = 'Maven' }
+    @{ name = 'build'; markers = @('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'); kind = 'Gradle' }
+    @{ name = '.gradle'; markers = @('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'); kind = 'Gradle' }
+    @{ name = 'bin'; markers = @('*.csproj', '*.fsproj', '*.vbproj'); kind = '.NET' }
+    @{ name = 'obj'; markers = @('*.csproj', '*.fsproj', '*.vbproj'); kind = '.NET' }
+    @{ name = '.venv'; markers = @('pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'); kind = 'Python' }
+    @{ name = 'venv'; markers = @('pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile'); kind = 'Python' }
+    @{ name = '__pycache__'; markers = @('*.py'); kind = 'Python' }
+    @{ name = '.pytest_cache'; markers = @('pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini', 'setup.py'); kind = 'Python' }
+    @{ name = '.mypy_cache'; markers = @('pyproject.toml', 'mypy.ini', 'setup.cfg', 'setup.py'); kind = 'Python' }
+    @{ name = '.tox'; markers = @('tox.ini', 'pyproject.toml'); kind = 'Python' }
+    @{ name = '.dart_tool'; markers = @('pubspec.yaml'); kind = 'Dart/Flutter' }
+    @{ name = 'build'; markers = @('pubspec.yaml'); kind = 'Flutter' }
+    @{ name = '.zig-cache'; markers = @('build.zig'); kind = 'Zig' }
+    @{ name = 'zig-out'; markers = @('build.zig'); kind = 'Zig' }
+    @{ name = '_build'; markers = @('mix.exs'); kind = 'Elixir' }
+    @{ name = 'deps'; markers = @('mix.exs'); kind = 'Elixir' }
+    @{ name = '.stack-work'; markers = @('stack.yaml'); kind = 'Haskell' }
+    @{ name = 'dist-newstyle'; markers = @('*.cabal', 'cabal.project'); kind = 'Haskell' }
+    @{ name = 'vendor'; markers = @('composer.json'); kind = 'PHP' }
+    @{ name = 'Library'; markers = @('ProjectSettings'); kind = 'Unity' }
+    @{ name = 'Temp'; markers = @('ProjectSettings'); kind = 'Unity' }
+    @{ name = 'Intermediate'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = 'Binaries'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = 'DerivedDataCache'; markers = @('*.uproject'); kind = 'Unreal' }
+    @{ name = '.terraform'; markers = @('*.tf'); kind = 'Terraform' }
+)
+function Get-PccArtifactKind {
+    # 依名稱與同層的標記檔判斷是不是專案產物；不是時回傳 $null。Dir 是產物資料夾的完整路徑。
+    # junction／符號連結不算產物：它指向的是別處的資料。
+    param([string]$Dir)
+    $it = Get-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
+    if (-not $it -or -not $it.PSIsContainer -or (Test-PccReparsePoint $it)) { return $null }
+    $name = Split-Path $Dir -Leaf; $parent = Split-Path $Dir -Parent
+    foreach ($r in $script:PccArtifactRules) {
+        if ($r.name -ne $name) { continue }
+        foreach ($mk in $r.markers) {
+            if (@(Get-ChildItem -LiteralPath $parent -Filter $mk -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count) { return $r.kind }
+        }
+    }
+    return $null
+}
+
+# 專案產物重新產生的方式（列在掃描結果裡供參考）
+$script:PccArtifactRebuild = @{
+    'Node.js' = 'npm install / pnpm install / yarn'; 'Next.js' = 'next build'; 'Nuxt' = 'nuxt build'; 'SvelteKit' = 'vite build'; 'Angular' = 'ng build'
+    'Parcel' = 'parcel build'; 'Turborepo' = 'turbo run build'; 'Rust' = 'cargo build'; 'Maven' = 'mvn package'; 'Gradle' = 'gradle build'; '.NET' = 'dotnet build'
+    'Python' = 'pip install -r requirements.txt / uv sync'; 'Dart/Flutter' = 'flutter pub get'; 'Flutter' = 'flutter build'; 'Zig' = 'zig build'; 'Elixir' = 'mix deps.get && mix compile'
+    'Haskell' = 'stack build / cabal build'; 'PHP' = 'composer install'; 'Unity' = (Msg '用 Unity 重新開啟專案' 'reopen the project in Unity'); 'Unreal' = (Msg '用 Unreal 重新開啟或建置專案' 'reopen or rebuild the project in Unreal'); 'Terraform' = 'terraform init'
 }

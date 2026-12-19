@@ -28,6 +28,9 @@ Approval covers only what was asked at that moment. For example, approving "Cate
 - Try to bypass UIPI, UAC, or any other permission boundary (for example by scripting clicks on an elevated window).
 - Report estimates to make the numbers look better; report only measured values, and label any estimate as such.
 - Clean temp data or processes of AI tools, IDEs, or dev servers that are currently running.
+- Run git in a repository, or open any file inside `.git`, while scanning. `scan-git-projects.ps1` lists repositories from the file system only (names, sizes, times; no junction or symbolic link is followed), because a repository may come from someone else and its settings or pointer files can make git or PowerShell connect to another computer over SMB, or run commands named in the repository. Whether a repository is pushed is for the user to check with git themselves.
+- Delete a git repository, a worktree or project artifacts by script, or call a repository pushed or safe to delete. This version has no script for that; the user checks with git and deletes it themselves.
+- Look for git repositories in `Downloads`, `Desktop`, OneDrive, temp folders or `AppData`. By default the git scan looks only in common developer folders (see cleanup-catalog); `-Roots` must be on a local fixed drive and should not point at places with files of unknown origin.
 
 ## Dry runs and logging
 

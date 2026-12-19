@@ -51,7 +51,57 @@
 | `Minidump`、`MEMORY.DMP` | 磁碟清理 > 清理系統檔（「系統錯誤記憶體傾印檔案」「系統錯誤小型記憶體傾印檔案」） | 找藍色畫面原因要用；正在排查時先保留。讀取 Minidump 需要系統管理員 |
 | 縮圖快取 `thumbcache_*.db` | 磁碟清理的「縮圖」（或設定 > 儲存空間 > 暫存檔案） | 檔案總管開著時被鎖住；之後瀏覽資料夾會重新產生 |
 
-官方做法的來源：[刪除先前版本的 Windows](https://support.microsoft.com/en-us/windows/delete-your-previous-version-of-windows-f8b26680-e083-c710-b757-7567d69dbb74)、[停用與重新啟用休眠](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/disable-and-re-enable-hibernation)、[powercfg 選項](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options)、[判斷 WinSxS 實際大小](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder)、[清理 WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder)、[傳遞最佳化監視](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor)、[系統保護](https://support.microsoft.com/windows/system-protection-e9126e6e-fa64-4f5f-874d-9db90e57645a)、[磁碟清理](https://support.microsoft.com/en-us/kb/4026616)。
+官方做法的來源：[Compact OS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/compact-os)、[Playwright 瀏覽器](https://playwright.dev/docs/browsers)、[JetBrains IDE 資料夾](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html)、[Ollama CLI](https://docs.ollama.com/cli)、[刪除先前版本的 Windows](https://support.microsoft.com/en-us/windows/delete-your-previous-version-of-windows-f8b26680-e083-c710-b757-7567d69dbb74)、[停用與重新啟用休眠](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/disable-and-re-enable-hibernation)、[powercfg 選項](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options)、[判斷 WinSxS 實際大小](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/determine-the-actual-size-of-the-winsxs-folder)、[清理 WinSxS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder)、[傳遞最佳化監視](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-monitor)、[系統保護](https://support.microsoft.com/windows/system-protection-e9126e6e-fa64-4f5f-874d-9db90e57645a)、[磁碟清理](https://support.microsoft.com/en-us/kb/4026616)。
+
+## 依通則找到的項目（`scan-app-data.ps1`）
+
+本 skill 不需要認得每一個程式。它依各程式共通的規律找空間，遇到已知程式再附上程式自己的清理方式。
+
+| 規則 | 找到什麼 | 等級 | 做法 |
+|---|---|---|---|
+| 瀏覽器核心與顯示卡快取的名稱 | `AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`GrShaderCache`、`ShaderCache`、`DawnCache`、`D3DSCache`、`DXCache`、`GLCache`、`NV_Cache`、`VkCache`、`cache2`（Electron 與 Chromium 程式、瀏覽器、顯示卡驅動） | A | 關閉擁有它的程式（看 `RunningApps`）後用 `clear-folder.ps1`；會自動重建 |
+| 一般的快取名稱 | `Cache`、`Caches`、`CachedData`、`cache-v2`、Service Worker 的 `CacheStorage` | B | 通常可以清，但少數程式會在裡面放離線內容，先確認 |
+| `~\.cache\<工具>` | XDG 慣例的工具快取（pip、Hugging Face、uv…） | B | 優先用工具自己的清除指令 |
+| 舊版本 | 同一層只差版本號的資料夾；最新的保留，較舊的只有在 90 天（`-UnusedDays`）內沒有任何檔案變動時才列出 | B | 優先用程式自己的移除功能（見下表）；沒有的話確認不再使用舊版後再刪 |
+| 大型資料 | 使用者資料夾裡超過 500 MB 的點資料夾、`AppData` 裡超過 1 GB 的資料夾，附上 90 天沒動的比例 | B | 只列出給使用者判斷；模型庫、SDK 要用它們自己的工具清 |
+| 專案產物（`scan-git-projects.ps1`） | `node_modules`、`target`、`build`、`bin`／`obj`、`.venv`、`__pycache__`、`vendor`、Unity 的 `Library`、`.terraform`…，只依資料夾名稱與同層的專案檔判斷；因為掃描不執行 git，沒有確認是否被 `.gitignore` 排除 | B | 只列出大小。由使用者自己用 git（`git status --ignored`）確認被忽略後自己刪；之後用專案的安裝或建置指令重新產生 |
+
+已知程式與官方做法（列在 `Hint`）：
+
+| 程式 | 位置 | 官方做法 |
+|---|---|---|
+| Playwright 瀏覽器 | `%LOCALAPPDATA%\ms-playwright` | `npx playwright uninstall` 移除目前安裝用的瀏覽器，加 `--all` 移除所有安裝的瀏覽器；某個瀏覽器版本不再被任何安裝需要時，Playwright 也會自動刪除 |
+| JetBrains IDE | `%APPDATA%\JetBrains\<產品><版本>`（設定）、`%LOCALAPPDATA%\JetBrains\<產品><版本>`（快取） | 說明 > Delete Leftover IDE Directories。安裝新的主要版本時，超過 180 天沒更新的舊版快取與紀錄檔會自動刪除；設定與外掛資料夾要手動刪才會消失 |
+| Ollama 模型 | `~\.ollama\models` | `ollama ls` 再 `ollama rm <模型>`。不要手動刪 blob 檔案，模型之間會共用 |
+| DirectX／顯示卡著色器快取 | `%LOCALAPPDATA%\D3DSCache`、`NVIDIA\DXCache`、`AMD\DxCache` | 用磁碟清理勾選「DirectX 著色器快取」最安全；之後遊戲會重新編譯著色器，前幾次可能卡頓 |
+| 編輯器擴充功能 | `~\.vscode\extensions`、`~\.cursor\extensions` | 在編輯器的擴充功能頁面解除安裝 |
+| Android SDK 與模擬器 | `~\.android`、`%LOCALAPPDATA%\Android\Sdk` | Android Studio 的 Device Manager 與 SDK Manager |
+| Docker | `%LOCALAPPDATA%\Docker` | 先 `docker system df`，再 `docker system prune` 或 Docker Desktop 的清理功能 |
+| LM Studio、Hugging Face | `~\.lmstudio`、`~\.cache\huggingface` | LM Studio 的 My Models 頁面；`huggingface-cli delete-cache` |
+
+## Compact OS（`scan-system-items.ps1` 的 `compact-os` 項目）
+
+這是設定，不是要刪除的檔案：讓 Windows 把系統檔以壓縮方式存放。Microsoft 對 Windows 10 1607 的資料顯示可省下約 2.75～4.75 GB。由系統管理員用 `compact.exe /CompactOS:query` 查詢、`compact.exe /CompactOS:always` 開啟、`compact.exe /CompactOS:never` 關閉。只在系統磁碟很小或快滿時建議；讀取系統檔時要解壓縮，舊電腦可能稍慢。本 skill 只回報狀態；查詢指令只有英文輸出能直接判斷，其他語言時改看幾個常見系統檔有沒有被 WOF 壓縮（`likely-compact`／`likely-not-compact`）。
+
+## Git 專案（`scan-git-projects.ps1`）
+
+**這一版完全不執行 git，也不讀 `.git` 裡的任何檔案。** 掃描只從檔案系統列出專案：列舉名稱、讀取大小、屬性與修改時間，不跟進任何 junction／符號連結；不讀 `HEAD`、`config`、`FETCH_HEAD`、refs、索引或 `.git` 檔的內容。先前的版本會先檢查 git 可能讀的每個設定與指標檔再執行 git，但每一輪 review 都找到新的方法，讓 repo 可以使 git（或讀這些檔案的 PowerShell）經 SMB 連到其他電腦（可能送出 NTLM 認證），或執行 repo 裡指定的指令：設定、alternates 與 worktree 紀錄裡的 UNC 與裝置路徑、特殊編碼的檔案、`.git` 裡的檔案符號連結等。專案可能來自別人，所以掃描完全不碰它的內容。
+
+對每個含 `.git` 的資料夾（往下最多 `-MaxDepth` 層），`git-projects.json` 會列出：
+
+| 欄位 | 意思 |
+|---|---|
+| `Path` | 專案資料夾 |
+| `GitKind` | `dir`：`.git` 是資料夾（一般專案）。`file`：`.git` 是檔案（另外建立的 worktree 或子模組；沒有讀這個檔案，所以不知道屬於哪個專案）。`link`：`.git` 是 junction 或符號連結，標成「連結，未展開」 |
+| `Bytes` | 總大小：`WorkBytes`（`.git` 與產物以外的檔案）＋`GitBytes`（`.git` 是一般資料夾時的大小）＋`ArtifactBytes` |
+| `Artifacts` | 至少 `-MinArtifactMB`（10 MB）的專案產物：資料夾、種類、大小與重新產生的方式。只依資料夾名稱與同層的專案檔判斷，沒有檢查 `.gitignore` |
+| `LastWrite`、`Recent` | `.git`、產物與巢狀專案以外的檔案中最新的修改時間，以及是否在 `-RecentDays`（30）天內。這是檔案系統的時間，不是最後一次提交的時間 |
+| `Links` | 裡面有幾個 junction／符號連結；不跟進，也不計入它們指向的內容 |
+| `Nested` | 放在這個資料夾裡的其他專案（例如 `.claude\worktrees\<名稱>`、子模組）；各自另外列出，不重複計算 |
+
+沒有 `keep`／`removable` 的判斷。專案有沒有未提交、未追蹤、stash 的修改，或沒有推送的提交，本工具都不知道，文字與 HTML 輸出都會寫明「本工具不對 repo 執行 git，是否已推送請自行確認」。由使用者自己在專案裡確認，例如 `git status`、`git stash list`、`git log --branches --not --remotes`（信任這個專案時可先 `git fetch`），產物用 `git status --ignored`。這一版沒有腳本會刪除專案、worktree 或產物；由使用者自己刪除決定要刪的（worktree 用 `git worktree remove`，整個專案送資源回收筒）。
+
+**掃描的範圍。** 預設只找常見的開發資料夾：使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及每顆本機固定磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`（往下最多 `-MaxDepth` 層）。不論在哪一層，都不進入 `Downloads`（下載）、`Desktop`（桌面）、OneDrive（含商用帳號的「OneDrive - 公司名」資料夾）、暫存資料夾與 `AppData`。預設資料夾本身位在這些位置裡（例如「文件」被重新導向到 OneDrive）時會略過並列出。`-Roots` 可改掃其他位置（底下同名的資料夾仍然略過）；每個起點都必須在本機固定磁碟上，路徑上的 junction／符號連結也不能指到網路、抽取式或 `subst` 到網路的磁碟，否則略過（`not-local`）。不要把 `-Roots` 指到下載資料夾等放來路不明檔案的地方。JSON（`scope`）與文字輸出都會列出實際掃描與略過的資料夾。
 
 ## 已安裝程式（`scan-installed-apps.ps1`）
 

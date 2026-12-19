@@ -472,6 +472,26 @@ try {
     # 掃描起點的本機路徑檢查
     foreach ($v in @('\\127.0.0.1\c$\x', '//localhost/c$/x', '\??\UNC\127.0.0.1\c$\x', 'Z:x', 'C:\x::$DATA')) { Assert ([bool](Get-PccUnsafePathReason $v)) "掃描起點不接受 [$v]（$(Get-PccUnsafePathReason $v)）" }
     Assert ($null -eq (Get-PccUnsafePathReason $gRoot)) '本機固定磁碟上的資料夾可以當掃描起點'
+    # 含 ~ 的 UNC：GetFullPath 會把 ~ 當成短檔名、經 SMB 到該主機查長檔名，所以必須在任何檔案系統呼叫之前就拒絕（不存在的分享要等 2 秒以上）
+    foreach ($v in @('\\127.0.0.1\nosuchshare\ABCDEF~1', '//127.0.0.1/nosuchshare/ABCDEF~1', '\\?\C:\ABCDEF~1', '\\?\UNC\127.0.0.1\nosuchshare\ABCDEF~1', '\\.\C:\ABCDEF~1', 'C:ABCDEF~1')) {
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $why = Get-PccUnsafePathReason (ConvertTo-PccArgPath $v); $sw.Stop()
+        Assert ($why -and $sw.ElapsedMilliseconds -lt 1000) "惡意掃描起點 [$v] 在開啟前就被拒絕（$why；$($sw.ElapsedMilliseconds) ms）"
+    }
+    Assert ((ConvertTo-PccLexicalFullPath 'C:\PROGRA~1\a\..\b') -eq 'C:\PROGRA~1\b') '路徑正規化只處理字串，不展開短檔名（不查檔案系統）'
+    Assert ((ConvertTo-PccArgPath 'rel\x') -eq (Join-Path (Get-Location).ProviderPath 'rel\x') -and (ConvertTo-PccArgPath '\\h\s\x') -eq '\\h\s\x') '相對路徑用目前資料夾補齊；UNC 原樣交給檢查拒絕'
+    # 檢查順序：磁碟代號不是本機固定磁碟（例如網路磁碟機 Z:）時，不能進入路徑正規化或讀取屬性（用替身函式記錄呼叫順序）
+    $realDrive = ${function:Get-PccDriveProblem}; $realLex = ${function:ConvertTo-PccLexicalFullPath}
+    $script:pccOrder = @()
+    try {
+        ${function:Get-PccDriveProblem} = { param($Letter, $Depth) $script:pccOrder += "drive:$Letter"; "drive ${Letter}: is Network, not a fixed local drive" }
+        ${function:ConvertTo-PccLexicalFullPath} = { param($Path) $script:pccOrder += 'lexical'; $Path }
+        $why = Get-PccUnsafePathReason 'Z:\ABCDEF~1\x'
+    } finally { ${function:Get-PccDriveProblem} = $realDrive; ${function:ConvertTo-PccLexicalFullPath} = $realLex }
+    Assert ($why -match 'Network' -and ($script:pccOrder -join ',') -eq 'drive:Z') "網路磁碟機上的路徑只檢查磁碟代號就拒絕，不會先正規化路徑（呼叫順序：$($script:pccOrder -join ', ')）"
+    $scS4 = Join-Path $work 'gp-session-unc-short'
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $scOut4 = Run 'scan-git-projects.ps1' @('-SessionDir', $scS4, '-Roots', '\\127.0.0.1\nosuchshare\ABCDEF~1'); $sw.Stop()
+    $skS = @((Read-PccJson (Join-Path $scS4 'git-projects.json')).scope.skippedRoots)
+    Assert ($skS.Count -eq 1 -and $skS[0].Reason -eq 'not-local' -and $scOut4 -match '指定的位置都沒有掃描' -and $scOut4 -notmatch '預設的開發資料夾）') "scan-git-projects 的 -Roots 是含 ~ 的 UNC 時直接略過，並說明指定的位置都沒有掃描（$([int]$sw.Elapsed.TotalSeconds) 秒）"
     $jOut = Join-Path $work 'junction-to-unc'
     try {
         New-Item -ItemType Junction -Path $jOut -Target '\\127.0.0.1\c$\pcc-test-nowhere' -ErrorAction Stop | Out-Null
@@ -723,7 +743,7 @@ try {
     Assert (@($daEn.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') -and $_.Kind -eq 'rust-target' }).Count -eq 1) '相容參數 -IncludeGitRepos 仍可使用，列出 worktree 裡的 Rust target'
     # 不在本機固定磁碟上的位置（UNC）不開啟，記在 skippedPaths
     $uncSession = Join-Path $work 'dev-session-unc'
-    Run 'scan-dev-artifacts.ps1' @('-SessionDir', $uncSession, '-Roots', '\\127.0.0.1\c$\pcc-test-nowhere', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', '\\127.0.0.1\c$\pcc-test-codex', '-SkipAppCaches') | Out-Null
+    Run 'scan-dev-artifacts.ps1' @('-SessionDir', $uncSession, '-Roots', '\\127.0.0.1\nosuchshare\ABCDEF~1', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', '\\127.0.0.1\c$\pcc-test-codex', '-SkipAppCaches') | Out-Null
     $daUnc = Read-PccJson (Join-Path $uncSession 'dev-artifacts.json')
     Assert ($daUnc -and @($daUnc.skippedPaths).Count -eq 2 -and @($daUnc.walk).Count -eq 0 -and @($daUnc.items).Count -eq 0) "UNC 的 -Roots／-CodexDirs 不掃描，記在 skippedPaths（$(@($daUnc.skippedPaths).Count) 個）"
     # 程式自管位置（假的使用者資料夾裡的 ~\.codex、~\go）：git 專案裡的產物恢復判斷並列出（風險至少 B、加註），不在 git 專案裡的仍略過

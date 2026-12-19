@@ -31,9 +31,11 @@ $rootSpecs = New-Object System.Collections.Generic.List[object]
 $scopeSkipped = @()
 if ($Roots) {
     foreach ($r in $Roots) {
-        # 先確認是本機固定磁碟上的路徑（路徑上的連結也不能指到網路或抽取式磁碟），才去開啟它
-        $rf = try { [System.IO.Path]::GetFullPath($r) } catch { $r }
-        if (Get-PccUnsafePathReason $rf) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'not-local' }; continue }
+        # 先只用字串與磁碟代號確認是本機固定磁碟上的路徑（路徑上的連結也不能指到網路或抽取式磁碟），才去開啟它；
+        # GetFullPath 要放在檢查之後：路徑含 ~ 時它會查檔案系統展開短檔名，UNC 會在檢查前就連到外部主機
+        $ra = ConvertTo-PccArgPath $r
+        if (Get-PccUnsafePathReason $ra) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'not-local' }; continue }
+        $rf = try { [System.IO.Path]::GetFullPath($ra) } catch { $ra }
         if (-not (Test-Path -LiteralPath $rf -PathType Container)) { $scopeSkipped += [pscustomobject]@{ Path = $r; Reason = 'missing' }; continue }
         $rp = Get-PccResolved $rf
         $rootSpecs.Add(@{ Path = $rp; Skip = @($excludedPaths | Where-Object { -not (Test-PccUnder $rp $_) }) })
@@ -133,7 +135,7 @@ $result = [ordered]@{
 Save-PccJson $result (Join-Path $SessionDir 'git-projects.json')
 
 if ($Roots) { Msg '掃描範圍（-Roots 指定）：' 'Scanned (from -Roots):' } else { Msg '掃描範圍（預設的開發資料夾；下載、桌面、OneDrive、暫存、AppData 不掃，其他位置用 -Roots 指定）：' 'Scanned (default developer folders; Downloads, Desktop, OneDrive, temp and AppData are not scanned; use -Roots for other places):' }
-if ($rootInfo) { foreach ($ri in @($rootInfo)) { "  $($ri.Path)" } } else { Msg '  （沒有找到任何預設的開發資料夾）' '  (none of the default developer folders exist)' }
+if ($rootInfo) { foreach ($ri in @($rootInfo)) { "  $($ri.Path)" } } elseif ($Roots) { Msg '  （指定的位置都沒有掃描，原因見下方）' '  (none of the given places were scanned; see the reasons below)' } else { Msg '  （沒有找到任何預設的開發資料夾）' '  (none of the default developer folders exist)' }
 foreach ($sk in @($scopeSkipped)) { Msg "  略過：$($sk.Path)（$($sk.Reason)）" "  skipped: $($sk.Path) ($($sk.Reason))" }
 Msg "找到 $($projects.Count) 個 git 專案（含另外建立的 worktree 與子模組）。" "Found $($projects.Count) git repositories (including linked worktrees and submodules)."
 foreach ($pr in $projects) {

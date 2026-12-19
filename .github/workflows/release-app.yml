@@ -51,6 +51,8 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          # 由標籤觸發時，標籤必須是 app-v<tauri.conf.json 的版本>，避免 Release 名稱和檔名的版本對不上
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "app-v$version") { throw "標籤 $($env:GITHUB_REF_NAME) 和 tauri.conf.json 的版本 $version 不一致（應為 app-v$version）" }
           $rel = 'app/src-tauri/target/release'
           # 三個檔案都取自上一步 tauri build 的產出；CLI 就是安裝檔裡的同一個檔案，只改名
           $cli = Join-Path $rel 'pc-cleanup-cli.exe'

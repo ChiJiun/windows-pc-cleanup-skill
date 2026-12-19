@@ -134,6 +134,46 @@ fn arg_arr(a: &Value, k: &str) -> Vec<String> {
 
 // ---- 路徑 ----
 
+/// 只看字串：X:\ 或 X:/ 開頭的磁碟路徑，不含控制字元、? * " < > |，第 3 個字元之後也不能再有 :（擋 ADS）。
+/// 不呼叫任何檔案系統 API；UNC（\\主機、//主機）、\\?\、\\.\、C:相對路徑都不通過。
+fn is_drive_abs(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+        && !s[2..].contains(':')
+        && !s.chars().any(|c| c.is_control() || matches!(c, '?' | '*' | '"' | '<' | '>' | '|'))
+}
+
+/// AI／呼叫端提供、要交給 PowerShell 掃描的路徑：除了 is_drive_abs，也不能含 ~。
+/// 含 ~ 的路徑會被當成 8.3 短檔名，正規化時會查檔案系統展開長檔名（可能經 junction、網路磁碟機或 SMB 連到外部主機），
+/// 所以在交給腳本之前就拒絕。真正的磁碟種類與路徑上的連結由腳本的 Get-PccUnsafePathReason 再檢查。
+pub(crate) fn is_safe_scan_root(s: &str) -> bool {
+    is_drive_abs(s) && !s.contains('~')
+}
+
+/// 在建立工作階段、執行 PowerShell 或呼叫任何檔案系統 API 之前，先用字串檢查路徑參數；不合格就整個呼叫失敗
+/// （不只略過：略過全部 roots 會讓腳本改掃預設範圍或整顆磁碟，和呼叫端的意思不同）。
+pub(crate) fn check_path_args(name: &str, args: &Value, zh: bool) -> Result<(), String> {
+    let bad: Vec<String> = match name {
+        "scan_large_items" | "scan_dev_artifacts" | "scan_git_projects" => arg_arr(args, "roots").iter().map(|r| expand(r)).filter(|r| !is_safe_scan_root(r)).collect(),
+        "organize_plan" => arg_s(args, "root").filter(|r| !is_safe_scan_root(r)).into_iter().collect(),
+        "clear_folder" | "clean_old_files" => arg_s(args, "path").filter(|r| !is_drive_abs(r)).into_iter().collect(),
+        _ => vec![],
+    };
+    if bad.is_empty() {
+        return Ok(());
+    }
+    // 拒絕的路徑只顯示前幾項，控制字元換成空白，避免輸出被插入假說明
+    let shown: Vec<String> = bad.iter().map(|b| b.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()).collect();
+    Err(msg(
+        zh,
+        &format!("路徑參數不合格，沒有執行：只接受本機磁碟上 X:\\ 開頭的完整路徑，不能是 UNC（\\\\主機）、\\\\?\\ 等形式，也不能含 ~（短檔名）或 ? * \" < > | 等字元。被拒絕的路徑：{}", short_list(&shown, zh)),
+        &format!("Path argument rejected; nothing was run. Only absolute paths on a local drive starting with X:\\ are accepted: no UNC (\\\\host), \\\\?\\ or similar forms, no ~ (short names) and no ? * \" < > | characters. Rejected: {}", short_list(&shown, zh)),
+    ))
+}
+
 /// 解析成最終實際路徑（展開 junction、符號連結與 8.3 短檔名），去掉 \\?\ 前綴
 pub fn canonical(p: &Path) -> Option<PathBuf> {
     let c = std::fs::canonicalize(p).ok()?;
@@ -407,6 +447,22 @@ fn catalog_target(session: &Path, requested: Option<String>, action: &str, zh: b
         return Err(msg(zh, "請先執行 scan_cleanup_targets。", "Run scan_cleanup_targets first."));
     };
     let requested = requested.ok_or_else(|| msg(zh, "缺少 path。", "Missing path."))?;
+    let not_listed = || {
+        msg(
+            zh,
+            &format!("這個路徑不在可自動清理的清單裡（只能處理 scan_cleanup_targets 中 Action 為 {action} 的項目）：{requested}"),
+            &format!("This path is not on the list of folders that can be cleaned automatically (only scan_cleanup_targets items whose Action is {action}): {requested}"),
+        )
+    };
+    // 先只用字串比對清單（Path 或 RealPath），符合才 canonicalize：不在清單裡的路徑（例如 UNC、網路磁碟機）完全不會被開啟
+    let listed = is_drive_abs(&requested)
+        && targets.iter().any(|t| {
+            t.get("Action").and_then(|a| a.as_str()) == Some(action)
+                && ["RealPath", "Path"].iter().any(|k| t.get(*k).and_then(|p| p.as_str()).is_some_and(|p| same_path(Path::new(p), Path::new(&requested))))
+        });
+    if !listed {
+        return Err(not_listed());
+    }
     let req = canonical(Path::new(&requested)).ok_or_else(|| msg(zh, &format!("找不到路徑：{requested}"), &format!("Path not found: {requested}")))?;
     for t in targets {
         if t.get("Action").and_then(|a| a.as_str()) != Some(action) {
@@ -419,16 +475,13 @@ fn catalog_target(session: &Path, requested: Option<String>, action: &str, zh: b
             }
         }
     }
-    Err(msg(
-        zh,
-        &format!("這個路徑不在可自動清理的清單裡（只能處理 scan_cleanup_targets 中 Action 為 {action} 的項目）：{requested}"),
-        &format!("This path is not on the list of folders that can be cleaned automatically (only scan_cleanup_targets items whose Action is {action}): {requested}"),
-    ))
+    Err(not_listed())
 }
 
 pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Result<ToolResult, String> {
     let lang = core.lang();
     let zh = lang != "en";
+    check_path_args(name, args, zh)?;
     let root = scripts::ensure_extracted()?;
     let lang_arg = || PsArg::Str("Lang", lang.clone());
 
@@ -964,11 +1017,22 @@ mod tests {
         // git-projects.json 與 app-data.json 裡的路徑不在 cleanup-targets.json，clear_folder／clean_old_files 一律拒絕
         let base = std::env::temp_dir().join(format!("pcc-gitapp-{}", std::process::id()));
         let (repo, artifact, cache, old) = (base.join("repo"), base.join("repo").join("node_modules"), base.join("AppData").join("GPUCache"), base.join("AppData").join("Tool2024.1"));
-        for d in [&artifact, &cache, &old] {
+        let listed = base.join("AppData").join("Listed").join("Cache");
+        for d in [&artifact, &cache, &old, &listed] {
             std::fs::create_dir_all(d).unwrap();
         }
         let s = |p: &Path| p.to_string_lossy().into_owned();
-        std::fs::write(base.join("cleanup-targets.json"), json!({ "targets": [] }).to_string()).unwrap();
+        // 清單裡有別的項目（同一個 AppData 底下），新工具找到的路徑仍然不能清理
+        std::fs::write(
+            base.join("cleanup-targets.json"),
+            json!({ "targets": [
+                { "Id": "l", "Name": "L", "Path": s(&listed), "RealPath": s(&listed), "Risk": "A", "Action": "clear-folder" },
+                { "Id": "o", "Name": "O", "Path": s(&base.join("AppData")), "RealPath": s(&base.join("AppData")), "Risk": "A", "Action": "manual" }
+            ] })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(catalog_target(&base, Some(s(&listed)), "clear-folder", true).is_ok());
         std::fs::write(
             base.join("git-projects.json"),
             json!({ "projects": [{ "Path": s(&repo), "GitKind": "dir", "Artifacts": [{ "Path": s(&artifact), "Kind": "node_modules" }] }] }).to_string(),
@@ -982,6 +1046,62 @@ mod tests {
         for p in [&repo, &artifact, &cache, &old] {
             assert!(catalog_target(&base, Some(s(p)), "clear-folder", true).is_err(), "{}", p.display());
             assert!(catalog_target(&base, Some(s(p)), "clean-old-files", true).is_err(), "{}", p.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_roots_are_checked_as_strings_before_anything_runs() {
+        for ok in [r"C:\Users\a\Code", "D:/src", r"C:\", r"C:\a\..\b"] {
+            assert!(is_safe_scan_root(ok), "{ok}");
+        }
+        for bad in [
+            r"\\127.0.0.1\nosuchshare\ABCDEF~1",
+            "//127.0.0.1/nosuchshare/ABCDEF~1",
+            r"\\?\C:\x",
+            r"\\?\UNC\127.0.0.1\s\x",
+            r"\\.\C:\x",
+            r"\??\C:\x",
+            r"Z:\ABCDEF~1\x",
+            r"C:\PROGRA~1",
+            "C:x",
+            "C:",
+            r"\x",
+            "relative\\x",
+            r"C:\x::$DATA",
+            r"C:\x\*",
+            "C:\\x\r\n假說明",
+            "",
+        ] {
+            assert!(!is_safe_scan_root(bad), "{bad:?}");
+        }
+        // 每個接受路徑的唯讀工具都在執行前拒絕（check_path_args 只看字串，不呼叫檔案系統）
+        for name in ["scan_large_items", "scan_dev_artifacts", "scan_git_projects"] {
+            assert!(check_path_args(name, &json!({ "roots": [r"C:\ok", r"\\127.0.0.1\nosuchshare\ABCDEF~1"] }), true).is_err(), "{name}");
+            assert!(check_path_args(name, &json!({ "roots": r"C:\ok,\\127.0.0.1\s\x" }), true).is_err(), "{name} 逗號分隔字串");
+            assert!(check_path_args(name, &json!({ "roots": [r"C:\ok", "D:/src"] }), true).is_ok(), "{name}");
+            assert!(check_path_args(name, &json!({}), true).is_ok(), "{name}");
+        }
+        assert!(check_path_args("organize_plan", &json!({ "root": r"\\127.0.0.1\s\Downloads" }), true).is_err());
+        assert!(check_path_args("organize_plan", &json!({}), true).is_ok());
+        assert!(check_path_args("clear_folder", &json!({ "path": r"\\127.0.0.1\s\Cache" }), true).is_err());
+        assert!(check_path_args("clean_old_files", &json!({ "path": "//127.0.0.1/s/Temp" }), true).is_err());
+        assert!(check_path_args("scan_app_data", &json!({ "roots": [r"\\x\y"] }), true).is_ok(), "沒有路徑參數的工具不受影響");
+        // 錯誤訊息裡的控制字元換成空白
+        let e = check_path_args("scan_git_projects", &json!({ "roots": ["\\\\h\\s\n假說明"] }), true).unwrap_err();
+        assert!(!e.contains('\n'), "{e}");
+    }
+
+    #[test]
+    fn catalog_target_matches_strings_before_opening_paths() {
+        // UNC、\\?\ 或不在清單裡的路徑：只比對字串就拒絕（清單檔不存在的目標也不會被開啟）
+        let base = std::env::temp_dir().join(format!("pcc-catalog-unc-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("cleanup-targets.json"), json!({ "targets": [{ "Id": "u", "Name": "U", "Path": r"\\127.0.0.1\nosuchshare\x", "RealPath": r"\\127.0.0.1\nosuchshare\x", "Action": "clear-folder" }] }).to_string()).unwrap();
+        for p in [r"\\127.0.0.1\nosuchshare\x", r"\\127.0.0.1\nosuchshare\ABCDEF~1", r"\\?\UNC\127.0.0.1\nosuchshare\x", r"C:\not\listed"] {
+            let t = std::time::Instant::now();
+            assert!(catalog_target(&base, Some(p.to_string()), "clear-folder", true).is_err(), "{p}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{p} 不能等網路逾時");
         }
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -528,8 +528,8 @@ if (-not $Roots) { $Roots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Driv
 # 只接受本機固定磁碟上的位置（不是 UNC、網路磁碟機、抽取式磁碟，路徑上的連結也不能指到這些地方）；先檢查再開啟
 $skippedPaths = New-Object System.Collections.Generic.List[object]
 function Test-PccLocalArg([string]$Path, [string]$Param) {
-    $full = try { [System.IO.Path]::GetFullPath($Path) } catch { $Path }
-    $why = Get-PccUnsafePathReason $full
+    # 只用字串補成完整路徑再檢查；不先 GetFullPath（路徑含 ~ 時它會查檔案系統，UNC 會在檢查前就連到外部主機）
+    $why = Get-PccUnsafePathReason (ConvertTo-PccArgPath $Path)
     if ($why) { $skippedPaths.Add([pscustomobject]@{ Param = $Param; Path = $Path; Reason = $why }); return $false }
     $true
 }

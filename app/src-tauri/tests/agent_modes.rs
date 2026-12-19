@@ -24,9 +24,13 @@ struct Mcp {
 
 impl Mcp {
     fn start() -> Self {
+        Self::start_in(&temp_sessions())
+    }
+
+    fn start_in(sessions: &std::path::Path) -> Self {
         let mut child = Command::new(EXE)
             .args(["--mcp", "--lang", "en"])
-            .env("PCC_SESSIONS_ROOT", temp_sessions())
+            .env("PCC_SESSIONS_ROOT", sessions)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -234,8 +238,10 @@ fn git_projects_and_app_data_tools_are_read_only_and_scan_git_projects_runs() {
     m.close();
 
     // 暫存資料夾裡放一個只有 .git 資料夾的假專案（腳本不執行 git、不讀 .git 內容，所以不需要真的 repo）
+    // roots 不接受含 ~ 的路徑；CI 的暫存資料夾可能是 8.3 短檔名，所以先換成長檔名
     let base = std::env::temp_dir().join(format!("pcc-agent-git-{}", std::process::id()));
     std::fs::create_dir_all(base.join("fake-repo").join(".git")).unwrap();
+    let base = long_path(&base);
     std::fs::write(base.join("fake-repo").join("README.md"), "x").unwrap();
     let roots = json!({ "roots": [base.to_string_lossy()], "maxDepth": 3 }).to_string();
     let (v, code) = cli(&["scan_git_projects", "--json", &roots]);
@@ -250,4 +256,33 @@ fn git_projects_and_app_data_tools_are_read_only_and_scan_git_projects_runs() {
     assert_eq!(projects.len(), 1, "{v}");
     assert_eq!(projects[0]["Name"], "fake-repo");
     assert_eq!(projects[0]["GitKind"], "dir");
+}
+
+/// 解析成長檔名的完整路徑（去掉 \\?\ 前綴）
+fn long_path(p: &std::path::Path) -> std::path::PathBuf {
+    let c = std::fs::canonicalize(p).unwrap();
+    let s = c.to_string_lossy();
+    std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+}
+
+/// 惡意的 roots（UNC、含 ~ 的短檔名、\\?\）要在建立工作階段或執行 PowerShell 之前就被拒絕，不能等網路逾時
+#[test]
+fn unsafe_roots_are_rejected_before_anything_runs() {
+    let sessions = std::env::temp_dir().join(format!("pcc-agent-unsafe-{}", std::process::id()));
+    let mut m = Mcp::start_in(&sessions);
+    m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let mut id = 2;
+    for tool in ["scan_git_projects", "scan_dev_artifacts", "scan_large_items"] {
+        for root in [r"\\127.0.0.1\nosuchshare\ABCDEF~1", "//127.0.0.1/nosuchshare/ABCDEF~1", r"\\?\UNC\127.0.0.1\nosuchshare\x", r"C:\PROGRA~1"] {
+            let t = Instant::now();
+            let r = m.request(id, "tools/call", json!({ "name": tool, "arguments": { "roots": [root] } }));
+            id += 1;
+            assert_eq!(r["result"]["isError"], true, "{tool} {root}: {r}");
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{tool} {root}: {r}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{tool} {root}: {:?}", t.elapsed());
+        }
+    }
+    m.close();
+    // 沒有建立任何工作階段（代表沒有執行 PowerShell）
+    assert!(!sessions.exists(), "sessions folder was created");
 }

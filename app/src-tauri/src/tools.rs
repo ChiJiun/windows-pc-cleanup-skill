@@ -77,6 +77,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec { name: "scan_system_items", zh: "盤點系統層的大項目：Windows.old、升級暫存、休眠檔、分頁檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取。全部是 C 類（只能由使用者用 Windows 內建功能處理或需要系統管理員），不能用 clear_folder／clean_old_files 清理；需要管理員才能查的項目會標成 needs-admin 並附操作步驟。唯讀。", en: "Inventory large system items: Windows.old, upgrade temp files, hibernation file, page file, restore points, WinSxS, Delivery Optimization, error reports, memory dumps, thumbnail cache. All are category C (the user handles them with built-in Windows tools, or they need admin) and cannot be cleaned with clear_folder/clean_old_files; items that need admin to view are marked needs-admin with steps. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_installed_apps", zh: "列出已安裝的程式（名稱、發行者、版本、安裝日期、大小、安裝位置、最後使用的線索），協助使用者判斷哪些又大又久沒用。只列出，不解除安裝；解除安裝請使用者自己到「設定 > 應用程式」處理。可能要 2～4 分鐘。唯讀。", en: "List installed programs (name, publisher, version, install date, size, location, last-used hints) to help the user spot large programs they no longer use. Lists only, never uninstalls; the user uninstalls from Settings > Apps. May take 2-4 minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_dev_artifacts", zh: "找出 AI 工具工作區（Claude Code 暫存 session 與 scratchpad、Codex 任務、AI 桌面程式在 Packages 裡的快取）、大型映像／封存檔（區分稀疏檔的實際佔用），以及開發建置產物（Rust target、node_modules、Python venv、__pycache__、.next、build／dist 等，git 專案裡的也列出並標出所屬專案），標出是否看起來正在使用、風險等級、建議清理方式與刪除前要確認的事。這些項目不能用 clear_folder／clean_old_files 清理，只能提供建議、由使用者決定與處理；正在使用的 session 不能動；工作區裡有 git 專案（containsGitRepos）時要先確認已推送。掃整顆磁碟可能要數分鐘。唯讀。", en: "Find AI tool workspaces (Claude Code temp sessions and scratchpads, Codex tasks, AI desktop app caches under Packages), large images/archives (actual size of sparse files), and build artifacts (Rust target, node_modules, Python venvs, __pycache__, .next, build/dist, ...; ones inside git repositories are listed too, with their repository), with whether each looks in use, risk level, suggested method and what to check before deleting. These cannot be cleaned with clear_folder/clean_old_files: give advice and let the user decide and act; sessions in use must not be touched; workspaces that contain git repositories (containsGitRepos) need their commits confirmed pushed first. A full-drive scan may take several minutes. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "maxDepth": { "type": "integer" }, "recentHours": { "type": "integer" } }), &[]) },
+        ToolSpec { name: "scan_git_projects", zh: "列出常見開發資料夾（或 roots 指定的位置）裡的 git 專案：路徑、總大小、可重建的專案產物（node_modules、target、.venv 等）大小、檔案最後修改時間，以及 .git 是資料夾、檔案（worktree／子模組）還是連結。只看檔案系統：不執行 git、不讀 .git 裡的任何內容、不跟進 junction／符號連結，所以不判斷是否已推送或有沒有未提交的修改，請使用者自行確認（例如在專案裡執行 git status、git stash list、git log --branches --not --remotes）。預設不掃下載、桌面、OneDrive、暫存、AppData；roots 只接受本機固定磁碟上的位置，其他的會略過並列出。這些專案與產物不能用 clear_folder／clean_old_files 清理，只提供資訊，由使用者決定與處理。唯讀。", en: "List git repositories in the common developer folders (or the places given in roots): path, total size, size of rebuildable project artifacts (node_modules, target, .venv, ...), last-modified time of the files, and whether .git is a folder, a file (worktree/submodule) or a link. File system only: never runs git, never reads anything inside .git and follows no junction or symbolic link, so it does not tell whether a repository is pushed or has uncommitted changes; the user must check that themselves (for example git status, git stash list, git log --branches --not --remotes in the repository). Downloads, Desktop, OneDrive, temp and AppData are not scanned by default; roots must be on a local fixed drive, others are skipped and listed. These repositories and artifacts cannot be cleaned with clear_folder/clean_old_files: give information and let the user decide and act. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "maxDepth": { "type": "integer" }, "recentDays": { "type": "integer" } }), &[]) },
+        ToolSpec { name: "scan_app_data", zh: "用通則找 AppData 與使用者資料夾裡可能可以清理的空間：依名稱找快取資料夾（Code Cache、GPUCache、ShaderCache、Cache 等，以及 ~\\.cache 底下各工具）、同一層有較新版本而且很久沒動的舊版本資料夾、大型資料夾（例如 ~\\.ollama、~\\.android），附上大小、多久沒動、相關程式是否執行中；已知程式附上官方清理方式（Hint）。先執行 scan_cleanup_targets 的話，已列過的位置不會重複列。這些項目不能用 clear_folder／clean_old_files 清理：優先建議 Hint 的官方做法，否則由使用者關閉程式後自行處理；模型庫等大型資料夾不要手動刪。可能要數分鐘。唯讀。", en: "Find space in AppData and the user folder by general rules: cache folders by name (Code Cache, GPUCache, ShaderCache, Cache, ..., and each tool folder under ~\\.cache), old version folders next to a newer one that have not changed for a long time, and large data folders (such as ~\\.ollama, ~\\.android), with size, how long they have been untouched and whether related apps are running; known apps get their official cleanup method (Hint). If scan_cleanup_targets ran first, locations it listed are not repeated. These items cannot be cleaned with clear_folder/clean_old_files: suggest the official method in Hint first, otherwise the user closes the app and handles it; never delete large data folders such as model stores by hand. May take several minutes. Read-only.", schema: obj(json!({ "top": { "type": "integer" }, "unusedDays": { "type": "integer" } }), &[]) },
         ToolSpec { name: "scan_startup", zh: "列出開機啟動項目與登入時執行的排程工作。唯讀。", en: "List startup items and scheduled tasks that run at logon. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "health_check", zh: "軟硬體健康檢查：CPU、記憶體、磁碟健康與剩餘空間、電池、事件記錄、Defender、異常程序，以及效能設定（電源計畫、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式；只檢查不修改）。約 30 秒到數分鐘。唯讀。", en: "Hardware/software health check: CPU, memory, disk health and free space, battery, event logs, Defender, abnormal processes, plus performance settings (power plan, Storage Sense, non-Microsoft auto-start services, SSD TRIM, drive optimization schedule, background apps; checked, never changed). From about 30 seconds to a few minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_memory", zh: "找出記憶體（特別是「已認可」commit）被誰吃掉：系統層數據（已認可／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區）、依應用程式彙總（子程序歸到根應用，例如 Claude、瀏覽器、VS Code）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序（可能洩漏）、WSL 用量與 .wslconfig 設定，並給出排序過的結論與預估可釋放量。sampleSeconds 是洩漏取樣秒數（預設 30，0 = 不取樣）。只讀取，不會結束程序或改設定；結束任何程序前必須先確認是誰的、是否有人在用。", en: "Find what is using memory, especially commit: system figures (commit and limit, page file, Standby/Modified, compressed memory, kernel pools), per-application totals (child processes grouped under their root app such as Claude, browsers, VS Code), leftover processes whose parent exited with their likely source, processes that kept growing while sampled (possible leaks), WSL usage and .wslconfig settings, plus ranked findings with estimated freeable memory. sampleSeconds is the leak sampling time (default 30, 0 = no sampling). Read-only: never ends processes or changes settings; before ending any process, confirm whose it is and whether anyone is using it.", schema: obj(json!({ "sampleSeconds": { "type": "integer" } }), &[]) },
@@ -530,6 +532,31 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
             }
             Ok(finish(scripts::run(&root, "scan-dev-artifacts.ps1", &a)?, read_json(&session.join("dev-artifacts.json"))))
         }
+        // roots 原樣交給腳本，由腳本的 Get-PccUnsafePathReason 檢查（只接受本機固定磁碟，連結也不能指到外部）
+        "scan_git_projects" => {
+            let mut a = vec![sd(), lang_arg()];
+            let roots: Vec<String> = arg_arr(args, "roots").iter().map(|r| expand(r)).collect();
+            if !roots.is_empty() {
+                a.push(PsArg::Arr("Roots", roots));
+            }
+            if let Some(d) = arg_i(args, "maxDepth") {
+                a.push(PsArg::Int("MaxDepth", d.clamp(1, 64)));
+            }
+            if let Some(d) = arg_i(args, "recentDays") {
+                a.push(PsArg::Int("RecentDays", d.clamp(1, 3650)));
+            }
+            Ok(finish(scripts::run(&root, "scan-git-projects.ps1", &a)?, read_json(&session.join("git-projects.json"))))
+        }
+        "scan_app_data" => {
+            let mut a = vec![sd(), lang_arg()];
+            if let Some(t) = arg_i(args, "top") {
+                a.push(PsArg::Int("Top", t.clamp(1, 500)));
+            }
+            if let Some(d) = arg_i(args, "unusedDays") {
+                a.push(PsArg::Int("UnusedDays", d.clamp(1, 3650)));
+            }
+            Ok(finish(scripts::run(&root, "scan-app-data.ps1", &a)?, read_json(&session.join("app-data.json"))))
+        }
         "scan_startup" => Ok(finish(scripts::run(&root, "scan-startup.ps1", &[sd(), lang_arg()])?, read_json(&session.join("startup.json")))),
         "health_check" => Ok(finish(scripts::run(&root, "health-check.ps1", &[sd(), lang_arg()])?, read_json(&session.join("health.json")))),
         "scan_memory" => {
@@ -916,6 +943,46 @@ mod tests {
         std::fs::write(base.join("dev-artifacts.json"), json!({ "items": [{ "Kind": "rust-target", "Path": s(&target), "Risk": "A" }] }).to_string()).unwrap();
         assert!(catalog_target(&base, Some(s(&target)), "clear-folder", true).is_err());
         assert!(catalog_target(&base, Some(s(&target)), "clean-old-files", true).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_projects_and_app_data_are_read_only_and_never_auto_cleanable() {
+        let specs = specs();
+        for (name, params) in [("scan_git_projects", &["roots", "maxDepth", "recentDays"][..]), ("scan_app_data", &["top", "unusedDays"][..])] {
+            let s = specs.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
+            assert!(s.zh.contains("唯讀"), "{name}");
+            assert!(s.en.contains("Read-only"), "{name}");
+            assert!(!crate::mcp::is_mutating(&s.schema), "{name} 不能有 apply");
+            let props: Vec<&str> = s.schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(props, params, "{name} 只開放安全的參數");
+        }
+        let git = specs.iter().find(|s| s.name == "scan_git_projects").unwrap();
+        assert!(git.zh.contains("不執行 git") && git.zh.contains("請使用者自行確認"));
+        assert!(git.en.contains("never runs git") && git.en.contains("check that themselves"));
+
+        // git-projects.json 與 app-data.json 裡的路徑不在 cleanup-targets.json，clear_folder／clean_old_files 一律拒絕
+        let base = std::env::temp_dir().join(format!("pcc-gitapp-{}", std::process::id()));
+        let (repo, artifact, cache, old) = (base.join("repo"), base.join("repo").join("node_modules"), base.join("AppData").join("GPUCache"), base.join("AppData").join("Tool2024.1"));
+        for d in [&artifact, &cache, &old] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        std::fs::write(base.join("cleanup-targets.json"), json!({ "targets": [] }).to_string()).unwrap();
+        std::fs::write(
+            base.join("git-projects.json"),
+            json!({ "projects": [{ "Path": s(&repo), "GitKind": "dir", "Artifacts": [{ "Path": s(&artifact), "Kind": "node_modules" }] }] }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("app-data.json"),
+            json!({ "caches": [{ "Path": s(&cache), "Risk": "A" }], "oldVersions": [{ "Path": s(&old), "Risk": "B" }], "largeData": [] }).to_string(),
+        )
+        .unwrap();
+        for p in [&repo, &artifact, &cache, &old] {
+            assert!(catalog_target(&base, Some(s(p)), "clear-folder", true).is_err(), "{}", p.display());
+            assert!(catalog_target(&base, Some(s(p)), "clean-old-files", true).is_err(), "{}", p.display());
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

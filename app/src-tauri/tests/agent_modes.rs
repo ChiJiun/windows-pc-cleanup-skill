@@ -11,7 +11,7 @@ const EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup");
 const CLI_EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup-cli");
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 工作階段根資料夾指到暫存路徑（這裡用到的工具都不建立工作階段，資料夾不必存在）
+/// 工作階段根資料夾指到暫存路徑（多數測試用到的工具不建立工作階段，資料夾不必存在；會建立工作階段的測試自己移除它）
 fn temp_sessions() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("pcc-agent-test-{}", std::process::id()))
 }
@@ -217,4 +217,37 @@ fn cli_executable_is_a_console_program() {
     // optional header 從 pe+24 開始，Subsystem 欄位在 optional header 的第 68 個位元組（PE32 與 PE32+ 相同）
     let subsystem = u16::from_le_bytes(b[pe + 24 + 68..pe + 24 + 70].try_into().unwrap());
     assert_eq!(subsystem, 3, "IMAGE_SUBSYSTEM_WINDOWS_CUI");
+}
+
+/// scan_git_projects／scan_app_data 是唯讀工具；scan_git_projects 用 roots 掃一個暫存的小資料夾，確認參數會傳到腳本
+#[test]
+fn git_projects_and_app_data_tools_are_read_only_and_scan_git_projects_runs() {
+    let mut m = Mcp::start();
+    m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let r = m.request(2, "tools/list", json!({}));
+    let tools = r["result"]["tools"].as_array().unwrap();
+    for n in ["scan_git_projects", "scan_app_data"] {
+        let t = tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n} missing"));
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{n}");
+        assert!(t["inputSchema"]["properties"].get("apply").is_none(), "{n}");
+    }
+    m.close();
+
+    // 暫存資料夾裡放一個只有 .git 資料夾的假專案（腳本不執行 git、不讀 .git 內容，所以不需要真的 repo）
+    let base = std::env::temp_dir().join(format!("pcc-agent-git-{}", std::process::id()));
+    std::fs::create_dir_all(base.join("fake-repo").join(".git")).unwrap();
+    std::fs::write(base.join("fake-repo").join("README.md"), "x").unwrap();
+    let roots = json!({ "roots": [base.to_string_lossy()], "maxDepth": 3 }).to_string();
+    let (v, code) = cli(&["scan_git_projects", "--json", &roots]);
+    let session = v["sessionDir"].as_str().map(std::path::PathBuf::from);
+    let _ = std::fs::remove_dir_all(&base);
+    if let Some(s) = session.filter(|s| s.starts_with(temp_sessions())) {
+        let _ = std::fs::remove_dir_all(s);
+    }
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["gitRun"], false, "{v}");
+    let projects = v["data"]["projects"].as_array().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(projects.len(), 1, "{v}");
+    assert_eq!(projects[0]["Name"], "fake-repo");
+    assert_eq!(projects[0]["GitKind"], "dir");
 }

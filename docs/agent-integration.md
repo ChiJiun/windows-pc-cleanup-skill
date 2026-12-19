@@ -143,8 +143,12 @@ Protocol details for client authors:
 
 - Protocol versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 (initialize handshake). An unsupported version gets the newest one in reply. Requests other than `initialize` and `ping` before `initialize` are refused with `-32600`. A `server/discover` probe from a newer client always gets `-32601` (method not found), before or after `initialize`, which tells it to fall back to `initialize`. A request `id` must be a string or a number; `null` is refused with `-32600`.
 - Tools come from the same list as the desktop app, so new tools appear automatically. Tools that can change the computer (they take `apply`) are marked `readOnlyHint: false, destructiveHint: true`; the others are marked `readOnlyHint: true` (they only read, or write into this app's own session folder).
+- Current tools (`tools/list` or `pc-cleanup-cli.exe list-tools` gives the descriptions and input schemas):
+  - Read-only scans: `scan_overview`, `scan_cleanup_targets`, `scan_large_items`, `scan_system_items`, `scan_installed_apps`, `scan_dev_artifacts`, `scan_git_projects`, `scan_app_data`, `scan_startup`, `health_check`, `scan_memory`, `measure_free`. `scan_git_projects` (git repositories, their sizes and rebuildable artifacts; `roots`, `maxDepth`, `recentDays`) never runs git and never reads inside `.git`, so **it does not tell whether a repository is pushed: the user has to check that themselves**. `scan_app_data` (caches, old versions and large data folders in `AppData` and the user folder, found by general rules; `top`, `unusedDays`) gives the official cleanup method in `Hint` where one is known. Items from `scan_dev_artifacts`, `scan_git_projects` and `scan_app_data` cannot be cleaned with `clear_folder` / `clean_old_files`.
+  - Session and report (write only into the session folder): `start_session`, `organize_plan`, `build_report`, `log_action`.
+  - Can change the computer (`apply`, confirmation dialog): `clear_folder`, `clean_old_files`, `organize_apply`, `organize_undo`.
 - Tool calls run in the background; `ping` and `notifications/cancelled` are still handled while a tool runs. A cancelled call gets no reply, but a PowerShell step that has already started runs to completion.
-- If the call carries `_meta.progressToken`, the server sends `notifications/progress` every 10 seconds while the tool runs. **Allow long timeouts**: `scan_large_items`, `scan_installed_apps` and `scan_dev_artifacts` can take several minutes, and `health_check` from 30 seconds to a few minutes.
+- If the call carries `_meta.progressToken`, the server sends `notifications/progress` every 10 seconds while the tool runs. **Allow long timeouts**: `scan_large_items`, `scan_installed_apps`, `scan_dev_artifacts` and `scan_app_data` can take several minutes, and `health_check` from 30 seconds to a few minutes.
 - The `[data]` part of a result is cut at 20,000 characters, with a `[data truncated ...]` note; the full result stays in the session folder.
 - stdout carries only newline-delimited JSON-RPC messages.
 
@@ -152,7 +156,7 @@ Protocol details for client authors:
 
 ### `pc-cleanup-cli.exe` (command line)
 
-`pc-cleanup-cli.exe` is a console program that uses the same tools as MCP and prints one JSON object to stdout. It never opens the app window. Download `windows-pc-cleanup-<version>-cli-x64.exe` from the release and rename it, or build it with `cargo build --release --bin pc-cleanup-cli` in `app/src-tauri`.
+`pc-cleanup-cli.exe` is a console program that uses the same tools as MCP and prints one JSON object to stdout. It never opens the app window. Download `windows-pc-cleanup-<version>-cli-x64.exe` from the release and rename it (the installer also puts the same file, `pc-cleanup-cli.exe`, next to `pc-cleanup.exe`), or build it with `cargo build --release --bin pc-cleanup-cli` in `app/src-tauri`.
 
 ```powershell
 # List tools with their input schemas; "mutating": true means the tool can change the computer

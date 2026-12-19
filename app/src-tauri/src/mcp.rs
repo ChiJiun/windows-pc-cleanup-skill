@@ -30,9 +30,9 @@ const DISCOVER: &str = "server/discover";
 
 fn instructions(lang: &str) -> &'static str {
     if lang == "en" {
-        "Windows PC Cleanup tools. Look, then ask, then act: scan with read-only tools first, explain findings to the user, and only call tools with apply=true after the user agrees. Every apply=true call shows a Windows confirmation dialog on this PC; if the user cancels, do not retry or work around it. clear_folder/clean_old_files only accept items from scan_cleanup_targets. Never open personal sensitive files. scan_large_items, scan_installed_apps, scan_dev_artifacts and health_check can take several minutes; tell the user before calling them. Results contain local paths and are returned unredacted."
+        "Windows PC Cleanup tools. Look, then ask, then act: scan with read-only tools first, explain findings to the user, and only call tools with apply=true after the user agrees. Every apply=true call shows a Windows confirmation dialog on this PC; if the user cancels, do not retry or work around it. clear_folder/clean_old_files only accept items from scan_cleanup_targets. Never open personal sensitive files. scan_large_items, scan_installed_apps, scan_dev_artifacts, scan_app_data and health_check can take several minutes; tell the user before calling them. scan_git_projects never runs git, so it cannot tell whether a repository is pushed; tell the user to check that themselves. Results contain local paths and are returned unredacted."
     } else {
-        "Windows 電腦清理工具。先看、後問、再動：先用唯讀工具掃描並向使用者說明，使用者同意後才用 apply=true。每個 apply=true 都會在這台電腦跳出 Windows 確認視窗；使用者取消時不要重試或繞過。clear_folder／clean_old_files 只接受 scan_cleanup_targets 列出的項目。不要開啟個人敏感檔案。scan_large_items、scan_installed_apps、scan_dev_artifacts、health_check 可能要數分鐘，呼叫前先告訴使用者。結果含本機路徑，不會遮蔽。"
+        "Windows 電腦清理工具。先看、後問、再動：先用唯讀工具掃描並向使用者說明，使用者同意後才用 apply=true。每個 apply=true 都會在這台電腦跳出 Windows 確認視窗；使用者取消時不要重試或繞過。clear_folder／clean_old_files 只接受 scan_cleanup_targets 列出的項目。不要開啟個人敏感檔案。scan_large_items、scan_installed_apps、scan_dev_artifacts、scan_app_data、health_check 可能要數分鐘，呼叫前先告訴使用者。scan_git_projects 不執行 git，無法判斷專案是否已推送，要請使用者自行確認。結果含本機路徑，不會遮蔽。"
     }
 }
 
@@ -455,5 +455,10 @@ mod tests {
         assert_eq!(get("clear_folder")["annotations"]["destructiveHint"], true);
         assert_eq!(get("clear_folder")["annotations"]["readOnlyHint"], false);
         assert_eq!(get("scan_overview")["annotations"]["readOnlyHint"], true);
+        for n in ["scan_git_projects", "scan_app_data", "scan_dev_artifacts", "scan_memory"] {
+            assert_eq!(get(n)["annotations"]["readOnlyHint"], true, "{n}");
+            assert!(get(n)["annotations"].get("destructiveHint").is_none(), "{n}");
+            assert!(get(n)["inputSchema"]["properties"].get("apply").is_none(), "{n}");
+        }
     }
 }

@@ -45,7 +45,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
-public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; public bool InRepo; }
+public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; public bool InRepo; public string RepoRoot; }
 public class PccDevFile { public string Path; public long Bytes; public long Allocated = -1; public DateTime LastWrite; public uint Attr; }
 public class PccDevWs {
     public string Path; public long Bytes; public long Files; public long RecentBytes; public long SparseSaved; public int Errors; public DateTime NewestWrite = DateTime.MinValue;
@@ -293,7 +293,7 @@ public static class PccDevWalker {
         return w;
     }
 
-    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; }
+    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; public string RepoRoot; }
 
     // skip：完全不進入的資料夾。zone：工具或程式自己管理的位置（AppData、~\.vscode 等），裡面的 node_modules、venv 是程式的一部分，
     // 不列為建置產物，也不進入名稱就能判斷的產物資料夾；zoneExit：在 zone 裡面但要恢復判斷的位置（例如 Temp）。
@@ -333,8 +333,9 @@ public static class PccDevWalker {
             if (zn.Contains(path)) return true;
             return inherited;
         }
-        void Hit(string path, string kind, int pf, int of, bool inRepo) {
-            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = inRepo;
+        // repoRoot：最外層的 git 專案資料夾（不在 git 專案裡時為 null）
+        void Hit(string path, string kind, int pf, int of, string repoRoot) {
+            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
             lock (res.Hits) res.Hits.Add(h);
         }
         long Threshold(string name) {
@@ -399,9 +400,10 @@ public static class PccDevWalker {
                         string ok = cur.Zone ? null : OwnKind(Leaf(cur.Path), own);
                         // 這個資料夾或上層有 .git（資料夾，或 worktree 的 .git 檔）：在 git 專案裡
                         bool inRepo = cur.Repo || (own & (F_GITDIR | F_GITFILE)) != 0;
+                        string repoRoot = cur.RepoRoot != null ? cur.RepoRoot : (inRepo ? cur.Path : null);
                         // git 專案裡的產物也記下來（InRepo），由 PowerShell 依 scan-git-projects.ps1 的掃描範圍決定只計數或列出
                         if (ok != null) {
-                            Hit(cur.Path, ok, cur.ParentFlags, own, cur.Repo);
+                            Hit(cur.Path, ok, cur.ParentFlags, own, cur.RepoRoot);
                         } else {
                             if (big.Count > 0) lock (res.Files) res.Files.AddRange(big);
                             foreach (string sub in subs) {
@@ -412,10 +414,10 @@ public static class PccDevWalker {
                                 // node_modules 只有旁邊有 package.json 才是專案的；沒有的（例如 Node.js 安裝資料夾）或在 Electron 程式的 resources\app 裡，是程式的一部分：不列出也不進入
                                 if (sub.Equals("node_modules", StringComparison.OrdinalIgnoreCase) && ((own & F_PKG) == 0 || cur.Path.EndsWith(@"\resources\app", StringComparison.OrdinalIgnoreCase))) { zoneSkipped++; continue; }
                                 string nk = NameKind(sub);
-                                if (nk != null) { if (z) zoneSkipped++; else Hit(full, nk, own, 0, inRepo); continue; }
-                                if (!z) { string pk = ParentKind(sub, own); if (pk != null) { Hit(full, pk, own, 0, inRepo); continue; } }
+                                if (nk != null) { if (z) zoneSkipped++; else Hit(full, nk, own, 0, repoRoot); continue; }
+                                if (!z) { string pk = ParentKind(sub, own); if (pk != null) { Hit(full, pk, own, 0, repoRoot); continue; } }
                                 if (cur.Depth + 1 > maxDepth) { depthLimited++; continue; }
-                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo;
+                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo; k.RepoRoot = repoRoot;
                                 kids.Add(k);
                             }
                         }
@@ -645,21 +647,24 @@ if (-not $IncludeGitRepos) {
     $gitScope = @(if ($GitProjectRoots) { foreach ($g in $GitProjectRoots) { Get-PccResolved $g } } else { (Get-PccGitDefaultRoots).Roots })
     $gitExcluded = @(Get-PccGitScanExcludedPaths)
 }
-function Test-PccListedByGitScan([string]$Path) {
+function Test-PccListedByGitScan($Hit) {
+    # 判斷 scan-git-projects.ps1 會不會找到這個產物所在的 git 專案：看最外層的專案資料夾（RepoRoot）
+    $repo = $Hit.RepoRoot
+    if (-not $repo) { return $false }
     foreach ($g in $gitScope) {
-        if (-not (Test-PccUnder $Path $g) -or $Path.Length -le $g.TrimEnd('\').Length) { continue }
-        if (@($gitExcluded | Where-Object { $_ -and -not (Test-PccUnder $g $_) -and (Test-PccUnder $Path $_) }).Count) { return $false }
-        # scan-git-projects.ps1 不進入這些名稱的資料夾（下載、桌面、Temp、OneDrive、AppData），裡面的專案它找不到
-        $segs = @($Path.Substring($g.TrimEnd('\').Length).Trim('\').Split('\') | Select-Object -SkipLast 1)
-        foreach ($s in $segs) { foreach ($n in $script:PccGitScanSkipNames) { if ($s -like $n) { return $false } } }
+        if (-not (Test-PccUnder $repo $g)) { continue }
+        if (@($gitExcluded | Where-Object { $_ -and -not (Test-PccUnder $g $_) -and (Test-PccUnder $repo $_) }).Count) { return $false }
+        # 找專案時它不進入這些名稱的資料夾（下載、桌面、Temp、OneDrive、AppData），路徑上有的專案它找不到；專案裡面的產物則不受影響
+        $rel = $repo.Substring([math]::Min($repo.Length, $g.TrimEnd('\').Length)).Trim('\')
+        if ($rel) { foreach ($s in $rel.Split('\')) { foreach ($n in $script:PccGitScanSkipNames) { if ($s -like $n) { return $false } } } }
         # 它只列出依名稱與專案檔認得的產物；CACHEDIR.TAG、dist 這類它不認得的，留在這裡列出
-        return [bool](Get-PccArtifactKind $Path)
+        return [bool](Get-PccArtifactKind $Hit.Path)
     }
     $false
 }
 $inGitRepoSkipped = 0
 if ($gitScope.Count) {
-    $hits = @(foreach ($hh in $hits) { if ($hh.InRepo -and (Test-PccListedByGitScan $hh.Path)) { $inGitRepoSkipped++ } else { $hh } })
+    $hits = @(foreach ($hh in $hits) { if ($hh.InRepo -and (Test-PccListedByGitScan $hh)) { $inGitRepoSkipped++ } else { $hh } })
 }
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}

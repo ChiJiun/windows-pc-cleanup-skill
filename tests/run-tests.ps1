@@ -642,6 +642,10 @@ try {
     '[package]' | Set-Content (Join-Path $wtOpen 'Cargo.toml'); [IO.File]::WriteAllBytes((Join-Path $wtOpen 'target\t.bin'), (New-Object byte[] (1MB)))
     # scan-git-projects.ps1 不認得的產物（dist）留在這裡列出
     New-Item -ItemType Directory -Path (Join-Path $fakeRepo 'dist') | Out-Null; 'x' | Set-Content (Join-Path $fakeRepo 'dist\app.js')
+    # 專案裡面有名為 Desktop 的資料夾：scan-git-projects.ps1 找到專案後仍會列出裡面的產物（只計數）
+    $deskApp = Join-Path $fakeRepo 'apps\Desktop'; New-Item -ItemType Directory -Path (Join-Path $deskApp 'target') | Out-Null; '[package]' | Set-Content (Join-Path $deskApp 'Cargo.toml'); 'x' | Set-Content (Join-Path $deskApp 'target\t.bin')
+    # 專案資料夾本身在名為 Temp 的資料夾裡：scan-git-projects.ps1 找不到這個專案，產物留在這裡列出
+    $tempRepo = Join-Path $dev 'code\Temp\other'; New-Item -ItemType Directory -Path (Join-Path $tempRepo '.git'), (Join-Path $tempRepo 'node_modules') | Out-Null; '{}' | Set-Content (Join-Path $tempRepo 'package.json'); 'x' | Set-Content (Join-Path $tempRepo 'node_modules\t.js')
     # 一個工作目錄在 Rust 專案裡的程序（測試自己啟動、結束後關閉），用來測「使用中」
     $holder = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 120' -WorkingDirectory $rs -WindowStyle Hidden -PassThru
     Start-Sleep -Milliseconds 800
@@ -680,8 +684,9 @@ try {
     Assert ($ct2 -and $ct2.Kind -eq 'codex-task' -and $cim -and $cim.Extra.nominalBytes -eq 300MB) 'Codex 任務與裡面的映像都列出'
     Assert (@($da.items | Where-Object { -not $_.Method -or -not @($_.CheckBefore).Count -or $_.Risk -notin 'A', 'B', 'C' }).Count -eq 0) '每一項都有建議做法、刪除前確認事項與風險等級'
     # scan-git-projects.ps1 的範圍（這裡用 -GitProjectRoots 指定成測試資料夾）裡的 git 專案：它認得的產物只計數，不重複列出
-    Assert ($da.gitProjectsScriptFound -and -not $da.includeGitRepos -and -not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 2) "scan-git-projects.ps1 範圍裡的 git 專案與 worktree 的產物只計數（$($da.inGitRepoSkipped) 個）"
+    Assert ($da.gitProjectsScriptFound -and -not $da.includeGitRepos -and -not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and -not (& $get (Join-Path $deskApp 'target')) -and [int64]$da.inGitRepoSkipped -eq 3) "scan-git-projects.ps1 範圍裡的 git 專案與 worktree 的產物只計數，專案裡面的 Desktop 資料夾不影響（$($da.inGitRepoSkipped) 個）"
     Assert ((& $get (Join-Path $fakeRepo 'dist')).Kind -eq 'build-output') 'scan-git-projects.ps1 不認得的產物（dist）仍在這裡列出'
+    Assert ((& $get (Join-Path $tempRepo 'node_modules')).Kind -eq 'node-modules') '專案資料夾在 Temp 底下（scan-git-projects.ps1 找不到）時產物仍在這裡列出'
     Assert (-not (& $get (Join-Path $nodeHome 'node_modules')) -and -not (& $get (Join-Path $electronApp 'node_modules'))) '旁邊沒有 package.json、或在 resources\app 裡的 node_modules 不列出'
     # AI 工作區的大小用實際佔用：裡面的稀疏映像不能用名目大小算
     Assert ($cs -and [int64]$cs.Bytes -lt 50MB -and [int64]$cs.Extra.sparseSavedBytes -ge 200MB) "Claude session 大小是實際佔用，不含稀疏映像的名目大小（$($cs.Bytes)）"

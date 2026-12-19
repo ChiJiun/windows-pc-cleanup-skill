@@ -24,8 +24,22 @@ $large = Read-PccJson (Join-Path $SessionDir 'large-items.json')
 $startup = Read-PccJson (Join-Path $SessionDir 'startup.json')
 $sysItems = Read-PccJson (Join-Path $SessionDir 'system-items.json')
 $apps = Read-PccJson (Join-Path $SessionDir 'installed-apps.json')
+$dev = Read-PccJson (Join-Path $SessionDir 'dev-artifacts.json')
 $appData = Read-PccJson (Join-Path $SessionDir 'app-data.json')
 $gitProj = Read-PccJson (Join-Path $SessionDir 'git-projects.json')
+# scan-git-projects.ps1 與 scan-dev-artifacts.ps1 都找到的建置產物：依正規化後的完整路徑合併，只在 Git 專案表格顯示一次，開發產物的合計扣掉
+function Get-PccReportKey([string]$Path) {
+    if (-not $Path) { return '' }
+    $p = $Path -replace '^\\\\\?\\', ''
+    try { $p = [System.IO.Path]::GetFullPath($p) } catch { }
+    $p.TrimEnd('\').ToLowerInvariant()
+}
+$gitArtKeys = @{}
+if ($gitProj -and $gitProj.PSObject.Properties['projects']) { foreach ($pr in @($gitProj.projects)) { foreach ($a in @($pr.Artifacts)) { if ($a -and $a.Path) { $gitArtKeys[(Get-PccReportKey $a.Path)] = $true } } } }
+$devDup = @{}
+if ($dev -and $dev.PSObject.Properties['gitRepoArtifacts'] -and $dev.gitRepoArtifacts) {
+    foreach ($g in @($dev.gitRepoArtifacts.items)) { if ($g -and $g.Path) { $k = Get-PccReportKey $g.Path; if ($gitArtKeys.ContainsKey($k)) { $devDup[$k] = $g } } }
+}
 $actions = @(Read-PccActions $SessionDir)
 $nowDrives = @(Get-PccDriveSnapshot)
 
@@ -236,7 +250,13 @@ if ($gitProj -and $gitProj.PSObject.Properties['projects'] -and @($gitProj.proje
         $notes = @()
         foreach ($a in @($pr.Artifacts)) {
             $rb = if ($a.Rebuild) { ' <span class="note">(' + (Enc $a.Rebuild) + ')</span>' } else { '' }
-            $notes += "$(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))$rb"
+            $both = ''
+            $dk = Get-PccReportKey $a.Path
+            if ($devDup.ContainsKey($dk)) {
+                $both = ' <span class="chip">' + (Msg '開發產物掃描也找到' 'also found by the build artifact scan') + '</span>'
+                if ($devDup[$dk].InUse) { $both += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' }
+            }
+            $notes += "$(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))$rb$both"
         }
         if ($pr.Links) { $notes += Enc (Msg "裡面有 $($pr.Links) 個連結，未展開" "$($pr.Links) links inside, not followed") }
         A ("<tr><td>{0}</td><td class=""num"">{1}</td><td>{2}</td><td>{3}</td></tr>" -f $what, (Enc (Sz $pr.Bytes)), (Enc $day), ($notes -join '<br>'))
@@ -259,6 +279,7 @@ if ($large -and $large.PSObject.Properties['rootFolders'] -and $large.rootFolder
     if ($large.PSObject.Properties['rootTotals'] -and $large.rootTotals) {
         $tot = @($large.rootTotals | ForEach-Object { Msg "$($_.Root) 共 $(Format-PccSize $_.Bytes)（$($_.Seconds) 秒；讀不到的資料夾 $($_.UnreadableDirs) 個）" "$($_.Root): $(Format-PccSize $_.Bytes) ($($_.Seconds) s; $($_.UnreadableDirs) unreadable folders)" })
         A ('<p class="note">{0}</p>' -f (Enc (($tot -join $bar) + (Msg '。讀不到的資料夾不計入，數字是下限；Windows 資料夾含硬連結，大小會高估。' '. Unreadable folders are not counted, so these are lower bounds; the Windows folder contains hard links and is overstated.'))))
+        A ('<p class="note">{0}</p>' -f (Msg '啟用 Data Deduplication（重複資料刪除）的磁碟區，這裡的大小是檔案的邏輯大小，會高估實際佔用；以磁碟的已用空間為準。' 'On volumes with Data Deduplication enabled, these sizes are logical file sizes and overstate actual usage; go by the drive''s used space.'))
     }
     A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th></tr></thead><tbody>' -f (Msg '大小' 'Size'), (Msg '資料夾' 'Folder'))
     foreach ($f in ($large.rootFolders | Select-Object -First 20)) { A ("<tr><td class=""num"">{0}</td><td><code>{1}</code>{2}</td></tr>" -f (Enc (Sz $f.Bytes)), (Enc $f.Path), $(if ($f.PSObject.Properties['LooseFiles'] -and $f.LooseFiles) { ' ' + (Msg '（直接放在根目錄的檔案）' '(files directly in the root)') } else { '' })) }
@@ -279,11 +300,34 @@ if ($apps -and $apps.apps) {
     }
     A '</tbody></table></div>'
 }
+if ($dev -and $dev.PSObject.Properties['items']) {
+    $devCat = @{ 'dev-build' = (Msg '建置產物' 'Build artifact'); 'ai-workspace' = (Msg 'AI 工作區' 'AI workspace'); 'image' = (Msg '映像／封存' 'Image/archive') }
+    $dt = $dev.totals
+    # 和 Git 專案表格重複的產物：不在這裡顯示，合計也扣掉（大小只算一次）
+    $dupList = @($devDup.Values)
+    $dupBytes = [int64]0; $dupA = [int64]0; $dupB = [int64]0; $dupUseBytes = [int64]0; $dupUse = 0
+    foreach ($g in $dupList) { $dupBytes += [int64]$g.Bytes; if ($g.Risk -eq 'A') { $dupA += [int64]$g.Bytes } elseif ($g.Risk -eq 'B') { $dupB += [int64]$g.Bytes }; if ($g.InUse) { $dupUse++; $dupUseBytes += [int64]$g.Bytes } }
+    $sum = Msg "合計 $(Format-PccSize ([int64]$dt.bytes - $dupBytes))（巢狀項目只算外層）；風險 A $(Format-PccSize ([int64]$dt.byRisk.A - $dupA))、B $(Format-PccSize ([int64]$dt.byRisk.B - $dupB))；看起來正在使用 $([int]$dt.inUseCount - $dupUse) 項、$(Format-PccSize ([int64]$dt.inUseBytes - $dupUseBytes))。" "Total $(Format-PccSize ([int64]$dt.bytes - $dupBytes)) (nested items counted once); risk A $(Format-PccSize ([int64]$dt.byRisk.A - $dupA)), B $(Format-PccSize ([int64]$dt.byRisk.B - $dupB)); looks in use: $([int]$dt.inUseCount - $dupUse) items, $(Format-PccSize ([int64]$dt.inUseBytes - $dupUseBytes))."
+    if ($dupList.Count) { $sum += ' ' + (Msg "另有 $($dupList.Count) 個 git 專案裡的產物（$(Format-PccSize $dupBytes)）兩支掃描都找到，只列在上方「Git 專案」表格（標示「開發產物掃描也找到」），這裡的合計已扣除。" "$($dupList.Count) artifacts inside git repositories ($(Format-PccSize $dupBytes)) were found by both scans; they are shown only in the Git repositories table above (marked ""also found by the build artifact scan"") and are not included in this total.") }
+    A ('<h3>{0}</h3><p class="note">{1}</p><p class="note">{2}</p>' -f (Msg '開發產物與 AI 工具工作區（只列出，未清理）' 'Build artifacts and AI tool workspaces (listed only, nothing cleaned)'), (Enc $sum), (Msg '這些項目不會被自動清理。標示「使用中」的項目（正在執行的 session、任務、建置）不能動；其他項目也要先和使用者確認「刪除前要先確認的事」。' 'None of these are cleaned automatically. Items marked "in use" (running sessions, tasks, builds) must not be touched; for the rest, go through the checklist with the user first.'))
+    A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg '類別' 'Category'), (Msg '項目與路徑' 'Item and path'), (Msg '大小' 'Size'), (Msg '風險' 'Risk'), (Msg '最後寫入' 'Last write'), (Msg '建議做法與刪除前確認' 'Suggested method and checks'))
+    $devShown = @($dev.items | Where-Object { -not $devDup.ContainsKey((Get-PccReportKey $_.Path)) })
+    foreach ($d in ($devShown | Select-Object -First 25)) {
+        $what = "$(Enc $d.Name)<div><code>$(Enc $d.Path)</code></div>"
+        if ($d.InUse) { $what += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' + "<div class=""note"">$(Enc (@($d.InUseReasons) -join '; '))</div>" }
+        $how = Enc $d.Method
+        if (@($d.CheckBefore).Count) { $how += '<ul>' + ((@($d.CheckBefore) | ForEach-Object { "<li>$(Enc $_)</li>" }) -join '') + '</ul>' }
+        A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>" -f (Enc $devCat["$($d.Category)"]), $what, (Enc (Sz $d.Bytes)), (Enc $d.Risk), (Enc $d.LastWrite), $how)
+    }
+    A '</tbody></table></div>'
+    if ($devShown.Count -gt 25) { $rest = @($devShown | Select-Object -Skip 25); $restBytes = [int64]0; foreach ($r in $rest) { $restBytes += [int64]$r.Bytes }; A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $($rest.Count) 項（$(Format-PccSize $restBytes)）未顯示，完整清單見 dev-artifacts.json。" "$($rest.Count) more items ($(Format-PccSize $restBytes)) are not shown; the full list is in dev-artifacts.json."))) }
+    if (@($dev.excludedImages).Count) { A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $(@($dev.excludedImages).Count) 個正在使用或由程式管理的虛擬磁碟（WSL、Docker、掛載中等）未列入，不要手動刪除。" "$(@($dev.excludedImages).Count) virtual disks in use or managed by a program (WSL, Docker, attached, ...) were left out; do not delete them by hand."))) }
+}
 if ($startup) {
     $nEn = @($startup.startup | Where-Object State -eq 'enabled').Count; $nDis = @($startup.startup | Where-Object State -eq 'disabled').Count; $nTask = @($startup.scheduledTasks).Count
     A ('<p class="note">{0}</p>' -f (Enc (Msg "開機啟動：啟用 $nEn 項、已停用 $nDis 項；登入/開機觸發的非微軟排程工作 $nTask 項。" "Startup: $nEn enabled, $nDis disabled; $nTask non-Microsoft scheduled tasks triggered at logon/boot.")))
 }
-if (-not ($targets -or $large -or $startup -or $sysItems -or $apps -or $appData -or $gitProj)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
+if (-not ($targets -or $large -or $startup -or $sysItems -or $apps -or $dev -or $appData -or $gitProj)) { A ('<p class="note">{0}</p>' -f (Msg '沒有掃描資料。' 'No scan data.')) }
 
 # ---- 溯源 ----
 A ('<h2>{0}</h2>' -f (Msg '七、溯源方式' '7. Traceability'))
@@ -292,6 +336,7 @@ A '<ol>'
 A (Msg '<li><b>每個動作都有一筆紀錄。</b><code>actions.jsonl</code> 一行一筆 JSON，欄位：<code>time</code> 時間、<code>category</code> 類別、<code>action</code> 動作、<code>target</code> 對象路徑、<code>command</code> 實際執行的指令、<code>bytesFreed</code> 實測釋放位元組、<code>result</code> 結果、<code>reversible</code> 可否還原、<code>undoHint</code> 還原方式、<code>evidence</code> 明細檔名、<code>user</code>／<code>host</code> 執行者與電腦。</li>' '<li><b>Every action has a record.</b> <code>actions.jsonl</code> holds one JSON object per line with fields: <code>time</code>, <code>category</code>, <code>action</code>, <code>target</code> (path), <code>command</code> (what actually ran), <code>bytesFreed</code> (measured), <code>result</code>, <code>reversible</code>, <code>undoHint</code>, <code>evidence</code> (detail file name), and <code>user</code>/<code>host</code>.</li>')
 A (Msg '<li><b>逐檔明細。</b>刪除舊檔的動作會留下 <code>clean-old-files-*.log</code>（每行：狀態、大小、完整路徑）；檔案整理會留下 <code>organize-plan-*.csv</code>（執行前的計畫）與 <code>organize-log-*.csv</code>（每個檔案的原位置、新位置、狀態）。</li>' '<li><b>Per-file details.</b> Deleting old files leaves <code>clean-old-files-*.log</code> (status, size, full path per line); file organization leaves <code>organize-plan-*.csv</code> (the plan before running) and <code>organize-log-*.csv</code> (original location, new location and status of every file).</li>')
 A (Msg '<li><b>掃描與健檢的原始數據。</b><code>baseline.json</code>（開始時的磁碟空間）、<code>overview.json</code>、<code>cleanup-targets.json</code>、<code>large-items.json</code>、<code>system-items.json</code>、<code>installed-apps.json</code>、<code>app-data.json</code>、<code>git-projects.json</code>、<code>startup.json</code>、<code>health.json</code>、<code>battery-report.xml</code>。</li>' '<li><b>Raw scan and health data.</b> <code>baseline.json</code> (free space at the start), <code>overview.json</code>, <code>cleanup-targets.json</code>, <code>large-items.json</code>, <code>system-items.json</code>, <code>installed-apps.json</code>, <code>app-data.json</code>, <code>git-projects.json</code>, <code>startup.json</code>, <code>health.json</code>, <code>battery-report.xml</code>.</li>')
+if ($dev) { A (Msg '<li><b>開發產物與 AI 工作區。</b><code>dev-artifacts.json</code>：每一項的路徑、實際佔用、最後寫入、是否使用中與原因、風險、建議做法（<code>Method</code>）與刪除前要確認的事（<code>CheckBefore</code>）。</li>' '<li><b>Build artifacts and AI workspaces.</b> <code>dev-artifacts.json</code>: path, actual size, last write, whether in use and why, risk, suggested method (<code>Method</code>) and the checklist before deleting (<code>CheckBefore</code>) for each item.</li>') }
 A (Msg '<li><b>確認檔案沒被改過。</b>下表列出產生報告當下每個檔案的 SHA256；之後若懷疑紀錄被動過，可用 <code>Get-FileHash 檔名 -Algorithm SHA256</code> 比對。</li>' '<li><b>Verify nothing was altered.</b> The table lists each file''s SHA256 when the report was generated; if you suspect a record was changed later, compare with <code>Get-FileHash &lt;file&gt; -Algorithm SHA256</code>.</li>')
 A '</ol>'
 A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>SHA256</th></tr></thead><tbody>' -f (Msg '檔案' 'File'), (Msg '大小' 'Size'), (Msg '修改時間' 'Modified'))

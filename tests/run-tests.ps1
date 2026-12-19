@@ -341,6 +341,7 @@ try {
     Assert (@($sys.items | Where-Object { -not $_.Method }).Count -eq 0) '每一項都有官方清理方式'
     Assert (@($sys.items | Where-Object { $_.Status -eq 'needs-admin' -and -not $_.AdminSteps }).Count -eq 0) '需要管理員的項目都附操作步驟'
     if (-not (Test-PccIsAdmin)) { Assert (@($sys.needsAdmin) -contains 'winsxs' -and @($sys.needsAdmin) -contains 'shadow-storage') '非管理員時 WinSxS 與還原點標成需要管理員' }
+    Assert (@($sys.items | Group-Object Id | Where-Object Count -gt 1).Count -eq 0 -and @($sys.items | Where-Object { $_.Id -like 'pagefile*' -and $_.Id -notmatch '^pagefile-[a-z]$' }).Count -eq 0) '系統層項目 Id 不重複（分頁檔加上磁碟代號）'
     Assert ($sysOut -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
     $co = @($sys.items | Where-Object Id -eq 'compact-os')
     Assert ($co.Count -eq 1 -and $co[0].Method -match 'CompactOS' -and $co[0].Extra.state) "Compact OS 項目附上目前狀態與官方指令（$($co[0].Extra.state)）"
@@ -566,7 +567,191 @@ try {
             Assert ($gPath -and $gErr -notmatch 'download|toolchain') "go.mod 指定較新的 go 版本時不會嘗試下載工具鏈（stderr：$($gErr.Trim())）"
         } else { Write-Host '  （略過：這台電腦沒有 go）' }
     } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:GOPROXY = $oldProxy }
+    # PATH 中有相對路徑時，Get-Command 可能回傳相對位置；這種結果不能執行（用同名函式模擬 Get-Command 的回傳）
+    $relQuery = & {
+        function Get-Command { [pscustomobject]@{ Source = 'relbin\pcc-rel-tool.cmd' } }
+        Start-PccToolQuery 'pcc-rel-tool' @()
+    }
+    Assert ($null -eq $relQuery) 'Get-Command 回傳相對路徑時不執行查詢指令'
 
+    Write-Host '== scan-dev-artifacts：AI 工作區、映像、開發產物 =='
+    $dev = Join-Path $work 'dev'
+    $rs = Join-Path $dev 'code\rs-proj'; New-Item -ItemType Directory -Path (Join-Path $rs 'target\debug') | Out-Null
+    '[package]' | Set-Content (Join-Path $rs 'Cargo.toml'); [IO.File]::WriteAllBytes((Join-Path $rs 'target\debug\app.bin'), (New-Object byte[] (2MB)))
+    $web = Join-Path $dev 'code\web'; New-Item -ItemType Directory -Path (Join-Path $web 'node_modules\a\node_modules\b'), (Join-Path $web 'dist') | Out-Null
+    '{}' | Set-Content (Join-Path $web 'package.json'); '{}' | Set-Content (Join-Path $web 'package-lock.json')
+    [IO.File]::WriteAllBytes((Join-Path $web 'node_modules\a\node_modules\b\x.js'), (New-Object byte[] (1MB))); 'x' | Set-Content (Join-Path $web 'dist\app.js')
+    $nolock = Join-Path $dev 'code\nolock'; New-Item -ItemType Directory -Path (Join-Path $nolock 'node_modules') | Out-Null; '{}' | Set-Content (Join-Path $nolock 'package.json'); 'x' | Set-Content (Join-Path $nolock 'node_modules\y.js')
+    $py = Join-Path $dev 'code\py'; New-Item -ItemType Directory -Path (Join-Path $py '.venv'), (Join-Path $py '__pycache__') | Out-Null; 'home = x' | Set-Content (Join-Path $py '.venv\pyvenv.cfg'); 'x' | Set-Content (Join-Path $py '__pycache__\m.pyc')
+    # 使用者自己的 build、target 資料夾（沒有專案檔佐證）不能被當成建置產物
+    $userDirs = Join-Path $dev 'code\Users\fake\Documents'; New-Item -ItemType Directory -Path (Join-Path $userDirs 'build'), (Join-Path $userDirs 'target') | Out-Null; 'keep' | Set-Content (Join-Path $userDirs 'build\notes.txt')
+    # Python 安裝與 conda 環境裡的 __pycache__ 是安裝的一部分，不列出
+    $pyHome = Join-Path $dev 'code\pyhome'; $condaEnv = Join-Path $dev 'code\condaenv'
+    New-Item -ItemType Directory -Path (Join-Path $pyHome 'Lib\__pycache__'), (Join-Path $condaEnv 'conda-meta'), (Join-Path $condaEnv 'pkgs\__pycache__') | Out-Null
+    '' | Set-Content (Join-Path $pyHome 'python.exe'); 'x' | Set-Content (Join-Path $pyHome 'Lib\__pycache__\a.pyc'); 'x' | Set-Content (Join-Path $condaEnv 'pkgs\__pycache__\b.pyc')
+    # 旁邊沒有 package.json 的 node_modules（例如 Node.js 安裝資料夾）與 Electron 程式 resources\app 裡的 node_modules 是程式的一部分，不列出
+    $nodeHome = Join-Path $dev 'code\nodejs'; $electronApp = Join-Path $dev 'code\PortableApp\resources\app'
+    New-Item -ItemType Directory -Path (Join-Path $nodeHome 'node_modules\npm'), (Join-Path $electronApp 'node_modules\dep') | Out-Null
+    '' | Set-Content (Join-Path $nodeHome 'node.exe'); 'x' | Set-Content (Join-Path $nodeHome 'node_modules\npm\i.js'); '{}' | Set-Content (Join-Path $electronApp 'package.json'); 'x' | Set-Content (Join-Path $electronApp 'node_modules\dep\i.js')
+    # 稀疏映像：名目 200 MB，實際幾乎不佔空間
+    $img = Join-Path $dev 'code\images\usb.img'; New-Item -ItemType Directory -Path (Split-Path $img) | Out-Null
+    $fs = [IO.File]::Create($img); $fs.Close(); & fsutil sparse setflag $img | Out-Null
+    $fs = [IO.File]::OpenWrite($img); $fs.SetLength(200MB); $fs.Close()
+    # 假的 Claude Code 暫存：一個舊 session（有標題），一個最近還在寫入的 session
+    $ctemp = Join-Path $dev 'ctemp'; $cproj = Join-Path $dev 'cprojects\D--Code-fake'
+    $sidOld = '11111111-2222-3333-4444-555555555555'; $sidNew = '66666666-7777-8888-9999-000000000000'
+    $oldScratch = Join-Path $ctemp "abcdef0123456789\$sidOld\scratchpad\exp1\target"; New-Item -ItemType Directory -Path $oldScratch, (Join-Path $ctemp "abcdef0123456789\$sidNew\scratchpad"), $cproj | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $oldScratch 'big.bin'), (New-Object byte[] (3MB))); (Get-Item (Join-Path $oldScratch 'big.bin')).LastWriteTime = (Get-Date).AddDays(-5)
+    [IO.File]::WriteAllBytes((Join-Path $ctemp "abcdef0123456789\$sidNew\scratchpad\new.bin"), (New-Object byte[] (2MB)))
+    # 舊 session 的 scratchpad 裡也有稀疏映像（名目 250 MB）：session 大小要用實際佔用
+    $csImg = Join-Path $ctemp "abcdef0123456789\$sidOld\scratchpad\img\disk.img"; New-Item -ItemType Directory -Path (Split-Path $csImg) | Out-Null
+    $fs = [IO.File]::Create($csImg); $fs.Close(); & fsutil sparse setflag $csImg | Out-Null; $fs = [IO.File]::OpenWrite($csImg); $fs.SetLength(250MB); $fs.Close(); (Get-Item $csImg).LastWriteTime = (Get-Date).AddDays(-5)
+    $jl = Join-Path $cproj "$sidOld.jsonl"
+    [IO.File]::WriteAllText($jl, '{"type":"user","cwd":"D:\\Code\\fake"}' + "`n" + '{"type":"custom-title","customTitle":"\u5047\u7684 session","sessionId":"x"}' + "`n", (New-Object Text.UTF8Encoding $false))
+    (Get-Item $jl).LastWriteTime = (Get-Date).AddDays(-5)
+    # 假的 Codex 任務：work 底下有稀疏映像
+    $codex = Join-Path $dev 'codex'; $cimg = Join-Path $codex '2026-01-01\task-a\work\disk.img'; New-Item -ItemType Directory -Path (Split-Path $cimg), (Join-Path $codex '2026-01-01\task-a\outputs') | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $codex '2026-01-01\task-a\outputs\r.txt'), (New-Object byte[] (2MB)))
+    $fs = [IO.File]::Create($cimg); $fs.Close(); & fsutil sparse setflag $cimg | Out-Null; $fs = [IO.File]::OpenWrite($cimg); $fs.SetLength(300MB); $fs.Close()
+    # Codex 任務裡有 git 專案（只有本機的提交）：不能建議整個刪除
+    $cRepo = Join-Path $codex '2026-01-01\task-a\repo'; New-Item -ItemType Directory -Path (Join-Path $cRepo '.git'), (Join-Path $cRepo 'node_modules\pkg\.git') -Force | Out-Null
+    'ref: refs/heads/main' | Set-Content (Join-Path $cRepo '.git\HEAD'); '{}' | Set-Content (Join-Path $cRepo 'package.json'); 'x' | Set-Content (Join-Path $cRepo 'node_modules\m.js')
+    # 同一個任務裡另有 bare repo（HEAD + objects + refs）、worktree（.git 是檔案）、.git 是 junction 的專案，以及 10 MB 的小稀疏檔
+    $taskA = Join-Path $codex '2026-01-01\task-a'
+    New-Item -ItemType Directory -Path (Join-Path $taskA 'mirror.git\objects'), (Join-Path $taskA 'mirror.git\refs'), (Join-Path $taskA 'wt'), (Join-Path $taskA 'linked') | Out-Null
+    # 只看名稱判斷，不讀 .git 裡的檔案內容：config 寫什麼都不影響（mirror.git 的 config 故意寫 bare = false）
+    'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'mirror.git\HEAD'); "[core]`n	bare = false" | Set-Content (Join-Path $taskA 'mirror.git\config')
+    # 有 index 檔的是有工作目錄的 git 資料夾（例如 Claude Code 的內部快照），不算 bare 專案（config 故意寫 bare = true）
+    New-Item -ItemType Directory -Path (Join-Path $taskA 'snap\objects'), (Join-Path $taskA 'snap\refs') | Out-Null; 'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'snap\HEAD'); "[core]`n	bare = true" | Set-Content (Join-Path $taskA 'snap\config'); 'x' | Set-Content (Join-Path $taskA 'snap\index')
+    "gitdir: $cRepo\.git\worktrees\wt" | Set-Content (Join-Path $taskA 'wt\.git')
+    New-Item -ItemType Junction -Path (Join-Path $taskA 'linked\.git') -Target (Join-Path $cRepo '.git') | Out-Null
+    $smallSparse = Join-Path $taskA 'work\small.bin'; $fs = [IO.File]::Create($smallSparse); $fs.Close(); & fsutil sparse setflag $smallSparse | Out-Null; $fs = [IO.File]::OpenWrite($smallSparse); $fs.SetLength(10MB); $fs.Close()
+    # 讀不到的資料夾（拒絕目前使用者讀取，測試結束前還原）：不能確定裡面沒有 git 專案
+    $taskB = Join-Path $codex '2026-01-01\task-b'; $locked = Join-Path $taskB 'locked'; New-Item -ItemType Directory -Path $locked | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $taskB 'out.bin'), (New-Object byte[] (2MB)))
+    $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $locked /deny "*${mySid}:(OI)(CI)(RX)" | Out-Null
+    # Rust 專案 target 裡的稀疏映像：建置產物的大小也要用實際佔用
+    $rsImg = Join-Path $rs 'target\x86\disk.img'; New-Item -ItemType Directory -Path (Split-Path $rsImg) | Out-Null
+    $fs = [IO.File]::Create($rsImg); $fs.Close(); & fsutil sparse setflag $rsImg | Out-Null; $fs = [IO.File]::OpenWrite($rsImg); $fs.SetLength(200MB); $fs.Close()
+    # git 專案與 worktree 裡的產物交給 scan-git-projects.ps1：用假的 .git 資料夾與 worktree 的 .git 檔模擬（不需要 git）
+    $fakeRepo = Join-Path $dev 'code\repo'; $wtOpen = Join-Path $fakeRepo '.claude\worktrees\wt-open'
+    New-Item -ItemType Directory -Path (Join-Path $fakeRepo '.git'), (Join-Path $fakeRepo 'node_modules'), (Join-Path $wtOpen 'target') | Out-Null
+    'ref: refs/heads/main' | Set-Content (Join-Path $fakeRepo '.git\HEAD'); '{}' | Set-Content (Join-Path $fakeRepo 'package.json'); 'x' | Set-Content (Join-Path $fakeRepo 'node_modules\z.js')
+    "gitdir: $fakeRepo\.git\worktrees\wt-open" | Set-Content (Join-Path $wtOpen '.git')
+    '[package]' | Set-Content (Join-Path $wtOpen 'Cargo.toml'); [IO.File]::WriteAllBytes((Join-Path $wtOpen 'target\t.bin'), (New-Object byte[] (1MB)))
+    # git 專案裡的各種產物一律列出並標出所屬專案（scan-git-projects.ps1 也可能列出一部分，由報告依路徑合併）
+    New-Item -ItemType Directory -Path (Join-Path $fakeRepo 'dist') | Out-Null; 'x' | Set-Content (Join-Path $fakeRepo 'dist\app.js')
+    # 專案裡面有名為 Desktop 的資料夾
+    $deskApp = Join-Path $fakeRepo 'apps\Desktop'; New-Item -ItemType Directory -Path (Join-Path $deskApp 'target') | Out-Null; '[package]' | Set-Content (Join-Path $deskApp 'Cargo.toml'); 'x' | Set-Content (Join-Path $deskApp 'target\t.bin')
+    # 專案資料夾本身在名為 Temp 的資料夾裡
+    $tempRepo = Join-Path $dev 'code\Temp\other'; New-Item -ItemType Directory -Path (Join-Path $tempRepo '.git'), (Join-Path $tempRepo 'node_modules') | Out-Null; '{}' | Set-Content (Join-Path $tempRepo 'package.json'); 'x' | Set-Content (Join-Path $tempRepo 'node_modules\t.js')
+    # 回歸：scan-git-projects.ps1 不會列出的位置（同名資料夾 vendor／deps 底下、.cache、venv 底下、深度超過 8），這裡一定要列出
+    $proj5 = Join-Path $dev 'code\proj5'; New-Item -ItemType Directory -Path (Join-Path $proj5 '.git'), (Join-Path $proj5 'deps\rustlib\target'), (Join-Path $proj5 'vendor\webui\node_modules') | Out-Null
+    'module x' | Set-Content (Join-Path $proj5 'go.mod'); '[package]' | Set-Content (Join-Path $proj5 'deps\rustlib\Cargo.toml'); 'x' | Set-Content (Join-Path $proj5 'deps\rustlib\target\t.bin')
+    '{}' | Set-Content (Join-Path $proj5 'vendor\webui\package.json'); 'x' | Set-Content (Join-Path $proj5 'vendor\webui\node_modules\t.js')
+    $regRepos = @((Join-Path $dev 'code\.cache\r1'), (Join-Path $dev 'code\venv\r5'), (Join-Path $dev 'code\a\b\c\d\e\f\g\r2'))
+    foreach ($rr in $regRepos) { New-Item -ItemType Directory -Path (Join-Path $rr '.git'), (Join-Path $rr 'node_modules') -Force | Out-Null; '{}' | Set-Content (Join-Path $rr 'package.json'); 'x' | Set-Content (Join-Path $rr 'node_modules\t.js') }
+    # 一個工作目錄在 Rust 專案裡的程序（測試自己啟動、結束後關閉），用來測「使用中」
+    $holder = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 120' -WorkingDirectory $rs -WindowStyle Hidden -PassThru
+    Start-Sleep -Milliseconds 800
+    $snap = { @(Get-ChildItem -LiteralPath $dev -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n" }
+    $before = & $snap
+    $devSession = Join-Path $work 'dev-session'
+    try {
+        $devOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-RecentHours', '24', '-ClaudeTempDir', $ctemp, '-ClaudeProjectsDir', (Split-Path $cproj), '-CodexDirs', $codex, '-SkipAppCaches')
+        $devCode = $LASTEXITCODE
+    } finally { try { Stop-Process -Id $holder.Id -ErrorAction SilentlyContinue } catch { }; & icacls $locked /remove:d "*$mySid" | Out-Null }
+    $after = & $snap
+    $da = Read-PccJson (Join-Path $devSession 'dev-artifacts.json')
+    Assert ($devCode -eq 0 -and $null -ne $da) "scan-dev-artifacts 正常結束並產生 dev-artifacts.json（結束代碼 $devCode）"
+    Assert ($before -eq $after) '掃描前後測試資料夾的檔案（含 .git）完全沒有變動'
+    $byPath = @{}; foreach ($i in $da.items) { $byPath[$i.Path.TrimEnd('\').ToLowerInvariant()] = $i }
+    $get = { param($p) $byPath[$p.TrimEnd('\').ToLowerInvariant()] }
+    $t1 = & $get (Join-Path $rs 'target')
+    Assert ($t1 -and $t1.Kind -eq 'rust-target' -and $t1.Bytes -eq 2MB -and $t1.Risk -eq 'A') 'Rust target（有 Cargo.toml）被找到且大小正確'
+    Assert ($t1 -and $t1.InUse -and (@($t1.InUseReasons) -join ' ') -match "PID $($holder.Id)") "工作目錄在專案裡的程序被偵測為使用中（$(@($t1.InUseReasons) -join '; ')）"
+    $nm = & $get (Join-Path $web 'node_modules')
+    Assert ($nm -and $nm.Bytes -eq 1MB -and $nm.Risk -eq 'A' -and -not (& $get (Join-Path $web 'node_modules\a\node_modules'))) 'node_modules 只算最外層，有 lockfile 為 A'
+    Assert ((& $get (Join-Path $nolock 'node_modules')).Risk -eq 'B') '沒有 lockfile 的 node_modules 是 B'
+    Assert ((& $get (Join-Path $py '.venv')).Kind -eq 'python-venv' -and (& $get (Join-Path $py '__pycache__')).Kind -eq 'pycache') '找到 venv 與 __pycache__'
+    Assert ((& $get (Join-Path $web 'dist')).Kind -eq 'build-output') '有 package.json 的 dist 被列為建置輸出'
+    Assert (-not (& $get (Join-Path $userDirs 'build')) -and -not (& $get (Join-Path $userDirs 'target'))) '沒有專案檔佐證的 build／target 不列出'
+    Assert (-not (& $get (Join-Path $pyHome 'Lib\__pycache__')) -and -not (& $get (Join-Path $condaEnv 'pkgs\__pycache__'))) 'Python 安裝與 conda 環境裡的 __pycache__ 不列出'
+    $im = & $get $img
+    Assert ($im -and $im.Extra.nominalBytes -eq 200MB -and $im.Bytes -lt 10MB -and $im.Extra.sparse) "稀疏映像分開名目大小與實際佔用（實際 $($im.Bytes)）"
+    $cs = & $get (Join-Path $ctemp "abcdef0123456789\$sidOld")
+    Assert ($cs -and $cs.Kind -eq 'claude-session' -and $cs.Extra.title -eq '假的 session' -and $cs.Project -eq 'D:\Code\fake' -and -not $cs.InUse) "Claude session 取得標題與專案，舊 session 不是使用中（$($cs.Name)）"
+    Assert (@($cs.Extra.largestFolders).Count -ge 1 -and $cs.Extra.largestFolders[0].Path -like '*exp1') 'Claude session 列出 scratchpad 底下最大的資料夾'
+    $csNew = & $get (Join-Path $ctemp "abcdef0123456789\$sidNew")
+    Assert ($csNew -and $csNew.InUse) '最近有寫入的 session 標成使用中'
+    $ct2 = & $get (Join-Path $codex '2026-01-01\task-a')
+    $cim = & $get $cimg
+    Assert ($ct2 -and $ct2.Kind -eq 'codex-task' -and $cim -and $cim.Extra.nominalBytes -eq 300MB) 'Codex 任務與裡面的映像都列出'
+    Assert (@($da.items | Where-Object { -not $_.Method -or -not @($_.CheckBefore).Count -or $_.Risk -notin 'A', 'B', 'C' }).Count -eq 0) '每一項都有建議做法、刪除前確認事項與風險等級'
+    # git 專案裡的產物一律列出，標出所屬的最外層專案；不預測 scan-git-projects.ps1 會列出哪些，所以不會兩邊都漏
+    $nmRepo = & $get (Join-Path $fakeRepo 'node_modules'); $wtT = & $get (Join-Path $wtOpen 'target'); $dkT = & $get (Join-Path $deskApp 'target')
+    Assert ($nmRepo -and $nmRepo.InGitRepo -and $nmRepo.GitRepo -eq $fakeRepo -and $wtT -and $wtT.InGitRepo -and $wtT.GitRepo -eq $fakeRepo -and $dkT -and $dkT.InGitRepo) 'git 專案與 worktree 裡的產物也列出，標 InGitRepo 與最外層專案 GitRepo'
+    Assert ((& $get (Join-Path $fakeRepo 'dist')).Kind -eq 'build-output' -and (& $get (Join-Path $tempRepo 'node_modules')).InGitRepo) 'dist 與 Temp 底下專案的產物都列出'
+    $regPaths = @((Join-Path $proj5 'deps\rustlib\target'), (Join-Path $proj5 'vendor\webui\node_modules')) + @($regRepos | ForEach-Object { Join-Path $_ 'node_modules' })
+    $regMiss = @($regPaths | Where-Object { $r = & $get $_; -not ($r -and $r.InGitRepo) })
+    Assert ($regMiss.Count -eq 0) "vendor／deps 底下、.cache、venv 底下、深度超過 8 的 git 專案產物都有列出（漏掉：$($regMiss -join ', ')）"
+    $gra = $da.gitRepoArtifacts; $nonRepo = & $get (Join-Path $web 'node_modules')
+    Assert ($gra -and [int]$gra.count -ge 9 -and @($gra.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') -and $_.GitRepo -eq $fakeRepo }).Count -eq 1 -and $nonRepo -and -not $nonRepo.InGitRepo) "gitRepoArtifacts 列出 git 專案裡的全部產物（$($gra.count) 項），專案外的不標 InGitRepo"
+    Assert (-not (& $get (Join-Path $nodeHome 'node_modules')) -and -not (& $get (Join-Path $electronApp 'node_modules'))) '旁邊沒有 package.json、或在 resources\app 裡的 node_modules 不列出'
+    # AI 工作區的大小用實際佔用：裡面的稀疏映像不能用名目大小算
+    Assert ($cs -and [int64]$cs.Bytes -lt 50MB -and [int64]$cs.Extra.sparseSavedBytes -ge 200MB) "Claude session 大小是實際佔用，不含稀疏映像的名目大小（$($cs.Bytes)）"
+    Assert ($ct2 -and [int64]$ct2.Bytes -lt 50MB -and [int64]$ct2.Extra.sparseSavedBytes -ge 305MB) "Codex 任務大小是實際佔用，不含稀疏映像的名目大小（$($ct2.Bytes)）"
+    $cg = $ct2.Extra.containsGitRepos
+    Assert ($ct2 -and [int]$cg.count -eq 4 -and @($cg.paths) -contains 'repo' -and [int]$cg.bareCount -eq 1 -and [int]$cg.worktreeCount -eq 1 -and [int]$cg.linkCount -eq 1) "Codex 任務裡的 git 專案記在 Extra.containsGitRepos：一般、bare、worktree、.git 是 junction 各 1 個，node_modules 裡套件自帶的 .git、有 index 檔的 git 資料夾不算（只看名稱，不讀 config）（$(@($cg.repos | ForEach-Object { "$($_.kind):$($_.path)" }) -join ', ')）"
+    Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git worktree remove') 'worktree 的提醒是先用 git worktree remove'
+    $tb = & $get $taskB
+    Assert ($tb -and [int]$tb.Extra.unreadableDirs -ge 1 -and (@($tb.CheckBefore) -join ' ') -match '讀不到') "工作區有讀不到的資料夾時記在 Extra.unreadableDirs 並加警示（$($tb.Extra.unreadableDirs)）"
+    Assert ($t1 -and [int64]$t1.Extra.sparseSavedBytes -ge 200MB) 'Rust target 裡的稀疏映像用實際佔用計算'
+    Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git' -and $ct2.Method -match '不要直接刪除整個資料夾') '有 git 專案的工作區要先確認推送，且不建議整個刪除'
+    Assert ($cs -and [int]$cs.Extra.containsGitRepos.count -eq 0 -and $cs.Method -notmatch '不要直接刪除整個資料夾') '沒有 git 專案的 session 照常建議刪除 session 資料夾'
+    # 巢狀項目不重複相加：Codex 任務已包含裡面的映像
+    $sumTop = [int64]0; foreach ($k in $da.totals.byCategory.PSObject.Properties) { $sumTop += [int64]$k.Value.bytes }
+    Assert ($sumTop -eq [int64]$da.totals.bytes) '各類合計相加等於總計'
+    Assert ([int64]$da.totals.byCategory.'ai-workspace'.bytes -lt 50MB -and [int64]$da.totals.bytes -lt 100MB) "總計用實際佔用、沒有重複計算工作區裡的映像（AI 工作區 $($da.totals.byCategory.'ai-workspace'.bytes)，名目映像合計 550 MB）"
+    $firstLine = ($devOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    Assert ($firstLine -match '合計' -and $devOut.Length -lt 5200) "文字輸出總計在最前面且不超過約 5000 字（$($devOut.Length) 字）"
+    $devEnSession = Join-Path $work 'dev-session-en'
+    $devOutEn = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devEnSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', (Join-Path $dev 'none'), '-SkipAppCaches', '-IncludeGitRepos', '-Lang', 'en')
+    Assert ($devOutEn -match 'total' -and $devOutEn -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
+    $daEn = Read-PccJson (Join-Path $devEnSession 'dev-artifacts.json')
+    Assert (@($daEn.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') -and $_.Kind -eq 'rust-target' }).Count -eq 1) '相容參數 -IncludeGitRepos 仍可使用，列出 worktree 裡的 Rust target'
+    # 不在本機固定磁碟上的位置（UNC）不開啟，記在 skippedPaths
+    $uncSession = Join-Path $work 'dev-session-unc'
+    Run 'scan-dev-artifacts.ps1' @('-SessionDir', $uncSession, '-Roots', '\\127.0.0.1\c$\pcc-test-nowhere', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', '\\127.0.0.1\c$\pcc-test-codex', '-SkipAppCaches') | Out-Null
+    $daUnc = Read-PccJson (Join-Path $uncSession 'dev-artifacts.json')
+    Assert ($daUnc -and @($daUnc.skippedPaths).Count -eq 2 -and @($daUnc.walk).Count -eq 0 -and @($daUnc.items).Count -eq 0) "UNC 的 -Roots／-CodexDirs 不掃描，記在 skippedPaths（$(@($daUnc.skippedPaths).Count) 個）"
+    # 程式自管位置（假的使用者資料夾裡的 ~\.codex、~\go）：git 專案裡的產物恢復判斷並列出（風險至少 B、加註），不在 git 專案裡的仍略過
+    $fakeHome = Join-Path $dev 'home'
+    $cxRepo = Join-Path $fakeHome '.codex\worktrees\a1b2\myrepo'; $goRepo = Join-Path $fakeHome 'go\src\github.com\me\web'; $cxTool = Join-Path $fakeHome '.codex\cache\tool'
+    New-Item -ItemType Directory -Path (Join-Path $cxRepo 'node_modules'), (Join-Path $cxRepo 'target'), (Join-Path $goRepo '.GIT'), (Join-Path $goRepo 'node_modules'), (Join-Path $cxTool 'node_modules') -Force | Out-Null
+    'gitdir: C:\nowhere\.git\worktrees\a1b2' | Set-Content (Join-Path $cxRepo '.git')
+    foreach ($pp in $cxRepo, $goRepo, $cxTool) { '{}' | Set-Content (Join-Path $pp 'package.json'); 'x' | Set-Content (Join-Path $pp 'package-lock.json'); 'x' | Set-Content (Join-Path $pp 'node_modules\m.js') }
+    '[package]' | Set-Content (Join-Path $cxRepo 'Cargo.toml'); 'x' | Set-Content (Join-Path $cxRepo 'target\t.bin')
+    $zoneSession = Join-Path $work 'dev-session-zone'; $realProfile = $env:USERPROFILE
+    try { $env:USERPROFILE = $fakeHome; Run 'scan-dev-artifacts.ps1' @('-SessionDir', $zoneSession, '-Roots', $fakeHome, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', (Join-Path $dev 'none'), '-SkipAppCaches') | Out-Null }
+    finally { $env:USERPROFILE = $realProfile }
+    $daZ = Read-PccJson (Join-Path $zoneSession 'dev-artifacts.json')
+    $zp = @{}; foreach ($i in @($daZ.items)) { $zp[$i.Path.ToLowerInvariant()] = $i }
+    $zNm = $zp[(Join-Path $cxRepo 'node_modules').ToLowerInvariant()]; $zT = $zp[(Join-Path $cxRepo 'target').ToLowerInvariant()]; $zGo = $zp[(Join-Path $goRepo 'node_modules').ToLowerInvariant()]
+    Assert ($zNm -and $zT -and $zGo -and $zNm.InGitRepo -and $zGo.InGitRepo -and $zGo.GitRepo -eq $goRepo) 'Codex worktree（.git 是檔案）與 ~\go\src（.GIT 資料夾，大小寫不同）裡的產物有列出'
+    Assert ($zNm -and $zNm.Risk -eq 'B' -and $zT.Risk -eq 'B' -and $zNm.Extra.toolManagedLocation -and (@($zNm.CheckBefore)[0]) -match '程式自管位置') '程式自管位置裡 git 專案的產物風險至少 B 並加註'
+    Assert ($daZ -and -not $zp.ContainsKey((Join-Path $cxTool 'node_modules').ToLowerInvariant()) -and [int64]$daZ.walk[0].toolManagedSkipped -ge 1) '程式自管位置裡不在 git 專案的 node_modules 仍略過'
+    # 文字輸出預算：很多長路徑的項目時，中英文都不超過約 5000 字，並提示其餘的在 JSON
+    $budgetRoot = Join-Path $dev 'budget'; $budgetCodex = Join-Path $dev 'budget-codex'; $longName = 'a-very-long-project-folder-name-for-output-budget-testing-' * 2
+    foreach ($bi in 1..14) {
+        $bp = Join-Path $budgetRoot "$longName$bi"; New-Item -ItemType Directory -Path (Join-Path $bp 'node_modules') -Force | Out-Null; '{}' | Set-Content (Join-Path $bp 'package.json'); 'x' | Set-Content (Join-Path $bp 'node_modules\i.js')
+        $bt = Join-Path $budgetCodex "2026-01-01\$longName$bi"; New-Item -ItemType Directory -Path (Join-Path $bt '.git') -Force | Out-Null
+    }
+    foreach ($bl in 'zh-TW', 'en') {
+        $bOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', (Join-Path $work "dev-session-budget-$bl"), '-Roots', $budgetRoot, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', $budgetCodex, '-SkipAppCaches', '-Lang', $bl)
+        Assert ($bOut.Length -le 5000 -and $bOut -match 'dev-artifacts\.json' -and $bOut -match '(未顯示|not shown)') "長路徑很多時文字輸出仍在預算內（$bl：$($bOut.Length) 字）"
+    }
     Write-Host '== health-check：效能設定 =='
     $hcSession = Join-Path $work 'hc-session'
     Run 'health-check.ps1' @('-SessionDir', $hcSession, '-CpuSamples', '1', '-EventDays', '1') | Out-Null
@@ -679,6 +864,7 @@ try {
     Save-PccJson ([ordered]@{ count = 1; apps = @([ordered]@{ Name = 'Fake Game'; Publisher = 'Fake Co'; Version = '1'; InstallDate = '2024-01-02'; EstimatedBytes = $null; FolderBytes = 3GB; LastUsed = [ordered]@{ date = '2025-05-05'; source = 'UserAssist'; runs = 3 }; SharesFolderWith = @(); InsideFolderOf = 'Launcher' }) }) (Join-Path $repSession 'installed-apps.json')
     Save-PccJson ([ordered]@{ largeFiles = @([ordered]@{ Path = 'C:\pagefile.sys'; Bytes = 8GB; LastWrite = '2026-01-01'; SystemFile = $true }); rootFolders = @([ordered]@{ Parent = 'C:\'; Path = 'C:\Program Files'; LooseFiles = $false; Bytes = 20GB; Files = 10 }); rootTotals = @([ordered]@{ Root = 'C:\'; Bytes = 100GB; UnreadableDirs = 3; Seconds = 12.5 }) }) (Join-Path $repSession 'large-items.json')
     Save-PccJson ([ordered]@{ uptimeHours = 1; findings = @(); performanceSettings = @([ordered]@{ Id = 'storage-sense'; Name = '儲存空間感知'; Value = '未開啟'; Status = 'notice'; Advice = '在設定開啟' }) }) (Join-Path $repSession 'health.json')
+    Copy-Item -LiteralPath (Join-Path $devSession 'dev-artifacts.json') -Destination $repSession
     Save-PccJson ([ordered]@{ unusedDays = 90
         caches = @([ordered]@{ Display = 'AppData\Local\FakeChat\Code Cache <i>'; Risk = 'A'; Bytes = 300MB; Method = '關閉程式後清除'; Hint = ''; RunningApps = @('FakeChat') })
         oldVersions = @([ordered]@{ Display = 'AppData\Local\ms-playwright\chromium-1091'; Risk = 'B'; Bytes = 400MB; Method = '有較新的版本'; Hint = 'npx playwright uninstall'; RunningApps = @() })
@@ -686,7 +872,8 @@ try {
     Save-PccJson ([ordered]@{ gitRun = $false; scope = [ordered]@{ default = $true; roots = @('D:\src') }; summary = [ordered]@{ projects = 2; bytes = 3GB; artifactBytes = 500MB }
         projects = @(
             [ordered]@{ Name = 'proj'; Path = 'D:\src\proj'; GitKind = 'dir'; GitKindText = '.git 是資料夾（一般專案）'; Bytes = 2GB; LastWrite = (Get-Date '2026-01-02 03:04:05').ToString('yyyy-MM-ddTHH:mm:ssK'); Links = 2; Artifacts = @([ordered]@{ Path = 'D:\src\proj\node_modules'; Kind = 'Node.js'; Bytes = 500MB; Rebuild = 'npm install / pnpm install / yarn' }) },
-            [ordered]@{ Name = 'proj-feat'; Path = 'D:\src\proj-feat'; GitKind = 'file'; GitKindText = '.git 是檔案（另外建立的 worktree 或子模組；內容沒有讀）'; Bytes = 1GB; LastWrite = ''; Links = 0; Artifacts = @() }) }) (Join-Path $repSession 'git-projects.json')
+            [ordered]@{ Name = 'proj-feat'; Path = 'D:\src\proj-feat'; GitKind = 'file'; GitKindText = '.git 是檔案（另外建立的 worktree 或子模組；內容沒有讀）'; Bytes = 1GB; LastWrite = ''; Links = 0; Artifacts = @() },
+            [ordered]@{ Name = 'repo'; Path = $fakeRepo; GitKind = 'dir'; GitKindText = 'dir'; Bytes = 2MB; LastWrite = ''; Links = 0; Artifacts = @([ordered]@{ Path = (Join-Path $wtOpen 'target'); Kind = 'Rust'; Bytes = 1MB; Rebuild = 'cargo build' }) }) }) (Join-Path $repSession 'git-projects.json')
     Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
     $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
@@ -694,6 +881,21 @@ try {
     Assert ($rh -match '系統檔，不能直接刪') '報告標出系統檔'
     Assert ($rh -match 'Fake Game' -and $rh -match '重疊' -and $rh -match 'UserAssist') '報告列出已安裝程式、重疊與最後使用來源'
     Assert ($rh -match '效能設定' -and $rh -match '在設定開啟') '報告列出效能設定與建議'
+    Assert ($rh -match '開發產物與 AI 工具工作區' -and $rh -match 'rs-proj' -and $rh -match 'dev-artifacts\.json') '報告列出開發產物與 AI 工作區'
+    Assert ($rh -match 'Data Deduplication') '報告註明 Data Dedup 磁碟區的大小會高估'
+    $dupHits = [regex]::Matches($rh, [regex]::Escape((Join-Path $wtOpen 'target'))).Count
+    Assert ($rh -match '開發產物掃描也找到' -and $rh -match '兩支掃描都找到' -and $dupHits -eq 1) "兩支掃描都找到的產物在報告中只顯示一次並註明（出現 $dupHits 次）"
+    # 扣除後的數字：合計、風險 A、使用中都要扣掉重複的那一項
+    $dupG = @($da.gitRepoArtifacts.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') })[0]
+    $expTotal = Format-PccSize ([int64]$da.totals.bytes - [int64]$dupG.Bytes)
+    $expA = Format-PccSize ([int64]$da.totals.byRisk.A - $(if ($dupG.Risk -eq 'A') { [int64]$dupG.Bytes } else { 0 }))
+    $expUse = [int]$da.totals.inUseCount - $(if ($dupG.InUse) { 1 } else { 0 })
+    Assert ($dupG -and $rh.Contains("合計 $expTotal（") -and $rh.Contains("風險 A $expA、") -and $rh.Contains("看起來正在使用 $expUse 項")) "報告扣除重複後的合計、風險 A 與使用中數字正確（合計 $expTotal、A $expA、使用中 $expUse）"
+    # 開發產物超過 25 項時，報告提示其餘未顯示的項目數與大小
+    $bSession = Join-Path $work 'dev-session-budget-zh-TW'; $bDa = Read-PccJson (Join-Path $bSession 'dev-artifacts.json')
+    Run 'build-report.ps1' @('-SessionDir', $bSession) | Out-Null
+    $bh = [IO.File]::ReadAllText((Join-Path $bSession 'report.html'), [Text.Encoding]::UTF8)
+    Assert (@($bDa.items).Count -gt 25 -and $bh -match "另有 $(@($bDa.items).Count - 25) 項（[^）]+）未顯示，完整清單見 dev-artifacts\.json") "開發產物超過 25 項時報告提示未顯示的項目（共 $(@($bDa.items).Count) 項）"
     Assert ($rh -match '依通則找到的項目' -and $rh -match 'Code Cache &lt;i&gt;' -and $rh -match 'playwright uninstall' -and $rh -match '使用中：FakeChat') '報告列出依通則找到的項目（有跳脫）、官方做法與使用中的程式'
     Assert ($rh -match '掃描範圍（預設的開發資料夾' -and $rh -match '<code>D:\\src</code>') '報告列出 git 掃描的範圍'
     Assert ($rh -match 'Git 專案（只列資訊）' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '本工具不對 repo 執行 git，是否已推送請自行確認' -and $rh -match 'proj\\node_modules' -and $rh -match 'npm install' -and $rh -match '2026-01-02' -and $rh -match '2 個連結，未展開' -and $rh -notmatch '可移除') '報告列出 git 專案、大小、產物與最後修改時間，並註明不執行 git'

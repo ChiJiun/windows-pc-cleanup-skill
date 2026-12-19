@@ -60,6 +60,7 @@ powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionD
 powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # file system only; never runs git
+powershell -ExecutionPolicy Bypass -File scripts\scan-dev-artifacts.ps1 -SessionDir $S  # build artifacts, AI tool workspaces, large images; never runs git
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```

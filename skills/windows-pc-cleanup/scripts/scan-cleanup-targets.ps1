@@ -8,7 +8,8 @@ function Start-PccToolQuery {
     # 只找 .exe／.cmd（不執行 .ps1，也不呼叫 python，避免觸發 Microsoft Store 的 python 捷徑）。指令不存在時回傳 $null。
     param([string]$Name, [string[]]$Arguments)
     if ($SkipToolQueries) { return $null }
-    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' } | Select-Object -First 1
+    # PATH 中有相對路徑時 Get-Command 可能回傳相對位置（會依目前資料夾解析成別的檔案），只接受完整路徑
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' -and [System.IO.Path]::IsPathRooted($_.Source) -and $_.Source -match '^([A-Za-z]:\\|\\\\)' } | Select-Object -First 1
     if (-not $cmd) { return $null }
     $exe = $cmd.Source
     $argLine = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '

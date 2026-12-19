@@ -68,7 +68,8 @@ Add-Item 'hiberfil' (Msg '休眠檔（hiberfil.sys）' 'Hibernation file (hiberf
     ([ordered]@{ hibernateEnabled = $hibEnabled; fastStartupEnabled = $fastStartup })
 foreach ($d in Get-PccDriveSnapshot) {
     foreach ($f in @(Get-DirFile "$($d.Drive)\" 'pagefile.sys') + @(Get-DirFile "$($d.Drive)\" 'swapfile.sys')) {
-        Add-Item ($f.Name.ToLowerInvariant() -replace '\.sys$', '') $(if ($f.Name -ieq 'pagefile.sys') { Msg "分頁檔（$($d.Drive)\pagefile.sys）" "Page file ($($d.Drive)\pagefile.sys)" } else { Msg "交換檔（$($d.Drive)\swapfile.sys）" "Swap file ($($d.Drive)\swapfile.sys)" }) $f.FullName $f.Length 'ok' 'reported' `
+        # 多顆磁碟都可能有分頁檔，Id 加上磁碟代號（pagefile-c、swapfile-d）才不會重複
+        Add-Item (($f.Name.ToLowerInvariant() -replace '\.sys$', '') + '-' + $d.Drive.Substring(0, 1).ToLowerInvariant()) $(if ($f.Name -ieq 'pagefile.sys') { Msg "分頁檔（$($d.Drive)\pagefile.sys）" "Page file ($($d.Drive)\pagefile.sys)" } else { Msg "交換檔（$($d.Drive)\swapfile.sys）" "Swap file ($($d.Drive)\swapfile.sys)" }) $f.FullName $f.Length 'ok' 'reported' `
             (Msg '不要刪除。大小由 Windows 自動管理；真的要調整，請在「系統內容 > 進階 > 效能 設定 > 進階 > 虛擬記憶體」修改，一般建議維持「自動管理」。' 'Do not delete it. Windows manages its size automatically; if you must change it, use System Properties > Advanced > Performance Settings > Advanced > Virtual memory. Keeping "Automatically manage" is generally recommended.') `
             (Msg '分頁檔太小或關閉時，記憶體用完會讓程式當掉，也無法產生當機傾印。' 'A page file that is too small or disabled can make programs crash when memory runs out and prevents crash dumps.')
     }
@@ -164,7 +165,7 @@ Add-Item 'compact-os' (Msg 'Compact OS（壓縮 Windows 系統檔）' 'Compact O
     (Msg 'Microsoft 的資料（Windows 10 1607）顯示可省下約 2.75～4.75 GB，實際依系統而定。代價是讀取系統檔時要解壓縮，舊電腦可能稍慢；主要建議給系統磁碟很小或快滿的電腦。已經是壓縮狀態就不用再做。' 'Microsoft''s figures (Windows 10 version 1607) show about 2.75 to 4.75 GB saved; the actual amount depends on the system. The cost is decompressing system files when they are read, which may be slightly slower on old PCs; it is mainly worth it when the system drive is small or nearly full. Nothing to do if it is already on.') `
     '' ([ordered]@{ state = $coState; systemDriveFreeBytes = $(if ($sysFree) { $sysFree.FreeBytes } else { $null }); systemDriveSizeBytes = $(if ($sysFree) { $sysFree.SizeBytes } else { $null }); queryOutput = $(if ($coOut.Length -gt 300) { $coOut.Substring(0, 300) } else { $coOut }) })
 
-$known = @($items | Where-Object { $null -ne $_.Bytes -and $_.Id -notin 'pagefile', 'swapfile' })
+$known = @($items | Where-Object { $null -ne $_.Bytes -and $_.Id -notmatch '^(pagefile|swapfile)(-|$)' })
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     isAdmin = $isAdmin

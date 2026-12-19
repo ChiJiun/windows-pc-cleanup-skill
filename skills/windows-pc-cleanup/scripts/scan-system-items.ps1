@@ -1,4 +1,4 @@
-﻿# 唯讀：盤點系統層的大型項目（Windows.old、升級暫存、休眠檔、分頁檔、系統還原、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）。
+﻿# 唯讀：盤點系統層的大型項目（Windows.old、升級暫存、休眠檔、分頁檔、系統還原、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取），以及 Compact OS 的狀態。
 # 這些都屬於 C 類：只能由使用者用 Windows 內建功能處理，或需要系統管理員；本腳本只量測與說明，不清理、不改設定。
 # 需要系統管理員才能取得的數字，在一般權限下標成 needs-admin 並附上使用者自己查看的步驟，不會失敗。
 param(
@@ -143,6 +143,27 @@ $thumbs = @(Get-DirFile $thumbDir 'thumbcache_*.db')
 Add-Item 'thumbcache' (Msg '縮圖快取（thumbcache_*.db）' 'Thumbnail cache (thumbcache_*.db)') "$thumbDir\thumbcache_*.db" $(if ($thumbs.Count) { Get-SumBytes $thumbs 'Length' } else { $null }) $(if ($thumbs.Count) { 'ok' } else { 'absent' }) 'measured' `
     (Msg "$storageSteps，勾選「縮圖」；或用磁碟清理的「縮圖」。" "$storageSteps, select ""Thumbnails""; or Disk Cleanup > Thumbnails.") `
     (Msg '檔案總管開啟時檔案被占用，Windows 內建清理會處理；之後瀏覽圖片資料夾時會重新產生，第一次會比較慢。' 'The files are locked while File Explorer runs; the built-in cleanup handles that. Thumbnails are regenerated when you browse picture folders, which is slower the first time.')
+
+# ---- Compact OS（壓縮 Windows 系統檔） ----
+# 不是要刪除的項目，而是一個設定：把 Windows 系統檔以壓縮方式存放，可省下數 GB。只查詢目前狀態，不改設定。
+# compact /compactos:query 的輸出會依系統語言不同，只認得英文時才直接判斷；其他語言再用系統檔是否被壓縮（WOF）輔助判斷。
+$coState = 'unknown'; $coOut = ''
+try {
+    $coOut = (& "$sr\System32\compact.exe" /compactos:query 2>&1 | Out-String).Trim()
+    if ($coOut -match 'not in the Compact state') { $coState = 'not-compact' }
+    elseif ($coOut -match 'is in the Compact state') { $coState = 'compact' }
+} catch { $coOut = $_.Exception.Message }
+if ($coState -eq 'unknown') {
+    # Compact OS 用 WOF 壓縮系統檔，被壓縮的檔案會帶 reparse point 屬性；一般安裝時系統檔不會有
+    # 開機必要的檔案不會被壓縮，所以看幾個一般的系統檔
+    $probes = @(foreach ($f in 'explorer.exe', 'System32\shell32.dll', 'System32\WindowsPowerShell\v1.0\powershell.exe') { Get-Item -LiteralPath (Join-Path $sr $f) -Force -ErrorAction SilentlyContinue })
+    if ($probes.Count) { $coState = $(if (@($probes | Where-Object { Test-PccReparsePoint $_ }).Count) { 'likely-compact' } else { 'likely-not-compact' }) }
+}
+$sysFree = (Get-PccDriveSnapshot | Where-Object { $_.Drive -eq $sd } | Select-Object -First 1)
+Add-Item 'compact-os' (Msg 'Compact OS（壓縮 Windows 系統檔）' 'Compact OS (compress Windows system files)') $sd $null $(if ($coState -eq 'unknown') { 'error' } else { 'ok' }) 'reported' `
+    ((Msg "由系統管理員執行 compact.exe /CompactOS:always 開啟，compact.exe /CompactOS:never 關閉。$adminShell" "An administrator turns it on with compact.exe /CompactOS:always and off with compact.exe /CompactOS:never. $adminShell") + 'compact.exe /CompactOS:query') `
+    (Msg 'Microsoft 的資料（Windows 10 1607）顯示可省下約 2.75～4.75 GB，實際依系統而定。代價是讀取系統檔時要解壓縮，舊電腦可能稍慢；主要建議給系統磁碟很小或快滿的電腦。已經是壓縮狀態就不用再做。' 'Microsoft''s figures (Windows 10 version 1607) show about 2.75 to 4.75 GB saved; the actual amount depends on the system. The cost is decompressing system files when they are read, which may be slightly slower on old PCs; it is mainly worth it when the system drive is small or nearly full. Nothing to do if it is already on.') `
+    '' ([ordered]@{ state = $coState; systemDriveFreeBytes = $(if ($sysFree) { $sysFree.FreeBytes } else { $null }); systemDriveSizeBytes = $(if ($sysFree) { $sysFree.SizeBytes } else { $null }); queryOutput = $(if ($coOut.Length -gt 300) { $coOut.Substring(0, 300) } else { $coOut }) })
 
 $known = @($items | Where-Object { $null -ne $_.Bytes -and $_.Id -notmatch '^(pagefile|swapfile)(-|$)' })
 $result = [ordered]@{

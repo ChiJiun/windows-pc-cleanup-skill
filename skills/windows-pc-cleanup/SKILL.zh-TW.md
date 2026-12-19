@@ -13,7 +13,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 
 ## 最高原則（每一步都適用）
 
-1. **先看、後問、再動。** 掃描一律唯讀。任何刪除、搬移、解除安裝、結束程序、改設定之前，都要先把「要做什麼、影響多大、能不能還原」講清楚，等使用者明確同意。前一輪的同意不能延伸到下一批。
+1. **先看、後問、再動。** 掃描一律唯讀。git 掃描完全不執行 git、也不讀 `.git` 裡任何檔案，只從檔案系統列出專案、大小與修改時間；預設只找常見的開發資料夾（不找下載、桌面、OneDrive、暫存、AppData）。任何刪除、搬移、解除安裝、結束程序、改設定之前，都要先把「要做什麼、影響多大、能不能還原」講清楚，等使用者明確同意。前一輪的同意不能延伸到下一批。
 2. **預設試跑。** `clean-old-files.ps1`、`clear-folder.ps1`、`organize-apply.ps1`、`organize-undo.ps1` 不加 `-Apply` 只會列出結果。先跑一次試跑，把數字給使用者看，同意後才加 `-Apply`。
 3. **能進資源回收筒就不要永久刪除。** 永久刪除使用者資料（清空資源回收筒、刪虛擬機、`unregistervm --delete`、不經資源回收筒刪除使用者檔案）要另外單獨確認，並明講「無法復原」。
    - **唯一的例外是 A 類的暫存與快取**（Temp 舊檔、應用程式快取、套件管理器快取）：它們會自動重建、沒有還原價值，送資源回收筒只會拖慢速度又占空間，所以 `clean-old-files.ps1`（未加 `-Recycle`）和 `clear-folder.ps1` 會直接刪除。詢問 A 類時必須明講「這些會直接刪除、不進資源回收筒」，使用者同意 A 類即視為同意這一點；沒講就不算同意。
@@ -64,9 +64,13 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-large-items.ps1` | 大型檔案；各磁碟根目錄（**含系統磁碟**）、使用者資料夾、`AppData\Local`、Windows 資料夾底下的資料夾大小 | 每顆磁碟只用快速走訪器走一次，整顆磁碟通常數分鐘。**放背景執行。** 一般權限讀不到的資料夾記在 `rootTotals.UnreadableDirs`（大小是下限） |
 | `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
 | `scan-installed-apps.ps1` | 已安裝程式（Uninstall 登錄機碼：HKLM 64／32 位元與 HKCU）：發行者、版本、安裝日期、估計與實測大小、位置、有沒有 `UninstallString`、最後使用的線索 | 只列出，不解除安裝。約 2～4 分鐘（主要花在量測安裝資料夾大小；加 `-SkipFolderSize` 不到 1 分鐘） |
-| `scan-dev-artifacts.ps1` | AI 工具工作區（Claude Code `Temp\claude` 各 session 與對應的專案、標題、scratchpad 裡最大的資料夾；Codex `文件\Codex` 各任務；Claude／ChatGPT／Codex 的 Microsoft Store 版在 `Packages` 裡的快取）、大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、大型 `.zip`／`.7z`；稀疏檔用實際佔用），以及**不在 git 專案裡**的開發建置產物（Rust `target`、最外層的 `node_modules`、Python `.venv`／`venv`、`__pycache__`、`.next`／`.nuxt`／`.turbo`、專案的 `.gradle`、旁邊有專案檔的 `build`／`dist`、`.pytest_cache`、`.mypy_cache`） | 唯讀，不執行任何外部工具，結果寫進 `dev-artifacts.json`。每一項都有 `InUse`（附原因）、`Risk`、`Method`、`CheckBefore`。走訪所有固定磁碟（或 `-Roots`），排除 Windows、Program Files、`$Recycle.Bin`、System Volume Information，不跟隨 junction；`-MaxDepth` 預設 12。整顆磁碟要數分鐘，**放背景執行**。有 `scan-git-projects.ps1` 時，git 專案與 worktree 裡的產物只計數（`inGitRepoSkipped`），由該腳本判斷；沒有該腳本（或加 `-IncludeGitRepos`）時這裡也會列出。session 或任務裡有 git 專案時標在 `Extra.containsGitRepos`。AI 工作區的大小是實際佔用（稀疏映像只算實際配置的空間）。WSL／Docker／掛載中的虛擬磁碟另列在 `excludedImages` |
+| `scan-dev-artifacts.ps1` | AI 工具工作區（Claude Code `Temp\claude` 各 session 與對應的專案、標題、scratchpad 裡最大的資料夾；Codex `文件\Codex` 各任務；Claude／ChatGPT／Codex 的 Microsoft Store 版在 `Packages` 裡的快取）、大型映像與封存（`.img`、`.iso`、`.vhd(x)`、`.vmdk`、`.qcow2`、`.wim`、大型 `.zip`／`.7z`；稀疏檔用實際佔用），以及 **`scan-git-projects.ps1` 沒有列出的**開發建置產物（Rust `target`、最外層的 `node_modules`、Python `.venv`／`venv`、`__pycache__`、`.next`／`.nuxt`／`.turbo`、專案的 `.gradle`、旁邊有專案檔的 `build`／`dist`、`.pytest_cache`、`.mypy_cache`） | 唯讀，不執行任何外部工具，結果寫進 `dev-artifacts.json`。每一項都有 `InUse`（附原因）、`Risk`、`Method`、`CheckBefore`。走訪所有固定磁碟（或 `-Roots`），排除 Windows、Program Files、`$Recycle.Bin`、System Volume Information，不跟隨 junction；`-MaxDepth` 預設 12。整顆磁碟要數分鐘，**放背景執行**。git 專案裡的產物若 `scan-git-projects.ps1` 也會列出（在它的掃描範圍 `gitProjectScope` 裡、而且是它認得的種類），這裡只計數（`inGitRepoSkipped`），不計入合計；範圍外（暫存、`AppData`、下載等位置）的 git 專案裡的產物照常在這裡列出。沒有該腳本（或加 `-IncludeGitRepos`）時全部在這裡列出。session 或任務裡有 git 專案時標在 `Extra.containsGitRepos`，只依名稱判斷（`.git` 資料夾、`.git` 檔案、`.git` 連結，或有 HEAD＋`objects`＋`refs` 且沒有 `index` 的 bare 專案）；和 `scan-git-projects.ps1` 一樣不執行 git，也不開啟 `.git` 裡的檔案。AI 工作區的大小是實際佔用（稀疏映像只算實際配置的空間）。WSL／Docker／掛載中的虛擬磁碟另列在 `excludedImages` |
+| `scan-app-data.ps1` | 用**通則**找空間，不需要逐一記住每個程式：依名稱找快取資料夾（`AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`ShaderCache`、`DXCache`、`Cache`…，以及 `~\.cache` 底下每個工具的資料夾）；同一層有較新版本、而且 90 天沒有任何檔案變動的舊版本（例如 `IntelliJIdea2026.3` 旁的 `IntelliJIdea2024.1`、`chromium-1140` 旁的 `chromium-1091`）；大型資料夾（`~\.ollama`、`~\.android`、`AppData` 裡的大資料夾）與其中多少比例很久沒動 | 在 `scan-cleanup-targets.ps1` 之後執行，已列過的位置不會重複列。已知程式在 `Hint` 附上官方清理方式（Playwright、JetBrains、Ollama、DirectX 著色器快取、編輯器擴充功能、Android、Docker、LM Studio、Hugging Face）。項目是 A 類（瀏覽器核心與顯示卡快取）或 B 類 |
+| `scan-git-projects.ps1` | 常見開發資料夾（使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及各磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`；不找 `Downloads`、`Desktop`、OneDrive、暫存、`AppData`）底下的 git 專案，只看檔案系統：路徑、總大小、可重建的專案產物大小（`node_modules`、`target`、`.venv`、`bin`／`obj`…，依資料夾名稱與同層的專案檔判斷）、檔案的最後修改時間，以及 `.git` 是資料夾、檔案（另外建立的 worktree 或子模組）還是連結（未展開） | **完全不執行 git，也不讀 `.git` 裡任何檔案**（不讀 `HEAD`、設定、`FETCH_HEAD`、`.git` 檔的內容），只列舉名稱、大小與時間，不跟進任何 junction／符號連結。所以不知道有沒有未提交或未推送的內容，也不給保留／可移除的判斷。要告訴使用者「本工具不對 repo 執行 git，是否已推送請自行確認」（例如 `git status`、`git stash list`、`git log --branches --not --remotes`）。原因：專案可能來自別人，它的設定或指標檔可以讓 git（或讀檔的 PowerShell）經 SMB 連到其他電腦，或執行 repo 裡指定的指令。`-Roots` 可改掃本機固定磁碟上的其他位置；不要指到下載資料夾等放來路不明檔案的地方。輸出會列出實際掃描的資料夾 |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
 | `scan-memory.ps1` | 記憶體元兇：已認可（commit）／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區；依應用程式彙總（子程序歸到根應用）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序、WSL 用量與 `.wslconfig` | 預設取樣 30 秒（`-SampleSeconds 0` 不取樣）。使用者說「記憶體不夠」「電腦很卡」時優先跑。只讀取，結果寫進 `memory.json` |
+
+`scan-system-items.ps1` 另外回報 Compact OS 是否開啟（`compact-os`，附系統磁碟剩餘空間）；這是可以建議的設定，不是要刪除的東西。
 
 掃描期間不要對使用者說「可以清 X GB」，等全部結果出來、去掉重複計算後再說。
 
@@ -74,9 +78,9 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 把結果分成三級，用表格呈現（項目、大小、實際位置、怎麼清、能不能還原）：
 
-- **A 類（低風險）**：快取與暫存，刪了會自動重建。例如超過 7 天的 Temp 檔、瀏覽器／Teams／VS Code 快取（程式要先關）、套件管理器快取（用官方指令）、當機傾印。
-- **B 類（要使用者判斷）**：舊的 conda 環境、虛擬機、模擬器、遊戲、Downloads 裡的安裝檔與重複檔、AI 工具的舊 session 暫存。對每一項提供判斷依據（最後使用時間、用途推測、設定檔內容），不要只丟一個大小。
-- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、`scan-system-items.ps1` 列出的所有項目（Windows.old、升級暫存、休眠檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）、虛擬硬碟壓縮、換電池、更新驅動。給出官方做法（例如「設定 > 系統 > 儲存空間 > 暫存檔案」、磁碟清理、`powercfg /h off` 與它的副作用），讓使用者自己做。分頁檔與交換檔只列出供參考，絕對不要建議刪除。
+- **A 類（低風險）**：快取與暫存，刪了會自動重建。例如超過 7 天的 Temp 檔、瀏覽器／Teams／VS Code 快取（程式要先關）、套件管理器快取（用官方指令）、當機傾印、`scan-app-data.ps1` 找到的瀏覽器核心與顯示卡快取。
+- **B 類（要使用者判斷）**：`scan-app-data.ps1` 找到的一般 `Cache` 資料夾、程式舊版本與大型資料夾、git 專案與它的專案產物（使用者自己用 git 確認已推送之後）、舊的 conda 環境、虛擬機、模擬器、遊戲、Downloads 裡的安裝檔與重複檔、AI 工具的舊 session 暫存。對每一項提供判斷依據（最後使用時間、用途推測、設定檔內容），不要只丟一個大小。
+- **C 類（只能使用者自己做或需要權限）**：系統 Temp、Windows Update 快取、`scan-system-items.ps1` 列出的所有項目（Windows.old、升級暫存、休眠檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取）、虛擬硬碟壓縮、開啟 Compact OS、換電池、更新驅動。給出官方做法（例如「設定 > 系統 > 儲存空間 > 暫存檔案」、磁碟清理、`powercfg /h off` 與它的副作用），讓使用者自己做。分頁檔與交換檔只列出供參考，絕對不要建議刪除。
 
 `scan-dev-artifacts.ps1` 的結果同樣依每一項的 `Risk` 分級，但要另外整理成一組（「開發產物與 AI 工作區」），並列出 `InUse`、最後寫入時間與 `CheckBefore`，因為每個專案、session 是否已經結束，只有使用者能判斷（規則見第 3 步）。Claude Code session、Codex 任務、Python venv、大型映像都屬於 B 類。
 
@@ -93,6 +97,8 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 - 套件管理器：`conda clean --all -y`、`npm cache clean --force`、`pip cache purge`、`uv cache clean`、`pnpm store prune`、`docker builder prune -f`。執行前後各跑一次 `measure-free.ps1`，再用 `log-action.ps1` 記錄實測差值。
 - 找可以移除的軟體：`scan-installed-apps.ps1` 依大小列出程式、安裝日期與最後使用的線索。要說明線索的可靠程度：UserAssist 只記錄從開始功能表、桌面或檔案總管啟動的程式；Prefetch 需要系統管理員；資料夾修改時間只能參考。「無紀錄」不等於「沒用過」。和其他程式共用或位在其他程式資料夾裡的（Office 各元件、Steam 資料夾裡的遊戲）會標出來，避免大小重複相加。
 - 軟體：一律用官方解除安裝程式（登錄檔的 `UninstallString`），不要直接刪程式資料夾。GUI 解除安裝程式要請使用者自己點完；完成後再檢查殘留（程式資料夾、`AppData`、開始功能表捷徑、開機啟動項），殘留的清除也要記錄。
+- 這一版不用腳本刪除 git 專案、worktree 或專案產物。`scan-git-projects.ps1` 只列出它們；由使用者自己用 git 確認（`git status`、`git stash list`、`git log --branches --not --remotes`，產物用 `git status --ignored`），再自己刪除決定要刪的（worktree 用 `git worktree remove`，整個專案送資源回收筒）。不要替使用者在他的專案裡執行 git 來做這個判斷。
+- `scan-app-data.ps1` 找到的舊版本與一般快取：優先用 `Hint` 裡程式自己的方法（例如 `npx playwright uninstall`、`ollama rm <模型>`、JetBrains 的「說明 > Delete Leftover IDE Directories」、用磁碟清理清 DirectX 著色器快取）。沒有的話先關閉程式（看 `RunningApps`）再用 `clear-folder.ps1`。模型庫等大型資料夾不要手動刪。
 - 虛擬機：先用 `VBoxManage showvminfo` 確認是關機狀態，再 `VBoxManage unregistervm <名稱> --delete`。這是永久刪除。
 - 資源回收筒：只有使用者明確同意「永久刪除」才清空。
 
@@ -100,7 +106,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 
 - **`InUse = true` 的項目不能動**：正在執行的 Claude Code／Codex session、有代理或編輯器正在裡面工作的資料夾、正在建置的專案。只回報，即使看起來已經沒用也不要碰（最高原則第 6 條）。「使用中」是從程序的工作目錄、命令列與最近寫入時間推測的，動手前要再確認一次。
 - 每一項都要問使用者，不要整類一次同意。和使用者逐條確認 `CheckBefore`（例如分支合併了沒、scratchpad 或 `outputs` 裡還有沒有要留的東西）。
-- 這些項目都不能用 `clear-folder.ps1`／`clean-old-files.ps1` 處理，桌面版也不會自動清理。有工具自己的指令就用指令：`cargo clean`、`gradlew --stop`。git 專案與 worktree 是否已推送、合併不在這裡判斷：有 `scan-git-projects.ps1` 時用它的結果與對應的腳本，沒有時自己用 `git status`、`git log` 唯讀確認。`Extra.containsGitRepos` 不是空的 Claude session 或 Codex 任務，在裡面每個專案都確認已推送、沒有要保留的東西之前，不能整個刪除；裡面的 worktree 先用 `git worktree remove` 移除（未提交的變更會遺失）。`Extra.unreadableDirs` 大於 0 時，要告訴使用者不能確定裡面沒有 git 專案。`node_modules` 只有在有 lockfile 時才刪（之後用 `npm ci`／`pnpm install`／`yarn install` 重建）；刪 venv 前建議先 `pip freeze > requirements.txt`。
+- 這些項目都不能用 `clear-folder.ps1`／`clean-old-files.ps1` 處理，桌面版也不會自動清理。有工具自己的指令就用指令：`cargo clean`、`gradlew --stop`。git 專案與 worktree 是否已推送、合併，這支腳本和 `scan-git-projects.ps1` 都不判斷（兩者都不執行 git），由使用者自己在專案裡確認（見上方 git 專案的規則）。`Extra.containsGitRepos` 不是空的 Claude session 或 Codex 任務，在使用者確認裡面每個專案都已推送、沒有要保留的東西之前，不能整個刪除；裡面的 worktree 由使用者先用 `git worktree remove` 移除（未提交的變更會遺失）。`Extra.unreadableDirs` 大於 0 時，要告訴使用者不能確定裡面沒有 git 專案。`node_modules` 只有在有 lockfile 時才刪（之後用 `npm ci`／`pnpm install`／`yarn install` 重建）；刪 venv 前建議先 `pip freeze > requirements.txt`。
 - Claude Code 暫存：只刪已結束的單一 session 資料夾（`Temp\claude\<專案>\<session id>`），不要刪整個 `Temp\claude`。Codex 任務：先確認 `outputs` 裡要用的成果已經搬走。
 - 大型映像：除非送資源回收筒（數 GB 的映像通常放不進去），否則就是永久刪除使用者資料，要另外確認並說明無法還原。列出的大小是實際佔用（`Extra.allocatedBytes`）；稀疏映像實際能釋放的比名目大小少。
 - 清完 Rust `target` 後，建議設定共用的 `CARGO_TARGET_DIR`（例如使用者環境變數指向同一個資料夾），worktree 與實驗專案就不會各自產生數 GB 的 `target`。也要說明代價：所有專案共用同一個建置鎖，在任一專案執行 `cargo clean` 會清掉全部。
@@ -142,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
 3. 略過與待決定的項目。
 4. 健康檢查的發現與關鍵數據。
 5. 檔案整理的去向統計。
-6. 掃描摘要。
+6. 掃描摘要（含依通則找到的項目，以及找到的 git 專案，並註明本工具沒有用 git 檢查它們）。
 7. 溯源方式：每個紀錄檔的用途與 SHA256，以及各種還原方式。
 
 用瀏覽器打開報告確認能正常顯示後，把路徑告訴使用者。報告含本機路徑與檔名，提醒使用者分享前先檢查。
@@ -162,4 +168,4 @@ powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
 - [references/zh-TW/cleanup-catalog.md](references/zh-TW/cleanup-catalog.md)：各清理位置的風險、方法與陷阱
 - [references/zh-TW/health-check-guide.md](references/zh-TW/health-check-guide.md)：健檢項目的解讀
 - [references/zh-TW/powershell-pitfalls.md](references/zh-TW/powershell-pitfalls.md)：撰寫與執行腳本時的陷阱
-- [references/zh-TW/prior-art.md](references/zh-TW/prior-art.md)：參考過的開源專案
+- [references/zh-TW/prior-art.md](references/zh-TW/prior-art.md)：參考過的開源專案與官方文件

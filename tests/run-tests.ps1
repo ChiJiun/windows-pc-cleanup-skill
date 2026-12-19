@@ -261,7 +261,7 @@ try {
     Assert ($uo2 -match '略過 1 筆' -and $uCode2 -eq 1) '找不到要還原的檔案時結束代碼也是 1'
 
     Write-Host '== 掃描腳本維持唯讀 =='
-    $readOnly = 'scan-overview.ps1', 'scan-cleanup-targets.ps1', 'scan-large-items.ps1', 'scan-system-items.ps1', 'scan-installed-apps.ps1', 'scan-startup.ps1', 'health-check.ps1'
+    $readOnly = 'scan-overview.ps1', 'scan-cleanup-targets.ps1', 'scan-large-items.ps1', 'scan-system-items.ps1', 'scan-installed-apps.ps1', 'scan-startup.ps1', 'health-check.ps1', 'scan-git-projects.ps1', 'scan-app-data.ps1'
     $danger = '\b(Remove-Item|Move-Item|Rename-Item|Clear-Content|Clear-RecycleBin|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Set-Service|Stop-Service|Stop-Process|Disable-ScheduledTask|Set-ScheduledTask|Uninstall-Package|Delete-DeliveryOptimizationCache)\b|powercfg\s+/(h|change|setactive|delete)|fsutil\s+behavior\s+set|vssadmin\s+delete|StartComponentCleanup\s*$|\.Delete\(|\bmsiexec\b'
     foreach ($n in $readOnly) {
         $code = @(Get-Content -LiteralPath (Join-Path $scripts $n) -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
@@ -343,6 +343,8 @@ try {
     if (-not (Test-PccIsAdmin)) { Assert (@($sys.needsAdmin) -contains 'winsxs' -and @($sys.needsAdmin) -contains 'shadow-storage') '非管理員時 WinSxS 與還原點標成需要管理員' }
     Assert (@($sys.items | Group-Object Id | Where-Object Count -gt 1).Count -eq 0 -and @($sys.items | Where-Object { $_.Id -like 'pagefile*' -and $_.Id -notmatch '^pagefile-[a-z]$' }).Count -eq 0) '系統層項目 Id 不重複（分頁檔加上磁碟代號）'
     Assert ($sysOut -notmatch '[\u4e00-\u9fff]') '英文輸出沒有中文'
+    $co = @($sys.items | Where-Object Id -eq 'compact-os')
+    Assert ($co.Count -eq 1 -and $co[0].Method -match 'CompactOS' -and $co[0].Extra.state) "Compact OS 項目附上目前狀態與官方指令（$($co[0].Extra.state)）"
 
     Write-Host '== scan-installed-apps =='
     $appSession = Join-Path $work 'app-session'
@@ -362,6 +364,181 @@ try {
     Assert (@($ct.targets | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '快取清單沒有 C 類項目（系統層項目在 scan-system-items）'
     Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
     Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
+
+    Write-Host '== git 專案掃描（只看檔案系統，不執行 git、不讀 .git 內容） =='
+    $gRoot = Join-Path $work 'gitroot'; New-Item -ItemType Directory -Path $gRoot | Out-Null
+    $gRoot = Get-PccResolved $gRoot
+    # 測試專案只用檔案系統建立（不需要 git）
+    function New-FakeRepo([string]$Name, [hashtable]$Files = @{ 'README.md' = 'hi' }, [string]$Root = $gRoot) {
+        $d = Join-Path $Root $Name
+        New-Item -ItemType Directory -Path (Join-Path $d '.git\objects') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $d '.git\HEAD'), "ref: refs/heads/main`n")
+        foreach ($k in $Files.Keys) { $f = Join-Path $d $k; New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null; [IO.File]::WriteAllText($f, $Files[$k]) }
+        $d
+    }
+    $outside = Join-Path $work 'git-outside'; New-Item -ItemType Directory -Path $outside | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $outside 'big.bin'), (New-Object byte[] (3MB)))
+    # 一般專案；裡面放一個另外建立的 worktree（.git 是檔案，內容指到 UNC，掃描不會讀）
+    $gPlain = New-FakeRepo 'plain' -Files @{ 'README.md' = 'hi'; 'src\a.txt' = 'aaaa' }
+    $gNestWt = Join-Path $gPlain '.claude\worktrees\wt1'; New-Item -ItemType Directory -Path $gNestWt -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gNestWt '.git'), "gitdir: \\127.0.0.1\c$\pcc-test-nowhere\.git\worktrees\wt1`n")
+    [IO.File]::WriteAllBytes((Join-Path $gNestWt 'wt.bin'), (New-Object byte[] 4096))
+    # 產物：node_modules 旁邊有 package.json 才算；沒有標記檔的不算
+    $gArt = New-FakeRepo 'artrepo' -Files @{ 'package.json' = '{}' }
+    New-Item -ItemType Directory -Path (Join-Path $gArt 'node_modules\left-pad') -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $gArt 'node_modules\left-pad\index.js'), (New-Object byte[] (2MB)))
+    $gNoMk = New-FakeRepo 'nomarker'
+    New-Item -ItemType Directory -Path (Join-Path $gNoMk 'node_modules') | Out-Null; [IO.File]::WriteAllText((Join-Path $gNoMk 'node_modules\a.js'), 'x')
+    # 很久沒改的專案（.git 裡的時間不算）
+    $gOld = New-FakeRepo 'oldrepo'
+    Get-ChildItem -LiteralPath $gOld -Recurse -File -Force | ForEach-Object { $_.LastWriteTime = [datetime]'2020-01-02' }
+    [IO.File]::WriteAllText((Join-Path $gOld '.git\FETCH_HEAD'), 'x')
+    # .git 是 junction（指到外面）：標成連結、不跟進
+    $gLinkRepo = Join-Path $gRoot 'gitlink'; New-Item -ItemType Directory -Path $gLinkRepo | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gLinkRepo 'README.md'), 'hi')
+    New-Item -ItemType Junction -Path (Join-Path $gLinkRepo '.git') -Target $outside | Out-Null
+    # .git 裡有 junction、工作目錄裡有 junction：都不跟進，大小不含外面的檔案
+    $gInLink = New-FakeRepo 'innerlinks'
+    New-Item -ItemType Junction -Path (Join-Path $gInLink '.git\objects\pack') -Target $outside | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $gInLink 'data') -Target $outside | Out-Null
+    # .git 裡的檔案符號連結（packed-refs、FETCH_HEAD 指到外面）；沒有建立符號連結的權限時略過
+    $fileLinkOk = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path (Join-Path $gInLink '.git\packed-refs') -Target (Join-Path $outside 'big.bin') -ErrorAction Stop | Out-Null
+        New-Item -ItemType SymbolicLink -Path (Join-Path $gInLink '.git\FETCH_HEAD') -Target (Join-Path $outside 'big.bin') -ErrorAction Stop | Out-Null
+        $fileLinkOk = $true
+    } catch { Write-Host "  （略過檔案符號連結：$($_.Exception.Message)）" }
+    # repo 設定裡會執行指令的項目：掃描不執行 git，所以不會被觸發
+    $gFsm = New-FakeRepo 'fsmon'
+    $fsmMark = Join-Path $work 'fsmonitor-ran.txt'
+    [IO.File]::WriteAllText((Join-Path $gFsm '.git\config'), "[core]`n`tfsmonitor = `"cmd /c echo ran> $($fsmMark -replace '\\', '/')`"`n[include]`n`tpath = //127.0.0.1/c$/pcc-test-nowhere.cfg`n")
+    # PATH 最前面放一個假的 git：被呼叫就寫標記檔
+    $fakeGit = Join-Path $work 'fakegit'; New-Item -ItemType Directory -Path $fakeGit | Out-Null
+    $gitMark = Join-Path $fakeGit 'called.txt'
+    foreach ($ext in 'cmd', 'bat') { [IO.File]::WriteAllText((Join-Path $fakeGit "git.$ext"), "@echo called %*>>`"$gitMark`"`r`n@exit /b 0`r`n") }
+    [IO.File]::WriteAllText((Join-Path $fakeGit 'git.ps1'), "Add-Content -LiteralPath '$gitMark' -Value 'called ps1'")
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$fakeGit;$env:PATH"
+        & cmd.exe /c 'git --version' | Out-Null
+        Assert (Test-Path -LiteralPath $gitMark) '對照：假的 git 在 PATH 最前面，被呼叫會留下標記檔'
+        Remove-Item -LiteralPath $gitMark -Force
+        $gpSession = Join-Path $work 'gp-session'
+        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '30', '-MinArtifactMB', '0')
+    } finally { $env:PATH = $oldPath }
+    Assert (-not (Test-Path -LiteralPath $gitMark)) '掃描期間完全沒有呼叫 git（假 git 的標記檔不存在）'
+    Assert (-not (Test-Path -LiteralPath $fsmMark)) 'repo 設定的 core.fsmonitor 沒有被執行'
+    $gp = Read-PccJson (Join-Path $gpSession 'git-projects.json')
+    $pBy = @{}; foreach ($x in @($gp.projects)) { $pBy[(Split-Path $x.Path -Leaf)] = $x }
+    Assert ($null -ne $gp -and $gp.gitRun -eq $false -and $gp.note -match '不對 repo 執行 git' -and $gpOut -match '不對 repo 執行 git') "結果與文字輸出都註明不執行 git、請自行確認（輸出：$(($gpOut -split "`n" | Select-Object -Last 2) -join ' ')）"
+    Assert ((@($pBy.Keys | Sort-Object) -join ',') -eq 'artrepo,fsmon,gitlink,innerlinks,nomarker,oldrepo,plain,wt1') "找到 8 個專案（$(@($pBy.Keys | Sort-Object) -join ',')）"
+    Assert (-not ($gp.projects | Where-Object { $_.PSObject.Properties['Verdict'] -or $_.PSObject.Properties['Remotes'] -or $_.PSObject.Properties['Branches'] })) '沒有保留／可移除的判斷，也沒有遠端、分支資訊'
+    Assert ($pBy['plain'].GitKind -eq 'dir' -and $pBy['wt1'].GitKind -eq 'file' -and $pBy['gitlink'].GitKind -eq 'link' -and $pBy['gitlink'].GitKindText -match '連結，未展開') ".git 是資料夾、檔案、連結分別標出（$($pBy['plain'].GitKind)、$($pBy['wt1'].GitKind)、$($pBy['gitlink'].GitKind)）"
+    Assert (@($pBy['plain'].Nested) -contains $gNestWt -and $pBy['plain'].WorkBytes -lt 4096 -and $pBy['wt1'].WorkBytes -ge 4096) "放在專案裡的 worktree 另外列出，不重複計算（$($pBy['plain'].WorkBytes)、$($pBy['wt1'].WorkBytes)）"
+    $artA = @($pBy['artrepo'].Artifacts)
+    Assert ($artA.Count -eq 1 -and $artA[0].Kind -eq 'Node.js' -and $artA[0].Bytes -ge 2MB -and $artA[0].Rebuild -match 'npm install' -and $pBy['artrepo'].ArtifactBytes -ge 2MB -and $pBy['artrepo'].Bytes -ge 2MB) "列出可重建的產物與重建方式（$(@($artA | ForEach-Object { "$($_.Kind) $($_.Bytes)" }) -join ', ')）"
+    Assert (@($pBy['nomarker'].Artifacts).Count -eq 0 -and $pBy['nomarker'].ArtifactBytes -eq 0) '旁邊沒有專案檔的 node_modules 不算產物'
+    $oldLw = "$($pBy['oldrepo'].LastWrite)"; if ($pBy['oldrepo'].LastWrite -is [datetime]) { $oldLw = $pBy['oldrepo'].LastWrite.ToString('yyyy-MM-dd') }
+    Assert ($oldLw -match '^2020-01-02' -and -not $pBy['oldrepo'].Recent -and $pBy['plain'].Recent) "最後修改時間依檔案系統（不看 .git 裡的檔案）（$oldLw）"
+    Assert ($pBy['gitlink'].Bytes -lt 1MB -and $pBy['gitlink'].GitBytes -eq 0) ".git 是 junction 時不跟進，不計入外面的檔案（$($pBy['gitlink'].Bytes)）"
+    Assert ($pBy['innerlinks'].Bytes -lt 1MB -and $pBy['innerlinks'].Links -ge 1 -and $gpOut -match '個連結，未展開') ".git 裡與工作目錄裡的 junction 不跟進（$($pBy['innerlinks'].Bytes)、連結 $($pBy['innerlinks'].Links)）"
+    if ($fileLinkOk) { Assert ($pBy['innerlinks'].GitBytes -lt 1MB) ".git 裡的檔案符號連結（packed-refs、FETCH_HEAD）不跟進（$($pBy['innerlinks'].GitBytes)）" }
+    # 靜態檢查：掃描腳本沒有執行 git、也沒有讀檔內容的指令
+    $gsCode = @(Get-Content -LiteralPath (Join-Path $scripts 'scan-git-projects.ps1') -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
+    $gsBad = @($gsCode | Where-Object { $_ -match '(?i)\bgit(\.exe)?\b\s*(@|-C|rev-parse|status|log|config|worktree)|Invoke-PccGit|Get-Command\s+git|Start-Process|Get-Content|ReadAll|OpenRead|OpenText|StreamReader|Import-Csv|ConvertFrom-Json|Select-String' })
+    Assert ($gsBad.Count -eq 0) "scan-git-projects.ps1 沒有執行 git 或讀檔內容的指令（$($gsBad -join ' | ')）"
+    Assert (-not (Get-Command Invoke-PccGit -ErrorAction SilentlyContinue) -and -not (Get-Command Get-PccGitNetworkRisk -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $scripts 'remove-worktree.ps1')) -and -not (Test-Path (Join-Path $scripts 'clean-project-artifacts.ps1'))) '執行 git 的函式與需要 git 判斷的刪除腳本都已移除'
+
+    # 掃描範圍：預設只找開發資料夾，下載、OneDrive 等排除
+    $fpr = Join-Path $work 'fake-profile'
+    foreach ($d in 'source', 'Code\inner', 'Downloads\GitHub', 'OneDrive\Documents\GitHub', 'Desktop', 'Videos') { New-Item -ItemType Directory -Path (Join-Path $fpr $d) -Force | Out-Null }
+    $fdr = Join-Path $work 'fake-drive'; foreach ($d in 'src', 'Downloads', 'Users') { New-Item -ItemType Directory -Path (Join-Path $fdr $d) -Force | Out-Null }
+    $dfr = Get-PccGitDefaultRoots -UserProfile $fpr -Documents (Join-Path $fpr 'OneDrive\Documents') -DriveRoots @($fdr) -Excluded @((Join-Path $fpr 'Downloads'), (Join-Path $fpr 'OneDrive'))
+    $workR = Get-PccResolved $work
+    $dfRoots = @($dfr.Roots | ForEach-Object { $_.Substring($workR.Length).TrimStart('\') })
+    Assert (($dfRoots -join '|') -eq 'fake-profile\source|fake-profile\Code|fake-drive\src' -and @($dfr.Skipped | Where-Object Reason -eq 'excluded').Count -eq 1) "預設範圍只含開發資料夾，下載與 OneDrive 裡的不掃（$($dfRoots -join ', ')；略過 $(@($dfr.Skipped).Count)）"
+    $scR = Join-Path $work 'scope-root'
+    foreach ($n in 'Downloads\dlrepo', 'Desktop\dkrepo', 'OneDrive\odrepo', 'OneDrive - Contoso\odcrepo') { New-FakeRepo (Split-Path $n -Leaf) -Root (Join-Path $scR (Split-Path $n -Parent)) | Out-Null }
+    New-FakeRepo 'okrepo' -Root (Join-Path $scR 'ok') | Out-Null
+    $scS = Join-Path $work 'gp-session-scope'
+    $scOut = Run 'scan-git-projects.ps1' @('-SessionDir', $scS, '-Roots', $scR)
+    $scS2 = Join-Path $work 'gp-session-unc'; Run 'scan-git-projects.ps1' @('-SessionDir', $scS2, '-Roots', '\\127.0.0.1\c$\pcc-test-nowhere') | Out-Null
+    $scS3 = Join-Path $work 'gp-session-missing'; Run 'scan-git-projects.ps1' @('-SessionDir', $scS3, '-Roots', (Join-Path $work 'no-such-root')) | Out-Null
+    $scJ = Read-PccJson (Join-Path $scS 'git-projects.json')
+    Assert ((@($scJ.projects | ForEach-Object Name) -join ',') -eq 'okrepo' -and @($scJ.scope.excludedNames) -contains 'Downloads') "-Roots 底下的 Downloads、Desktop、OneDrive、OneDrive - 公司名 也不進入（$(@($scJ.projects | ForEach-Object Path) -join ', ')）"
+    $skU = @((Read-PccJson (Join-Path $scS2 'git-projects.json')).scope.skippedRoots); $skM = @((Read-PccJson (Join-Path $scS3 'git-projects.json')).scope.skippedRoots)
+    Assert ($skU.Count -eq 1 -and $skU[0].Reason -eq 'not-local' -and $skM.Count -eq 1 -and $skM[0].Reason -eq 'missing' -and $scOut -match '掃描範圍') "-Roots 是 UNC 或不存在時略過並列出（$(@($skU + $skM | ForEach-Object { "$($_.Path)=$($_.Reason)" }) -join '; ')）"
+
+    # 掃描起點的本機路徑檢查
+    foreach ($v in @('\\127.0.0.1\c$\x', '//localhost/c$/x', '\??\UNC\127.0.0.1\c$\x', 'Z:x', 'C:\x::$DATA')) { Assert ([bool](Get-PccUnsafePathReason $v)) "掃描起點不接受 [$v]（$(Get-PccUnsafePathReason $v)）" }
+    Assert ($null -eq (Get-PccUnsafePathReason $gRoot)) '本機固定磁碟上的資料夾可以當掃描起點'
+    $jOut = Join-Path $work 'junction-to-unc'
+    try {
+        New-Item -ItemType Junction -Path $jOut -Target '\\127.0.0.1\c$\pcc-test-nowhere' -ErrorAction Stop | Out-Null
+        Assert ([bool](Get-PccUnsafePathReason (Join-Path $jOut 'x'))) "路徑上的 junction 指到 UNC 時不接受（$(Get-PccUnsafePathReason (Join-Path $jOut 'x'))）"
+    } catch { Write-Host "  （略過 junction 指到 UNC：$($_.Exception.Message)）" }
+    # subst：指到本機資料夾的磁碟代號可以接受；指到網路位置的要擋（建立不了時略過）
+    $freeL = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
+    if ($freeL) {
+        $sbDir = Join-Path $work 'subst-target'; New-Item -ItemType Directory -Path $sbDir | Out-Null
+        & subst.exe "$($freeL):" $sbDir 2>&1 | Out-Null
+        try {
+            if (Test-Path "$($freeL):\") { Assert ($null -eq (Get-PccUnsafePathReason "$($freeL):\x")) "subst 到本機資料夾的磁碟（$($freeL):）可以接受" }
+            else { Write-Host '  （略過：無法建立 subst 磁碟）' }
+        } finally { & subst.exe "$($freeL):" /D 2>&1 | Out-Null }
+        # 磁碟檢查的結果在同一次執行內會快取；換一個 subst 目標前先清掉
+        $script:PccDriveCheck = @{}
+        $freeL2 = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
+        $sbOut = & subst.exe "$($freeL2):" '\\127.0.0.1\c$' 2>&1 | Out-String
+        try {
+            if ([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -eq "$($freeL2):\" }) {
+                Assert ([bool](Get-PccUnsafePathReason "$($freeL2):\x")) "subst 到網路位置的磁碟（$($freeL2):）不接受（$(Get-PccUnsafePathReason "$($freeL2):\x")）"
+            } else { Write-Host "  （略過：subst 不接受網路路徑：$($sbOut.Trim())）" }
+        } finally { & subst.exe "$($freeL2):" /D 2>&1 | Out-Null; $script:PccDriveCheck = @{} }
+    } else { Write-Host '  （略過：沒有空的磁碟代號可以測 subst）' }
+
+    Write-Host '== scan-app-data：依通則找快取、舊版本與大型資料 =='
+    $fp = Join-Path $work 'fakeprofile'
+    $fL = Join-Path $fp 'AppData\Local'; $fR = Join-Path $fp 'AppData\Roaming'; $fT = Join-Path $work 'faketemp'
+    function New-FakeFile([string]$Path, [int]$Bytes = 1024, [int]$AgeDays = 0) {
+        New-Item -ItemType Directory -Path (Split-Path $Path -Parent) -Force | Out-Null
+        [IO.File]::WriteAllBytes($Path, (New-Object byte[] $Bytes))
+        if ($AgeDays) { (Get-Item -LiteralPath $Path).LastWriteTime = (Get-Date).AddDays(-$AgeDays) }
+    }
+    New-FakeFile (Join-Path $fL 'FakeChat\Code Cache\js\a.bin') 4096
+    New-FakeFile (Join-Path $fL 'FakeChat\User Data\notes.db') 100
+    New-FakeFile (Join-Path $fL 'Microsoft\Edge\Cache\b.bin') 4096
+    New-FakeFile (Join-Path $fR 'JetBrains\IntelliJIdea2024.1\options\a.xml') 2048 400
+    New-FakeFile (Join-Path $fR 'JetBrains\IntelliJIdea2026.3\options\a.xml') 2048
+    New-FakeFile (Join-Path $fL 'ms-playwright\chromium-1091\chrome.dll') 2048 400
+    New-FakeFile (Join-Path $fL 'ms-playwright\chromium-1140\chrome.dll') 2048
+    New-FakeFile (Join-Path $fL 'FakeTool\tool-1.2.0\recent.txt') 2048
+    New-FakeFile (Join-Path $fL 'FakeTool\tool-1.3.0\a.txt') 2048
+    New-FakeFile (Join-Path $fL 'FakeVer\1.9.0\a.txt') 2048 400
+    New-FakeFile (Join-Path $fL 'FakeVer\13.0.1\a.txt') 2048
+    New-FakeFile (Join-Path $fp '.cache\pip\http\c.bin') 2048
+    New-Item -ItemType Directory -Path $fT -Force | Out-Null
+    $saved = @{}; foreach ($k in 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP') { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+    try {
+        $env:USERPROFILE = $fp; $env:LOCALAPPDATA = $fL; $env:APPDATA = $fR; $env:TEMP = $fT; $env:TMP = $fT
+        $adSession = Join-Path $work 'ad-session'
+        $adOut = Run 'scan-app-data.ps1' @('-SessionDir', $adSession, '-MinCacheMB', '0', '-MinOldVersionMB', '0')
+    } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+    $ad = Read-PccJson (Join-Path $adSession 'app-data.json')
+    Assert ($null -ne $ad) "產生 app-data.json（輸出：$($adOut.Trim() -replace '\s+', ' ')）"
+    $cacheLeaves = @($ad.caches | ForEach-Object { $_.Display })
+    $cc = @($ad.caches | Where-Object { $_.Display -like '*FakeChat\Code Cache' })
+    Assert ($cc.Count -eq 1 -and $cc[0].Risk -eq 'A' -and $cc[0].App -eq 'FakeChat') "瀏覽器核心快取名稱列為 A 類並找出所屬程式（$($cacheLeaves -join ' | ')）"
+    Assert (@($ad.caches | Where-Object { $_.Display -like '*User Data*' -or $_.Display -like '*\Microsoft\*' }).Count -eq 0) '不列出使用者資料與 Microsoft 資料夾'
+    Assert (@($ad.caches | Where-Object { $_.Rule -eq 'dot-cache' -and $_.App -eq 'pip' }).Count -eq 1) '.cache 底下的工具快取列為 B 類'
+    $ovNames = @($ad.oldVersions | ForEach-Object { Split-Path $_.Path -Leaf })
+    Assert ($ovNames -contains 'IntelliJIdea2024.1' -and $ovNames -contains 'chromium-1091') "很久沒動的舊版本被列出（$($ovNames -join ', ')）"
+    Assert ($ovNames -notcontains 'IntelliJIdea2026.3' -and $ovNames -notcontains 'chromium-1140' -and $ovNames -notcontains 'tool-1.2.0') '最新版本與最近還有變動的舊版本不列'
+    $fv = @($ad.oldVersions | Where-Object { $_.Path -like '*\FakeVer\*' })
+    Assert ($fv.Count -eq 1 -and (Split-Path $fv[0].Path -Leaf) -eq '1.9.0' -and $fv[0].NewestVersion -eq '13.0.1') "建議 4：純數字版本號依數值比較（13.0.1 比 1.9.0 新）（$(@($fv | ForEach-Object { "$($_.Version)->$($_.NewestVersion)" }) -join ', ')）"
+    Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'chromium-1091' -and $_.Hint -match 'playwright' }).Count -eq 1) '已知程式附上官方清理方式（Playwright）'
+    Assert (@($ad.oldVersions | Where-Object { (Split-Path $_.Path -Leaf) -eq 'IntelliJIdea2024.1' -and $_.Hint -match 'Leftover' }).Count -eq 1) '已知程式附上官方清理方式（JetBrains）'
+    Assert (@($ad.caches + $ad.oldVersions + $ad.largeData | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '通則找到的項目只有 A、B 類'
 
     Write-Host '== 查快取位置的外部指令不會在專案資料夾觸發下載 =='
     # 只取出腳本裡的兩個查詢函式來測，不執行整支腳本
@@ -442,9 +619,10 @@ try {
     # 同一個任務裡另有 bare repo（HEAD + objects + refs）、worktree（.git 是檔案）、.git 是 junction 的專案，以及 10 MB 的小稀疏檔
     $taskA = Join-Path $codex '2026-01-01\task-a'
     New-Item -ItemType Directory -Path (Join-Path $taskA 'mirror.git\objects'), (Join-Path $taskA 'mirror.git\refs'), (Join-Path $taskA 'wt'), (Join-Path $taskA 'linked') | Out-Null
-    'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'mirror.git\HEAD'); "[core]`n	bare = true" | Set-Content (Join-Path $taskA 'mirror.git\config')
-    # 給其他位置用的 git 資料夾（config 沒有 bare = true，例如 Claude Code 的內部快照）不算使用者的專案
-    New-Item -ItemType Directory -Path (Join-Path $taskA 'snap\objects'), (Join-Path $taskA 'snap\refs') | Out-Null; 'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'snap\HEAD'); "[core]`n	bare = false" | Set-Content (Join-Path $taskA 'snap\config')
+    # 只看名稱判斷，不讀 .git 裡的檔案內容：config 寫什麼都不影響（mirror.git 的 config 故意寫 bare = false）
+    'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'mirror.git\HEAD'); "[core]`n	bare = false" | Set-Content (Join-Path $taskA 'mirror.git\config')
+    # 有 index 檔的是有工作目錄的 git 資料夾（例如 Claude Code 的內部快照），不算 bare 專案（config 故意寫 bare = true）
+    New-Item -ItemType Directory -Path (Join-Path $taskA 'snap\objects'), (Join-Path $taskA 'snap\refs') | Out-Null; 'ref: refs/heads/main' | Set-Content (Join-Path $taskA 'snap\HEAD'); "[core]`n	bare = true" | Set-Content (Join-Path $taskA 'snap\config'); 'x' | Set-Content (Join-Path $taskA 'snap\index')
     "gitdir: $cRepo\.git\worktrees\wt" | Set-Content (Join-Path $taskA 'wt\.git')
     New-Item -ItemType Junction -Path (Join-Path $taskA 'linked\.git') -Target (Join-Path $cRepo '.git') | Out-Null
     $smallSparse = Join-Path $taskA 'work\small.bin'; $fs = [IO.File]::Create($smallSparse); $fs.Close(); & fsutil sparse setflag $smallSparse | Out-Null; $fs = [IO.File]::OpenWrite($smallSparse); $fs.SetLength(10MB); $fs.Close()
@@ -462,6 +640,8 @@ try {
     'ref: refs/heads/main' | Set-Content (Join-Path $fakeRepo '.git\HEAD'); '{}' | Set-Content (Join-Path $fakeRepo 'package.json'); 'x' | Set-Content (Join-Path $fakeRepo 'node_modules\z.js')
     "gitdir: $fakeRepo\.git\worktrees\wt-open" | Set-Content (Join-Path $wtOpen '.git')
     '[package]' | Set-Content (Join-Path $wtOpen 'Cargo.toml'); [IO.File]::WriteAllBytes((Join-Path $wtOpen 'target\t.bin'), (New-Object byte[] (1MB)))
+    # scan-git-projects.ps1 不認得的產物（dist）留在這裡列出
+    New-Item -ItemType Directory -Path (Join-Path $fakeRepo 'dist') | Out-Null; 'x' | Set-Content (Join-Path $fakeRepo 'dist\app.js')
     # 一個工作目錄在 Rust 專案裡的程序（測試自己啟動、結束後關閉），用來測「使用中」
     $holder = Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 120' -WorkingDirectory $rs -WindowStyle Hidden -PassThru
     Start-Sleep -Milliseconds 800
@@ -469,7 +649,7 @@ try {
     $before = & $snap
     $devSession = Join-Path $work 'dev-session'
     try {
-        $devOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-RecentHours', '24', '-ClaudeTempDir', $ctemp, '-ClaudeProjectsDir', (Split-Path $cproj), '-CodexDirs', $codex, '-SkipAppCaches')
+        $devOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-RecentHours', '24', '-ClaudeTempDir', $ctemp, '-ClaudeProjectsDir', (Split-Path $cproj), '-CodexDirs', $codex, '-SkipAppCaches', '-GitProjectRoots', (Join-Path $dev 'code'))
         $devCode = $LASTEXITCODE
     } finally { try { Stop-Process -Id $holder.Id -ErrorAction SilentlyContinue } catch { }; & icacls $locked /remove:d "*$mySid" | Out-Null }
     $after = & $snap
@@ -499,17 +679,15 @@ try {
     $cim = & $get $cimg
     Assert ($ct2 -and $ct2.Kind -eq 'codex-task' -and $cim -and $cim.Extra.nominalBytes -eq 300MB) 'Codex 任務與裡面的映像都列出'
     Assert (@($da.items | Where-Object { -not $_.Method -or -not @($_.CheckBefore).Count -or $_.Risk -notin 'A', 'B', 'C' }).Count -eq 0) '每一項都有建議做法、刪除前確認事項與風險等級'
-    if ($da.gitProjectsScriptFound) {
-        Assert (-not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 2) "有 scan-git-projects.ps1 時，git 專案與 worktree 裡的產物預設不列出，只計數（$($da.inGitRepoSkipped) 個）"
-    } else {
-        Assert ($da.includeGitRepos -and (& $get (Join-Path $fakeRepo 'node_modules')) -and (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 0) '沒有 scan-git-projects.ps1 時，git 專案與 worktree 裡的產物也列出'
-    }
+    # scan-git-projects.ps1 的範圍（這裡用 -GitProjectRoots 指定成測試資料夾）裡的 git 專案：它認得的產物只計數，不重複列出
+    Assert ($da.gitProjectsScriptFound -and -not $da.includeGitRepos -and -not (& $get (Join-Path $fakeRepo 'node_modules')) -and -not (& $get (Join-Path $wtOpen 'target')) -and [int64]$da.inGitRepoSkipped -eq 2) "scan-git-projects.ps1 範圍裡的 git 專案與 worktree 的產物只計數（$($da.inGitRepoSkipped) 個）"
+    Assert ((& $get (Join-Path $fakeRepo 'dist')).Kind -eq 'build-output') 'scan-git-projects.ps1 不認得的產物（dist）仍在這裡列出'
     Assert (-not (& $get (Join-Path $nodeHome 'node_modules')) -and -not (& $get (Join-Path $electronApp 'node_modules'))) '旁邊沒有 package.json、或在 resources\app 裡的 node_modules 不列出'
     # AI 工作區的大小用實際佔用：裡面的稀疏映像不能用名目大小算
     Assert ($cs -and [int64]$cs.Bytes -lt 50MB -and [int64]$cs.Extra.sparseSavedBytes -ge 200MB) "Claude session 大小是實際佔用，不含稀疏映像的名目大小（$($cs.Bytes)）"
     Assert ($ct2 -and [int64]$ct2.Bytes -lt 50MB -and [int64]$ct2.Extra.sparseSavedBytes -ge 305MB) "Codex 任務大小是實際佔用，不含稀疏映像的名目大小（$($ct2.Bytes)）"
     $cg = $ct2.Extra.containsGitRepos
-    Assert ($ct2 -and [int]$cg.count -eq 4 -and @($cg.paths) -contains 'repo' -and [int]$cg.bareCount -eq 1 -and [int]$cg.worktreeCount -eq 1 -and [int]$cg.linkCount -eq 1) "Codex 任務裡的 git 專案記在 Extra.containsGitRepos：一般、bare、worktree、.git 是 junction 各 1 個，node_modules 裡套件自帶的 .git、沒有 bare = true 的 git 資料夾不算（$(@($cg.repos | ForEach-Object { "$($_.kind):$($_.path)" }) -join ', ')）"
+    Assert ($ct2 -and [int]$cg.count -eq 4 -and @($cg.paths) -contains 'repo' -and [int]$cg.bareCount -eq 1 -and [int]$cg.worktreeCount -eq 1 -and [int]$cg.linkCount -eq 1) "Codex 任務裡的 git 專案記在 Extra.containsGitRepos：一般、bare、worktree、.git 是 junction 各 1 個，node_modules 裡套件自帶的 .git、有 index 檔的 git 資料夾不算（只看名稱，不讀 config）（$(@($cg.repos | ForEach-Object { "$($_.kind):$($_.path)" }) -join ', ')）"
     Assert ($ct2 -and (@($ct2.CheckBefore) -join ' ') -match 'git worktree remove') 'worktree 的提醒是先用 git worktree remove'
     $tb = & $get $taskB
     Assert ($tb -and [int]$tb.Extra.unreadableDirs -ge 1 -and (@($tb.CheckBefore) -join ' ') -match '讀不到') "工作區有讀不到的資料夾時記在 Extra.unreadableDirs 並加警示（$($tb.Extra.unreadableDirs)）"
@@ -537,17 +715,11 @@ try {
         $bOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', (Join-Path $work "dev-session-budget-$bl"), '-Roots', $budgetRoot, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', $budgetCodex, '-SkipAppCaches', '-Lang', $bl)
         Assert ($bOut.Length -le 5000 -and $bOut -match 'dev-artifacts\.json' -and $bOut -match '(未顯示|not shown)') "長路徑很多時文字輸出仍在預算內（$bl：$($bOut.Length) 字）"
     }
-    # 旁邊有 scan-git-projects.ps1 時（複製到測試資料夾模擬），git 專案裡的產物交給它，只計數
-    $altScripts = Join-Path $work 'alt-scripts'; New-Item -ItemType Directory -Path $altScripts | Out-Null
-    Copy-Item -LiteralPath (Join-Path $scripts 'scan-dev-artifacts.ps1'), (Join-Path $scripts 'common.ps1') -Destination $altScripts
-    if (-not (Test-Path (Join-Path $altScripts 'scan-git-projects.ps1'))) { '# test stub' | Set-Content (Join-Path $altScripts 'scan-git-projects.ps1') }
-    $devAltSession = Join-Path $work 'dev-session-alt'
-    $ErrorActionPreference = 'Continue'
-    & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $altScripts 'scan-dev-artifacts.ps1') -SessionDir $devAltSession -Roots (Join-Path $dev 'code') -MinImageMB 100 -MinItemMB 0 -ClaudeTempDir (Join-Path $dev 'none') -CodexDirs (Join-Path $dev 'none') -SkipAppCaches 2>&1 | Out-Null
-    $ErrorActionPreference = 'Stop'
-    $daAlt = Read-PccJson (Join-Path $devAltSession 'dev-artifacts.json')
-    Assert ($daAlt -and $daAlt.gitProjectsScriptFound -and -not $daAlt.includeGitRepos -and [int64]$daAlt.inGitRepoSkipped -eq 2 -and -not @($daAlt.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') }).Count) "有 scan-git-projects.ps1 時 git 專案裡的產物只計數（$($daAlt.inGitRepoSkipped) 個）"
-
+    # 不在 scan-git-projects.ps1 範圍裡的 git 專案（預設範圍不含暫存資料夾）：裡面的產物照常列出，不會兩邊都漏掉
+    $devOutSession = Join-Path $work 'dev-session-outscope'
+    Run 'scan-dev-artifacts.ps1' @('-SessionDir', $devOutSession, '-Roots', (Join-Path $dev 'code'), '-MinImageMB', '100', '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', (Join-Path $dev 'none'), '-SkipAppCaches') | Out-Null
+    $daOut = Read-PccJson (Join-Path $devOutSession 'dev-artifacts.json')
+    Assert ($daOut -and -not $daOut.includeGitRepos -and [int64]$daOut.inGitRepoSkipped -eq 0 -and @($daOut.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') }).Count -eq 1) "scan-git-projects.ps1 範圍外的 git 專案裡的產物照常列出（略過 $($daOut.inGitRepoSkipped) 個）"
     Write-Host '== health-check：效能設定 =='
     $hcSession = Join-Path $work 'hc-session'
     Run 'health-check.ps1' @('-SessionDir', $hcSession, '-CpuSamples', '1', '-EventDays', '1') | Out-Null
@@ -661,6 +833,14 @@ try {
     Save-PccJson ([ordered]@{ largeFiles = @([ordered]@{ Path = 'C:\pagefile.sys'; Bytes = 8GB; LastWrite = '2026-01-01'; SystemFile = $true }); rootFolders = @([ordered]@{ Parent = 'C:\'; Path = 'C:\Program Files'; LooseFiles = $false; Bytes = 20GB; Files = 10 }); rootTotals = @([ordered]@{ Root = 'C:\'; Bytes = 100GB; UnreadableDirs = 3; Seconds = 12.5 }) }) (Join-Path $repSession 'large-items.json')
     Save-PccJson ([ordered]@{ uptimeHours = 1; findings = @(); performanceSettings = @([ordered]@{ Id = 'storage-sense'; Name = '儲存空間感知'; Value = '未開啟'; Status = 'notice'; Advice = '在設定開啟' }) }) (Join-Path $repSession 'health.json')
     Copy-Item -LiteralPath (Join-Path $devSession 'dev-artifacts.json') -Destination $repSession
+    Save-PccJson ([ordered]@{ unusedDays = 90
+        caches = @([ordered]@{ Display = 'AppData\Local\FakeChat\Code Cache <i>'; Risk = 'A'; Bytes = 300MB; Method = '關閉程式後清除'; Hint = ''; RunningApps = @('FakeChat') })
+        oldVersions = @([ordered]@{ Display = 'AppData\Local\ms-playwright\chromium-1091'; Risk = 'B'; Bytes = 400MB; Method = '有較新的版本'; Hint = 'npx playwright uninstall'; RunningApps = @() })
+        largeData = @([ordered]@{ Display = '~\.ollama'; Risk = 'B'; Bytes = 20GB; UnusedShare = 0.5; ContainsListed = $false; Hint = 'ollama rm'; RunningApps = @() }) }) (Join-Path $repSession 'app-data.json')
+    Save-PccJson ([ordered]@{ gitRun = $false; scope = [ordered]@{ default = $true; roots = @('D:\src') }; summary = [ordered]@{ projects = 2; bytes = 3GB; artifactBytes = 500MB }
+        projects = @(
+            [ordered]@{ Name = 'proj'; Path = 'D:\src\proj'; GitKind = 'dir'; GitKindText = '.git 是資料夾（一般專案）'; Bytes = 2GB; LastWrite = (Get-Date '2026-01-02 03:04:05').ToString('yyyy-MM-ddTHH:mm:ssK'); Links = 2; Artifacts = @([ordered]@{ Path = 'D:\src\proj\node_modules'; Kind = 'Node.js'; Bytes = 500MB; Rebuild = 'npm install / pnpm install / yarn' }) },
+            [ordered]@{ Name = 'proj-feat'; Path = 'D:\src\proj-feat'; GitKind = 'file'; GitKindText = '.git 是檔案（另外建立的 worktree 或子模組；內容沒有讀）'; Bytes = 1GB; LastWrite = ''; Links = 0; Artifacts = @() }) }) (Join-Path $repSession 'git-projects.json')
     Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
     $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
@@ -670,9 +850,13 @@ try {
     Assert ($rh -match '效能設定' -and $rh -match '在設定開啟') '報告列出效能設定與建議'
     Assert ($rh -match '開發產物與 AI 工具工作區' -and $rh -match 'rs-proj' -and $rh -match 'dev-artifacts\.json') '報告列出開發產物與 AI 工作區'
     Assert ($rh -match 'Data Deduplication') '報告註明 Data Dedup 磁碟區的大小會高估'
+    Assert ($rh -match '依通則找到的項目' -and $rh -match 'Code Cache &lt;i&gt;' -and $rh -match 'playwright uninstall' -and $rh -match '使用中：FakeChat') '報告列出依通則找到的項目（有跳脫）、官方做法與使用中的程式'
+    Assert ($rh -match '掃描範圍（預設的開發資料夾' -and $rh -match '<code>D:\\src</code>') '報告列出 git 掃描的範圍'
+    Assert ($rh -match 'Git 專案（只列資訊）' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '本工具不對 repo 執行 git，是否已推送請自行確認' -and $rh -match 'proj\\node_modules' -and $rh -match 'npm install' -and $rh -match '2026-01-02' -and $rh -match '2 個連結，未展開' -and $rh -notmatch '可移除') '報告列出 git 專案、大小、產物與最後修改時間，並註明不執行 git'
     Run 'build-report.ps1' @('-SessionDir', $repSession, '-Lang', 'en') | Out-Null
     $rhEn = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rhEn -match 'System items' -and $rhEn -match 'Installed programs' -and $rhEn -match 'Performance settings') '英文報告也有新章節'
+    Assert ($rhEn -match 'Items found by general rules' -and $rhEn -match 'Git repositories \(information only\)' -and $rhEn -match 'does not run git') '英文報告也有通則與 git 章節'
 
     Write-Host '== HTML 報告 =='
     $out = Join-Path $session 'report.html'

@@ -88,6 +88,9 @@ pub(crate) fn build_args(p: &Parsed, stdin: &mut dyn Read) -> Result<Value, Stri
             Some(s)
         }
         (Some(j), _) => Some(j.clone()),
+        // 開啟前先確認：相對路徑以目前資料夾補成完整路徑後，必須在本機磁碟區上、存在、路徑上沒有連結
+        // （UNC、\\?\、網路磁碟機、經由連結的路徑可能經 SMB 連到外部主機，一律不開啟）
+        (None, Some(f)) if !json_file_ok(f) => return Err(format!("--json-file must be an existing file on a local drive, not UNC, \\\\?\\ forms, a network drive or a path through a link: {}", f.display())),
         (None, Some(f)) => Some(std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?),
         (None, None) => None,
     };
@@ -106,8 +109,45 @@ pub(crate) fn build_args(p: &Parsed, stdin: &mut dyn Read) -> Result<Value, Stri
     Ok(Value::Object(obj))
 }
 
+/// UNC（\\主機、//主機）、\\?\、\\.\、\??\ 開頭的路徑。只看字串
+fn is_unc_like(s: &str) -> bool {
+    let t = s.trim_start().replace('/', "\\");
+    t.starts_with("\\\\") || t.starts_with("\\??\\")
+}
+
+/// --json-file：UNC 類的形式直接拒絕；其他以目前資料夾補成完整路徑後交給 tools::local_path_exists
+/// （本機磁碟區、逐段不跟進連結）。目前資料夾本身是 UNC 時，相對路徑也會被拒
+fn json_file_ok(f: &Path) -> bool {
+    let s = f.to_string_lossy();
+    if is_unc_like(&s) {
+        return false;
+    }
+    let full = if tools::is_drive_abs(&s) {
+        s.replace('/', "\\")
+    } else if s.starts_with(['\\', '/']) || s.get(1..2) == Some(":") {
+        return false; // \x（目前磁碟的根目錄）與 C:x（磁碟代號後接相對路徑）不接受，避免依賴各磁碟的目前資料夾
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => d.join(s.replace('/', "\\").as_str()).to_string_lossy().into_owned(),
+            Err(_) => return false,
+        }
+    };
+    tools::local_path_exists(&full)
+}
+
 /// --session：只接受工作階段根資料夾底下、已有 baseline.json 的資料夾；latest 代表最新的一個
 pub(crate) fn resolve_session(spec: &str, root: &Path) -> Result<PathBuf, String> {
+    // 指定路徑時，先只用字串確認是磁碟路徑、在工作階段根資料夾底下，才開啟（UNC 等外部路徑不會被存取）
+    if !spec.eq_ignore_ascii_case("latest") {
+        let croot0 = tools::canonical(root);
+        let mut dirs: Vec<&Path> = vec![root];
+        if let Some(c) = &croot0 {
+            dirs.push(c);
+        }
+        if !tools::is_drive_abs(spec) || !tools::string_inside_any(spec, &dirs, false) {
+            return Err(format!("not a session folder inside {}: {spec}", root.display()));
+        }
+    }
     let croot = tools::canonical(root).ok_or_else(|| format!("sessions folder not found: {}", root.display()))?;
     let dir = if spec.eq_ignore_ascii_case("latest") {
         let mut found: Vec<PathBuf> = std::fs::read_dir(&croot)
@@ -289,6 +329,43 @@ mod tests {
         assert!(resolve_session(&outside.to_string_lossy(), &root).is_err());
         assert!(resolve_session(&root.join("20250103-000000").to_string_lossy(), &root).is_err());
         assert!(resolve_session(&root.join(r"20250102-000000\..\..\elsewhere").to_string_lossy(), &root).is_err());
+        // UNC 與 \\?\ 形式在開啟前就拒絕（不會等網路逾時）
+        for spec in [r"\\127.0.0.1\nosuchshare\20250101-000000", r"\\?\UNC\127.0.0.1\nosuchshare\x", r"\\.\C:\x", "//127.0.0.1/nosuchshare/x"] {
+            let t = std::time::Instant::now();
+            assert!(resolve_session(spec, &root).is_err(), "{spec}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{spec}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod precheck_tests {
+    use super::*;
+
+    #[test]
+    fn json_file_rejects_unc_like_paths_before_opening() {
+        for f in [r"\\127.0.0.1\nosuchshare\args.json", r"\\?\UNC\127.0.0.1\s\a.json", r"\\.\C:\a.json", r"\??\C:\a.json", "//127.0.0.1/s/a.json"] {
+            let p = Parsed { command: "scan_overview".into(), json_file: Some(PathBuf::from(f)), ..Default::default() };
+            let t = std::time::Instant::now();
+            let e = build_args(&p, &mut std::io::empty()).unwrap_err();
+            assert!(e.contains("local drive"), "{f}: {e}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{f}");
+        }
+        assert!(!is_unc_like(r"C:\x\args.json") && !is_unc_like("args.json") && !is_unc_like(r"sub\args.json"));
+        // 本機磁碟上存在的檔案可以讀；不存在的、經由 junction 的、\x 與 C:x 形式都拒絕
+        let base = std::env::temp_dir().join(format!("pcc-jsonfile-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let f = base.join("args.json");
+        std::fs::write(&f, r#"{"a":1}"#).unwrap();
+        let link = base.join("link");
+        let st = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&base).output().unwrap();
+        assert!(st.status.success(), "mklink /J failed");
+        assert!(json_file_ok(&f), "{}", f.display());
+        assert!(!json_file_ok(&base.join("missing.json")));
+        assert!(!json_file_ok(&link.join("args.json")), "經由 junction");
+        assert!(!json_file_ok(Path::new(r"\args.json")) && !json_file_ok(Path::new("C:args.json")));
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

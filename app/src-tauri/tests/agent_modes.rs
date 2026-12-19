@@ -273,7 +273,8 @@ fn unsafe_roots_are_rejected_before_anything_runs() {
     m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
     let mut id = 2;
     for tool in ["scan_git_projects", "scan_dev_artifacts", "scan_large_items"] {
-        for root in [r"\\127.0.0.1\nosuchshare\ABCDEF~1", "//127.0.0.1/nosuchshare/ABCDEF~1", r"\\?\UNC\127.0.0.1\nosuchshare\x", r"C:\PROGRA~1"] {
+        // 含 <user> 的值會先被換回真實使用者名稱（Redactor::restore），那一步也不能探測 UNC
+        for root in [r"\\127.0.0.1\nosuchshare\ABCDEF~1", "//127.0.0.1/nosuchshare/ABCDEF~1", r"\\?\UNC\127.0.0.1\nosuchshare\x", r"C:\PROGRA~1", r"\\127.0.0.1\nosuchshare\<user>", r"\\localhost\nosuchshare\<USER>\x"] {
             let t = Instant::now();
             let r = m.request(id, "tools/call", json!({ "name": tool, "arguments": { "roots": [root] } }));
             id += 1;
@@ -282,7 +283,38 @@ fn unsafe_roots_are_rejected_before_anything_runs() {
             assert!(t.elapsed() < Duration::from_secs(2), "{tool} {root}: {:?}", t.elapsed());
         }
     }
+    // 其他路徑參數（整理計畫、紀錄、隔離資料夾、整理根目錄、清理路徑）：不需要 apply 也不能在檢查前開啟 UNC
+    for (tool, key) in [("organize_apply", "plan"), ("organize_apply", "quarantineDir"), ("organize_undo", "log"), ("organize_plan", "root"), ("clear_folder", "path"), ("clean_old_files", "path")] {
+        for bad in [r"\\127.0.0.1\nosuchshare\organize-log-x.csv", r"\\?\UNC\127.0.0.1\x\organize-plan-x.csv", r"\\.\C:\x", r"\\127.0.0.1\nosuchshare\<user>\organize-log-x.csv", r"\\localhost\nosuchshare\<USER>\organize-plan-x.csv"] {
+            let t = Instant::now();
+            let r = m.request(id, "tools/call", json!({ "name": tool, "arguments": { key: bad } }));
+            id += 1;
+            assert_eq!(r["result"]["isError"], true, "{tool}.{key} {bad}: {r}");
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{tool}.{key} {bad}: {r}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{tool}.{key} {bad}: {:?}", t.elapsed());
+        }
+    }
     m.close();
     // 沒有建立任何工作階段（代表沒有執行 PowerShell）
     assert!(!sessions.exists(), "sessions folder was created");
+}
+
+#[test]
+fn session_root_with_tilde_is_not_rejected_as_short_name() {
+    // 使用者名稱含 ~ 時，工作階段根資料夾本身就含 ~；這段前綴裡的 ~ 不能讓 plan／log 被拒
+    let base = std::env::temp_dir().join(format!("pcc-agent-tilde-{}", std::process::id()));
+    let sessions = base.join("JOHN~1").join("PCCleanup");
+    let mut m = Mcp::start_in(&sessions);
+    m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let log = sessions.join("20250101-000000").join("organize-log-1.csv");
+    let r = m.request(2, "tools/call", json!({ "name": "organize_undo", "arguments": { "log": log.to_string_lossy() } }));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(!text.contains("Path argument rejected") && text.contains("not found"), "{text}");
+    // 前綴以外的 ~ 仍然拒絕
+    let bad = sessions.join("PROGRA~1").join("organize-log-1.csv");
+    let r = m.request(3, "tools/call", json!({ "name": "organize_undo", "arguments": { "log": bad.to_string_lossy() } }));
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{r}");
+    m.close();
+    assert!(!base.exists(), "nothing should be created");
 }

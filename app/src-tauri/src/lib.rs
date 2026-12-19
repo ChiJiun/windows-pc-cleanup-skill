@@ -120,7 +120,14 @@ async fn chat(state: St<'_>, messages: Vec<llm::ChatMessage>) -> Result<llm::Cha
 /// 只允許開啟工作階段根資料夾底下的檔案或資料夾
 #[tauri::command]
 async fn open_session_path(path: String) -> Result<(), String> {
-    let root = tools::canonical(&tools::sessions_root()).ok_or("sessions folder not found")?;
+    let sroot = tools::sessions_root();
+    let root = tools::canonical(&sroot).ok_or("sessions folder not found")?;
+    // 開啟前先只用字串確認在工作階段根資料夾底下（UNC 或外部路徑不會被存取）
+    let dirs = [sroot.as_path(), root.as_path()];
+    let same_as_root = dirs.iter().any(|d| path.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(d.to_string_lossy().trim_end_matches('\\')));
+    if !tools::is_drive_abs(&path) || !(same_as_root || tools::string_inside_any(&path, &dirs, false)) {
+        return Err("only files inside the sessions folder can be opened".into());
+    }
     let p = tools::canonical(Path::new(&path)).ok_or("path not found")?;
     let (pl, rl) = (p.to_string_lossy().to_lowercase(), root.to_string_lossy().to_lowercase());
     if !(pl == rl || pl.starts_with(&format!("{rl}\\"))) {

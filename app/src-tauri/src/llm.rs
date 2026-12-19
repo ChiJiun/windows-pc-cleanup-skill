@@ -248,6 +248,8 @@ impl Redactor {
     /// 把工具參數中的 <user>／<computer>（不分大小寫）換回真實名稱。
     /// Windows 檔名不能含 < 與 >，所以真實路徑裡不會出現這兩個代稱，沒開遮蔽時換也不會誤傷。
     /// 使用者名稱可能有兩個（登入名稱與使用者資料夾名稱不同），依序試，優先回傳實際存在的路徑。
+    /// 是否存在只對本機磁碟區上、路徑中沒有連結的候選查（tools::local_path_exists）：這時路徑參數還沒經過檢查，
+    /// UNC、網路磁碟機或經由連結的路徑如果在這裡開啟，可能經 SMB 連到外部主機。
     pub fn restore(&self, s: &str) -> String {
         let user_mark = Regex::new("(?i)<user>").expect("valid regex");
         let computer_mark = Regex::new("(?i)<computer>").expect("valid regex");
@@ -259,7 +261,10 @@ impl Redactor {
             return base;
         }
         let candidates: Vec<String> = self.users.iter().map(|u| user_mark.replace_all(&base, regex::NoExpand(u)).into_owned()).collect();
-        candidates.iter().find(|c| std::path::Path::new(c.as_str()).exists()).or(candidates.first()).cloned().unwrap_or(base)
+        if candidates.len() < 2 {
+            return candidates.into_iter().next().unwrap_or(base);
+        }
+        candidates.iter().find(|c| crate::tools::local_path_exists(c)).or(candidates.first()).cloned().unwrap_or(base)
     }
 }
 
@@ -542,6 +547,12 @@ mod tests {
         std::fs::remove_dir(&tmp).unwrap();
         assert_eq!(got, format!(r"{}\bob", tmp.display()));
         assert_eq!(r.restore(r"Z:\nope\<user>"), r"Z:\nope\alice");
+        // UNC、\\?\ 與不存在的磁碟代號不會被探測：立即回傳第一個候選，不會等網路逾時
+        for s in [r"\\127.0.0.1\nosuchshare\<user>\x", r"\\localhost\nosuchshare\<USER>", r"\\?\UNC\127.0.0.1\s\<user>", "//127.0.0.1/s/<user>"] {
+            let t = std::time::Instant::now();
+            assert_eq!(r.restore(s), s.replacen("<user>", "alice", 1).replacen("<USER>", "alice", 1), "{s}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{s}: {:?}", t.elapsed());
+        }
     }
 
     #[test]

@@ -10,8 +10,8 @@
 
 | 階段 | 內容 |
 |---|---|
-| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（涵蓋所有瀏覽器設定檔、通訊軟體與開發工具；npm／pip／uv／pnpm／go 用官方指令查實際位置；會辨識 junction 實際所在磁碟、程式是否使用中）、所有固定磁碟（含 C 槽）的大型檔案與資料夾大小、系統層項目（Windows.old、休眠檔／分頁檔、還原點、WinSxS、當機傾印等，需要管理員的值標成「需要管理員才能查看」而不會失敗）、已安裝程式與最後使用線索、開機啟動項與排程；用通則找快取、程式舊版本與大型資料（不需要逐一記住每個程式）；git 專案與 worktree（不 fetch、不使用網路協定，依上次 fetch 的遠端追蹤分支；預設只掃常見的開發資料夾，不掃下載、桌面、OneDrive、暫存、AppData；設定指到網路路徑或無法確認的專案會跳過）判斷有沒有未推送、未合併或只在本機的內容，給出保留／可移除的判斷與可清的專案產物 |
-| 分級建議 | A 類低風險快取、B 類要你判斷（虛擬機、模擬器、遊戲、舊環境、程式舊版本、已全部推送的 git 資料夾、專案產物）、C 類需系統管理員或只能你自己做 |
+| 掃描（唯讀） | 磁碟與記憶體概況、暫存／快取（涵蓋所有瀏覽器設定檔、通訊軟體與開發工具；npm／pip／uv／pnpm／go 用官方指令查實際位置；會辨識 junction 實際所在磁碟、程式是否使用中）、所有固定磁碟（含 C 槽）的大型檔案與資料夾大小、系統層項目（Windows.old、休眠檔／分頁檔、還原點、WinSxS、當機傾印等，需要管理員的值標成「需要管理員才能查看」而不會失敗）、已安裝程式與最後使用線索、開機啟動項與排程；用通則找快取、程式舊版本與大型資料（不需要逐一記住每個程式）；git 專案的大小、可重建的專案產物與最後修改時間（只看檔案系統，完全不執行 git、不讀 `.git` 裡的內容，是否已推送由你自己用 git 確認；預設只掃常見的開發資料夾，不掃下載、桌面、OneDrive、暫存、AppData） |
+| 分級建議 | A 類低風險快取、B 類要你判斷（虛擬機、模擬器、遊戲、舊環境、程式舊版本、自己用 git 確認過的 git 專案與專案產物）、C 類需系統管理員或只能你自己做 |
 | 清理 | 試跑 → 確認 → 執行；能進資源回收筒就不永久刪除；用官方指令與官方解除安裝程式 |
 | 檔案整理 | 依類型＋主題產生預覽、敏感檔集中並提醒、重複檔以 SHA256 判斷；附還原腳本 |
 | 健康檢查 | CPU 拆解到程式層級、記憶體、SSD 健康、系統磁碟剩餘空間過低、效能設定（電源計畫、儲存空間感知、非微軟服務、TRIM、磁碟最佳化排程、背景應用程式；只給建議，不修改設定）、電池健康度、裝置、Defender、非預期關機、藍色畫面、Windows Update 錯誤碼解讀、重複啟動的殘留程序；可搭配 computer use 檢視工作管理員 |
@@ -62,12 +62,12 @@ powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDi
 powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # 不 fetch；需要最新狀態請先自己 git fetch
+powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # 只看檔案系統，不執行 git
 powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
 powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
 ```
 
-會改動檔案的腳本（`clean-old-files.ps1`、`clear-folder.ps1`、`clean-project-artifacts.ps1`、`remove-worktree.ps1`、`organize-apply.ps1`、`organize-undo.ps1`）**不加 `-Apply` 只會試跑**。沒有任何腳本會刪除整個 git 專案。
+會改動檔案的腳本（`clean-old-files.ps1`、`clear-folder.ps1`、`organize-apply.ps1`、`organize-undo.ps1`）**不加 `-Apply` 只會試跑**。沒有任何腳本會刪除整個 git 專案。
 
 ## 語言
 

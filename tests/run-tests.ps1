@@ -16,14 +16,6 @@ function Run([string]$name, [string[]]$argv) {
     $out
 }
 
-function G {
-    # 在測試裡直接執行 git；git 會把進度寫到 stderr，所以不用 Stop
-    $ErrorActionPreference = 'Continue'
-    $o = & git @args 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { Write-Host "  （git $($args -join ' ') 結束代碼 $LASTEXITCODE）`n$o" -ForegroundColor Yellow }
-    $o
-}
-
 $work = Join-Path ([IO.Path]::GetTempPath()) ("pcc-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
@@ -372,512 +364,137 @@ try {
     Assert (@($ct.targets | Group-Object Id | Where-Object Count -gt 1).Count -eq 0) 'Id 不重複'
     Assert (@($ct.targets | Where-Object { $_.Id -like 'spotify*' -or $_.Id -like 'zoom-data' -or $_.Id -like 'maven*' } | Where-Object Action -ne 'manual').Count -eq 0) '可能含使用者資料的項目只能手動處理'
 
-    Write-Host '== git 專案與 worktree 掃描（不連網） =='
-    if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
-        $gitEnv = @{ GIT_AUTHOR_NAME = 'PCC Test'; GIT_AUTHOR_EMAIL = 'pcc@example.invalid'; GIT_COMMITTER_NAME = 'PCC Test'; GIT_COMMITTER_EMAIL = 'pcc@example.invalid' }
-        foreach ($k in $gitEnv.Keys) { Set-Item "env:$k" $gitEnv[$k] }
-        $gRoot = Join-Path $work 'gitroot'; $gRemotes = Join-Path $work 'gitremotes'
-        New-Item -ItemType Directory -Path $gRoot, $gRemotes | Out-Null
-        # 用實際的長路徑（不是 RUNNER~1 這種短檔名），git 記錄的路徑才會一致
-        $gRoot = Get-PccResolved $gRoot; $gRemotes = Get-PccResolved $gRemotes
-        function New-TestRepo([string]$Name, [switch]$NoRemote, [hashtable]$Files = @{ 'README.md' = 'hi' }, [string]$Root = $gRoot) {
-            $d = Join-Path $Root $Name; New-Item -ItemType Directory -Path $d | Out-Null
-            G -C $d -c init.defaultBranch=main init -q | Out-Null
-            foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k]) }
-            G -C $d add -A | Out-Null; G -C $d commit -q -m init | Out-Null
-            if (-not $NoRemote) {
-                $bare = Join-Path $gRemotes "$Name.git"
-                G -c init.defaultBranch=main init -q --bare $bare | Out-Null
-                G -C $d remote add origin $bare | Out-Null
-                G -C $d push -q -u origin main | Out-Null
-            }
-            $d
-        }
-        $gClean = New-TestRepo 'clean'
-        $gDirty = New-TestRepo 'dirty'; [IO.File]::WriteAllText((Join-Path $gDirty 'README.md'), 'changed')
-        $gUntr = New-TestRepo 'untracked'; [IO.File]::WriteAllText((Join-Path $gUntr 'new.txt'), 'x')
-        $gStash = New-TestRepo 'stashed'; [IO.File]::WriteAllText((Join-Path $gStash 'README.md'), 'wip'); G -C $gStash stash -q | Out-Null
-        $gUnp = New-TestRepo 'unpushed'; [IO.File]::WriteAllText((Join-Path $gUnp 'b.txt'), 'b'); G -C $gUnp add -A | Out-Null; G -C $gUnp commit -q -m more | Out-Null
-        $gNoRemote = New-TestRepo 'noremote' -NoRemote
-        $gBad = New-TestRepo 'badremote' -NoRemote; G -C $gBad remote add origin (Join-Path $gRemotes 'does-not-exist.git') | Out-Null
-        $gArt = New-TestRepo 'artifacts' -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n.env`n" }
-        New-Item -ItemType Directory -Path (Join-Path $gArt 'node_modules\left-pad') -Force | Out-Null
-        [IO.File]::WriteAllBytes((Join-Path $gArt 'node_modules\left-pad\index.js'), (New-Object byte[] 2048))
-        [IO.File]::WriteAllText((Join-Path $gArt '.env'), 'SECRET=1')
-        $gNm = New-TestRepo 'nm-not-ignored' -Files @{ 'package.json' = '{}' }
-        New-Item -ItemType Directory -Path (Join-Path $gNm 'node_modules') | Out-Null
-        [IO.File]::WriteAllText((Join-Path $gNm 'node_modules\a.js'), 'x')
-        $gWt = New-TestRepo 'wtrepo'
-        $gFeat = Join-Path $gRoot 'wtrepo-feat'; $gWtDirty = Join-Path $gRoot 'wtrepo-dirty'; $gGone = Join-Path $gRoot 'wtrepo-gone'
-        G -C $gWt worktree add -q -b feat $gFeat | Out-Null
-        G -C $gWt worktree add -q -b dirtywt $gWtDirty | Out-Null
-        [IO.File]::WriteAllText((Join-Path $gWtDirty 'README.md'), 'changed')
-        G -C $gWt worktree add -q -b gone $gGone | Out-Null
-        Remove-PccTree -Path $gGone
-
+    Write-Host '== git 專案掃描（只看檔案系統，不執行 git、不讀 .git 內容） =='
+    $gRoot = Join-Path $work 'gitroot'; New-Item -ItemType Directory -Path $gRoot | Out-Null
+    $gRoot = Get-PccResolved $gRoot
+    # 測試專案只用檔案系統建立（不需要 git）
+    function New-FakeRepo([string]$Name, [hashtable]$Files = @{ 'README.md' = 'hi' }, [string]$Root = $gRoot) {
+        $d = Join-Path $Root $Name
+        New-Item -ItemType Directory -Path (Join-Path $d '.git\objects') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $d '.git\HEAD'), "ref: refs/heads/main`n")
+        foreach ($k in $Files.Keys) { $f = Join-Path $d $k; New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null; [IO.File]::WriteAllText($f, $Files[$k]) }
+        $d
+    }
+    $outside = Join-Path $work 'git-outside'; New-Item -ItemType Directory -Path $outside | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $outside 'big.bin'), (New-Object byte[] (3MB)))
+    # 一般專案；裡面放一個另外建立的 worktree（.git 是檔案，內容指到 UNC，掃描不會讀）
+    $gPlain = New-FakeRepo 'plain' -Files @{ 'README.md' = 'hi'; 'src\a.txt' = 'aaaa' }
+    $gNestWt = Join-Path $gPlain '.claude\worktrees\wt1'; New-Item -ItemType Directory -Path $gNestWt -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gNestWt '.git'), "gitdir: \\127.0.0.1\c$\pcc-test-nowhere\.git\worktrees\wt1`n")
+    [IO.File]::WriteAllBytes((Join-Path $gNestWt 'wt.bin'), (New-Object byte[] 4096))
+    # 產物：node_modules 旁邊有 package.json 才算；沒有標記檔的不算
+    $gArt = New-FakeRepo 'artrepo' -Files @{ 'package.json' = '{}' }
+    New-Item -ItemType Directory -Path (Join-Path $gArt 'node_modules\left-pad') -Force | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $gArt 'node_modules\left-pad\index.js'), (New-Object byte[] (2MB)))
+    $gNoMk = New-FakeRepo 'nomarker'
+    New-Item -ItemType Directory -Path (Join-Path $gNoMk 'node_modules') | Out-Null; [IO.File]::WriteAllText((Join-Path $gNoMk 'node_modules\a.js'), 'x')
+    # 很久沒改的專案（.git 裡的時間不算）
+    $gOld = New-FakeRepo 'oldrepo'
+    Get-ChildItem -LiteralPath $gOld -Recurse -File -Force | ForEach-Object { $_.LastWriteTime = [datetime]'2020-01-02' }
+    [IO.File]::WriteAllText((Join-Path $gOld '.git\FETCH_HEAD'), 'x')
+    # .git 是 junction（指到外面）：標成連結、不跟進
+    $gLinkRepo = Join-Path $gRoot 'gitlink'; New-Item -ItemType Directory -Path $gLinkRepo | Out-Null
+    [IO.File]::WriteAllText((Join-Path $gLinkRepo 'README.md'), 'hi')
+    New-Item -ItemType Junction -Path (Join-Path $gLinkRepo '.git') -Target $outside | Out-Null
+    # .git 裡有 junction、工作目錄裡有 junction：都不跟進，大小不含外面的檔案
+    $gInLink = New-FakeRepo 'innerlinks'
+    New-Item -ItemType Junction -Path (Join-Path $gInLink '.git\objects\pack') -Target $outside | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $gInLink 'data') -Target $outside | Out-Null
+    # .git 裡的檔案符號連結（packed-refs、FETCH_HEAD 指到外面）；沒有建立符號連結的權限時略過
+    $fileLinkOk = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path (Join-Path $gInLink '.git\packed-refs') -Target (Join-Path $outside 'big.bin') -ErrorAction Stop | Out-Null
+        New-Item -ItemType SymbolicLink -Path (Join-Path $gInLink '.git\FETCH_HEAD') -Target (Join-Path $outside 'big.bin') -ErrorAction Stop | Out-Null
+        $fileLinkOk = $true
+    } catch { Write-Host "  （略過檔案符號連結：$($_.Exception.Message)）" }
+    # repo 設定裡會執行指令的項目：掃描不執行 git，所以不會被觸發
+    $gFsm = New-FakeRepo 'fsmon'
+    $fsmMark = Join-Path $work 'fsmonitor-ran.txt'
+    [IO.File]::WriteAllText((Join-Path $gFsm '.git\config'), "[core]`n`tfsmonitor = `"cmd /c echo ran> $($fsmMark -replace '\\', '/')`"`n[include]`n`tpath = //127.0.0.1/c$/pcc-test-nowhere.cfg`n")
+    # PATH 最前面放一個假的 git：被呼叫就寫標記檔
+    $fakeGit = Join-Path $work 'fakegit'; New-Item -ItemType Directory -Path $fakeGit | Out-Null
+    $gitMark = Join-Path $fakeGit 'called.txt'
+    foreach ($ext in 'cmd', 'bat') { [IO.File]::WriteAllText((Join-Path $fakeGit "git.$ext"), "@echo called %*>>`"$gitMark`"`r`n@exit /b 0`r`n") }
+    [IO.File]::WriteAllText((Join-Path $fakeGit 'git.ps1'), "Add-Content -LiteralPath '$gitMark' -Value 'called ps1'")
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$fakeGit;$env:PATH"
+        & cmd.exe /c 'git --version' | Out-Null
+        Assert (Test-Path -LiteralPath $gitMark) '對照：假的 git 在 PATH 最前面，被呼叫會留下標記檔'
+        Remove-Item -LiteralPath $gitMark -Force
         $gpSession = Join-Path $work 'gp-session'
-        # -RecentDays 0：剛建立的測試專案不會因為「最近才改過」而被建議保留
-        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '0', '-MinArtifactMB', '0')
-        $gp = Read-PccJson (Join-Path $gpSession 'git-projects.json')
-        Assert ($null -ne $gp -and $gp.gitFound) "產生 git-projects.json（輸出：$($gpOut.Trim() -replace '\s+', ' ')）"
-        $wtBy = @{}; $repoBy = @{}
-        foreach ($r in @($gp.repos)) { $repoBy[(Split-Path $r.MainPath -Leaf)] = $r; foreach ($w in @($r.Worktrees)) { $wtBy[(Split-Path $w.Path -Leaf)] = $w } }
-        function Why([string]$n) { if ($wtBy.ContainsKey($n)) { "$($wtBy[$n].Verdict)：$(@($wtBy[$n].Reasons) -join ', ')" } else { '沒有找到' } }
-        function HasReason([string]$n, [string]$why) { $wtBy.ContainsKey($n) -and (@($wtBy[$n].Reasons) -contains $why) }
-        Assert ($gp.summary.repos -eq 10 -and $gp.summary.worktrees -eq 13) "找到 10 個專案、13 個資料夾（$($gp.summary.repos)、$($gp.summary.worktrees)）"
-        Assert ($repoBy['clean'].RemoteStatus -eq 'recorded' -and $repoBy['clean'].LastFetch -and $repoBy['clean'].DefaultBranch -eq 'origin/main') "依本機的遠端追蹤分支判斷並找到預設分支（$($repoBy['clean'].RemoteStatus)、$($repoBy['clean'].LastFetch)、$($repoBy['clean'].DefaultBranch)）"
-        Assert ($wtBy['clean'].Verdict -eq 'removable' -and $wtBy['clean'].Tier -eq 'B') "乾淨且已推送的專案標為可移除（$(Why 'clean')）"
-        Assert ((HasReason 'dirty' 'modified') -and $wtBy['dirty'].Verdict -eq 'keep') "有未提交的修改要保留（$(Why 'dirty')）"
-        Assert (HasReason 'untracked' 'untracked') "有未追蹤的檔案要保留（$(Why 'untracked')）"
-        Assert (HasReason 'stashed' 'stash') "有 stash 要保留（$(Why 'stashed')）"
-        Assert ((HasReason 'unpushed' 'unpushed') -and $repoBy['unpushed'].UnpushedTotal -eq 1) "有未推送的提交要保留（$(Why 'unpushed')）"
-        Assert (HasReason 'noremote' 'no-remote') "沒有遠端要保留（$(Why 'noremote')）"
-        Assert ((HasReason 'badremote' 'no-upstream') -and $repoBy['badremote'].RemoteStatus -eq 'none' -and $wtBy['badremote'].Verdict -eq 'keep') "有遠端但從沒 fetch 或 push 過時保留並標示（$(Why 'badremote')）"
-        $artW = $wtBy['artifacts']
-        Assert ($artW.Verdict -eq 'keep-artifacts-ok' -and (HasReason 'artifacts' 'ignored-local') -and @($artW.IgnoredLocal) -contains '.env') "被忽略的 .env 讓專案保留（$(Why 'artifacts')）"
-        Assert (@($artW.Artifacts).Count -eq 1 -and $artW.Artifacts[0].Kind -eq 'Node.js' -and (Split-Path $artW.Artifacts[0].Path -Leaf) -eq 'node_modules') '被忽略且有 package.json 的 node_modules 列為專案產物'
-        Assert (@($wtBy['nm-not-ignored'].Artifacts).Count -eq 0 -and (HasReason 'nm-not-ignored' 'untracked')) "沒被忽略的 node_modules 不算產物（$(Why 'nm-not-ignored')）"
-        Assert (HasReason 'wtrepo' 'linked-worktrees') "有其他 worktree 的主資料夾要保留（$(Why 'wtrepo')）"
-        Assert ($wtBy['wtrepo-feat'].Verdict -eq 'removable' -and -not $wtBy['wtrepo-feat'].IsMain) "乾淨的 worktree 可移除（$(Why 'wtrepo-feat')）"
-        Assert (HasReason 'wtrepo-dirty' 'modified') "有修改的 worktree 要保留（$(Why 'wtrepo-dirty')）"
-        Assert ($wtBy['wtrepo-gone'].Verdict -eq 'prune' -and $wtBy['wtrepo-gone'].Tier -eq 'A') "資料夾不在的 worktree 只清除紀錄（$(Why 'wtrepo-gone')）"
-        Assert (@($wtBy.Values | Where-Object { -not $_.ReasonText -and $_.Reasons }).Count -eq 0 -and @($wtBy.Values | Where-Object { @($_.Reasons).Count -ne @($_.ReasonText).Count }).Count -eq 0) '每個原因都有文字說明'
-        Write-Host '== 掃描不連網：依本機的遠端追蹤分支判斷 =='
-        $gRoot3 = Join-Path $work 'gitroot3'; New-Item -ItemType Directory -Path $gRoot3 | Out-Null; $gRoot3 = Get-PccResolved $gRoot3
-        $rtOk = New-TestRepo 'pushed' -Root $gRoot3
-        $rtAhead = New-TestRepo 'ahead' -Root $gRoot3; [IO.File]::WriteAllText((Join-Path $rtAhead 'c.txt'), 'c'); G -C $rtAhead add -A | Out-Null; G -C $rtAhead commit -q -m more | Out-Null
-        $rtNoUp = New-TestRepo 'noupstream' -Root $gRoot3; G -C $rtNoUp branch -q side | Out-Null
-        $rtGone = New-TestRepo 'gone' -Root $gRoot3; G -C $rtGone update-ref -d refs/remotes/origin/main | Out-Null
-        $rtStale = New-TestRepo 'stale' -Root $gRoot3
-        (Get-Item -LiteralPath (Join-Path $rtStale '.git\logs\refs\remotes\origin\main') -Force).LastWriteTime = (Get-Date).AddDays(-60)
-        # 會留下標記的遠端：remote helper（remote.evil.vcs）、本機路徑遠端的 uploadpack、長得像選項的遠端名稱，以及連不到的網址
-        $rtNet = New-TestRepo 'netrepo' -Root $gRoot3
-        $mkVcs = Join-Path $work 'marker-vcs.txt'; $mkUp2 = Join-Path $work 'marker-uploadpack2.txt'; $mkName = Join-Path $work 'marker-remotename.txt'
-        $gitBin = Join-Path $work 'fakegitbin'; New-Item -ItemType Directory -Path $gitBin | Out-Null
-        [IO.File]::WriteAllText((Join-Path $gitBin 'git-remote-pccmark'), "#!/bin/sh`necho ran > '$($mkVcs -replace '\\', '/')'`nexit 1`n")
-        G -C $rtNet config remote.origin.uploadpack "echo ran > '$($mkUp2 -replace '\\', '/')'; git-upload-pack" | Out-Null
-        G -C $rtNet config remote.evil.vcs pccmark | Out-Null; G -C $rtNet config remote.evil.url x | Out-Null
-        G -C $rtNet config remote.web.url 'https://example.invalid/none.git' | Out-Null
-        [IO.File]::AppendAllText((Join-Path $rtNet '.git\config'), "[remote ""--upload-pack=echo ran > '$($mkName -replace '\\', '/')'; git-upload-pack""]`n`turl = ../none`n")
-        # 第 4 輪：只在本機 tag／自訂 ref 上的提交、指回自己的遠端、沒合併的分支、FETCH_HEAD 只算給對應的遠端
-        $rtTag = New-TestRepo 'tagonly' -Root $gRoot3; [IO.File]::WriteAllText((Join-Path $rtTag 't.txt'), 't'); G -C $rtTag add -A | Out-Null; G -C $rtTag commit -q -m t | Out-Null
-        G -C $rtTag tag -a v-local -m x | Out-Null; G -C $rtTag reset -q --hard HEAD~1 | Out-Null
-        $rtKeep = New-TestRepo 'keepref' -Root $gRoot3; [IO.File]::WriteAllText((Join-Path $rtKeep 't.txt'), 't'); G -C $rtKeep add -A | Out-Null; G -C $rtKeep commit -q -m t | Out-Null
-        G -C $rtKeep update-ref refs/keep/mywork HEAD | Out-Null; G -C $rtKeep reset -q --hard HEAD~1 | Out-Null
-        $rtStash = New-TestRepo 'stashonly' -Root $gRoot3; [IO.File]::WriteAllText((Join-Path $rtStash 'README.md'), 'wip'); G -C $rtStash stash -q | Out-Null
-        $rtSelf = New-TestRepo 'selfremote' -Root $gRoot3; G -C $rtSelf remote add self . | Out-Null
-        [IO.File]::WriteAllText((Join-Path $rtSelf 's.txt'), 's'); G -C $rtSelf add -A | Out-Null; G -C $rtSelf commit -q -m s | Out-Null
-        G -C $rtSelf update-ref refs/remotes/self/main HEAD | Out-Null; G -C $rtSelf branch -q -u self/main main | Out-Null
-        $rtUnm = New-TestRepo 'unmerged' -Root $gRoot3; G -C $rtUnm checkout -q -b feature | Out-Null
-        [IO.File]::WriteAllText((Join-Path $rtUnm 'f.txt'), 'f'); G -C $rtUnm add -A | Out-Null; G -C $rtUnm commit -q -m f | Out-Null
-        G -C $rtUnm push -q -u origin feature | Out-Null; G -C $rtUnm checkout -q main | Out-Null
-        # FETCH_HEAD 記錄的是另一個遠端：origin 的紀錄仍然太舊
-        $rtFh = New-TestRepo 'fhother' -Root $gRoot3
-        (Get-Item -LiteralPath (Join-Path $rtFh '.git\logs\refs\remotes\origin\main') -Force).LastWriteTime = (Get-Date).AddDays(-60)
-        G -C $rtFh remote add other 'https://example.invalid/other.git' | Out-Null
-        $fhSha = (G -C $rtFh rev-parse HEAD | Out-String).Trim()
-        [IO.File]::WriteAllText((Join-Path $rtFh '.git\FETCH_HEAD'), "$fhSha`t`tbranch 'main' of https://example.invalid/other`n")
-        # linked worktree 自己的 FETCH_HEAD（.git\worktrees\<名稱>\FETCH_HEAD）記錄的是 origin：origin 的紀錄是新的
-        $rtFw = New-TestRepo 'fhwt' -Root $gRoot3
-        (Get-Item -LiteralPath (Join-Path $rtFw '.git\logs\refs\remotes\origin\main') -Force).LastWriteTime = (Get-Date).AddDays(-60)
-        G -C $rtFw worktree add -q -b fwt (Join-Path $gRoot3 'fhwt-wt') | Out-Null
-        $fwSha = (G -C $rtFw rev-parse HEAD | Out-String).Trim()
-        [IO.File]::WriteAllText((Join-Path $rtFw '.git\worktrees\fhwt-wt\FETCH_HEAD'), "$fwSha`t`tbranch 'main' of $((Join-Path $gRemotes 'fhwt.git') -replace '\\', '/')`n")
-        # 網路路徑：include 指到 //localhost/<磁碟>$/...（裡面定義了一個遠端），以及 .git 檔的 gitdir 指到 UNC。最後才寫入，之後不再對它們執行 git
-        $toUnc = { param($p) '//localhost/' + $p.Substring(0, 1) + '$/' + ($p.Substring(3) -replace '\\', '/') }
-        $rtUnc = New-TestRepo 'netinclude' -Root $gRoot3
-        $incFile = Join-Path $work 'unc-include.cfg'; [IO.File]::WriteAllText($incFile, "[remote ""fromunc""]`n`turl = https://example.invalid/fromunc.git`n")
-        [IO.File]::AppendAllText((Join-Path $rtUnc '.git\config'), "[include]`n`tpath = $(& $toUnc $incFile)`n")
-        $rtUncGd = Join-Path $gRoot3 'netgitdir'; New-Item -ItemType Directory -Path $rtUncGd | Out-Null
-        [IO.File]::WriteAllText((Join-Path $rtUncGd '.git'), "gitdir: $(& $toUnc (Join-Path $work 'nowhere\.git'))`n")
-        # 第 5 輪：第 4 輪預檢的繞過方式，include 都指到同一個（定義了遠端 fromunc 的）檔案
-        $incUnc = & $toUnc $incFile
-        # 繞過 1：以反斜線結尾的註解行會「吃掉」下一行
-        $rtB1 = New-TestRepo 'bypasscomment' -Root $gRoot3
-        [IO.File]::AppendAllText((Join-Path $rtB1 '.git\config'), "[core]`n# note \`n[include]`n`tpath = $incUnc`n")
-        $rtB1b = New-TestRepo 'bypasssemicolon' -Root $gRoot3
-        [IO.File]::AppendAllText((Join-Path $rtB1b '.git\config'), "[core]`n`tbare = false ; x \`n[include]`n`tpath = $incUnc`n")
-        # 繞過 2：%(prefix) 開頭的路徑
-        $rtB2 = New-TestRepo 'bypassprefix' -Root $gRoot3
-        [IO.File]::AppendAllText((Join-Path $rtB2 '.git\config'), "[include]`n`tpath = %(prefix)/$incUnc`n")
-        # 繞過 3：/\主機\分享（一個斜線加一個反斜線）
-        $rtB3 = New-TestRepo 'bypassslash' -Root $gRoot3
-        [IO.File]::AppendAllText((Join-Path $rtB3 '.git\config'), "[include]`n`tpath = /\\$($incUnc.Substring(2) -replace '/', '\\')`n")
-        # 繞過 4：mailmap.file 指到 UNC
-        $rtB4 = New-TestRepo 'bypassmailmap' -Root $gRoot3
-        [IO.File]::AppendAllText((Join-Path $rtB4 '.git\config'), "[mailmap]`n`tfile = $(& $toUnc (Join-Path $work 'nope.mailmap'))`n")
-        # 繞過 5：索引裡有沒列在 .gitmodules 的 gitlink，sub\.git 指到 UNC
-        $rtB5 = New-TestRepo 'bypassgitlink' -Root $gRoot3
-        G -C $rtB5 update-index --add --cacheinfo "160000,$((G -C $rtB5 rev-parse HEAD | Out-String).Trim()),sub" | Out-Null
-        G -C $rtB5 commit -q -m gitlink | Out-Null; G -C $rtB5 push -q | Out-Null
-        New-Item -ItemType Directory -Path (Join-Path $rtB5 'sub') | Out-Null
-        [IO.File]::WriteAllText((Join-Path $rtB5 'sub\.git'), "gitdir: $(& $toUnc (Join-Path $work 'nowhere-sub.git'))`n")
-        # 對照：https 遠端的一般專案不能被誤判
-        $rtHttps = New-TestRepo 'httpsremote' -Root $gRoot3 -NoRemote
-        G -C $rtHttps remote add origin https://github.com/example/https-remote.git | Out-Null
-        # 第 6 輪 B-1：\??\UNC\ 與 /??/UNC/ 寫法（跳脫後沒有連續分隔字元）。物件只在「UNC 端」（uncsrc6，不在掃描範圍）的提交
-        $uncSrc = New-TestRepo 'uncsrc6' -Root $work -NoRemote
-        [IO.File]::WriteAllText((Join-Path $uncSrc 'only.txt'), 'only'); G -C $uncSrc add -A | Out-Null; G -C $uncSrc commit -q -m only-unc | Out-Null
-        $uncSha = (G -C $uncSrc rev-parse HEAD | Out-String).Trim()
-        $toQQ = { param([string]$p, [string]$s) $u = '127.0.0.1\' + $p.Substring(0, 1) + '$\' + $p.Substring(3); if ($s -eq '/') { '/??/UNC/' + ($u -replace '\\', '/') } else { '\??\UNC\' + $u } }
-        foreach ($fm in @(@('bs', '\'), @('fs', '/'))) {
-            # alternates：每一行都是路徑
-            $ra = New-TestRepo "b1alt-$($fm[0])" -Root $gRoot3 -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n" }
-            New-Item -ItemType Directory -Path (Join-Path $ra 'node_modules\a') -Force | Out-Null; [IO.File]::WriteAllText((Join-Path $ra 'node_modules\a\i.js'), 'x')
-            New-Item -ItemType Directory -Path (Join-Path $ra '.git\objects\info') -Force | Out-Null
-            [IO.File]::WriteAllText((Join-Path $ra '.git\objects\info\alternates'), (& $toQQ (Join-Path $uncSrc '.git\objects') $fm[1]) + "`n")
-            [IO.File]::WriteAllText((Join-Path $ra '.git\refs\heads\onlyunc'), "$uncSha`n")
-            # core.worktree（設定檔裡的反斜線要跳脫）
-            $rw = New-TestRepo "b1cwt-$($fm[0])" -Root $gRoot3
-            [IO.File]::AppendAllText((Join-Path $rw '.git\config'), "[core]`n`tworktree = $((& $toQQ $uncSrc $fm[1]) -replace '\\', '\\')`n")
-            # worktrees/<名稱>/gitdir
-            $rg = New-TestRepo "b1wtgd-$($fm[0])" -Root $gRoot3
-            New-Item -ItemType Directory -Path (Join-Path $rg '.git\worktrees\far') -Force | Out-Null
-            [IO.File]::WriteAllText((Join-Path $rg '.git\worktrees\far\gitdir'), (& $toQQ (Join-Path $uncSrc '.git') $fm[1]) + "`n")
-            [IO.File]::WriteAllText((Join-Path $rg '.git\worktrees\far\commondir'), "../..`n")
-            [IO.File]::WriteAllText((Join-Path $rg '.git\worktrees\far\HEAD'), "$uncSha`n")
-        }
-        # 對照：一般的相對 alternates 與一般的 worktree 不被誤判
-        $rtRelAlt = New-TestRepo 'relalt6' -Root $gRoot3
-        New-Item -ItemType Directory -Path (Join-Path $rtRelAlt '.git\objects\info') -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $rtRelAlt '.git\objects\info\alternates'), "../../../uncsrc6/.git/objects`n")
-        $rtPlainWt = New-TestRepo 'plainwt6' -Root $gRoot3
-        G -C $rtPlainWt remote set-url --push origin git@github.com:example/plain.git | Out-Null
-        G -C $rtPlainWt worktree add -q -b pw6 (Join-Path $gRoot3 'plainwt6-wt') | Out-Null
-        $rtSession = Join-Path $work 'gp-session-remote'
-        $oldPath = $env:PATH
+        $gpOut = Run 'scan-git-projects.ps1' @('-SessionDir', $gpSession, '-Roots', $gRoot, '-RecentDays', '30', '-MinArtifactMB', '0')
+    } finally { $env:PATH = $oldPath }
+    Assert (-not (Test-Path -LiteralPath $gitMark)) '掃描期間完全沒有呼叫 git（假 git 的標記檔不存在）'
+    Assert (-not (Test-Path -LiteralPath $fsmMark)) 'repo 設定的 core.fsmonitor 沒有被執行'
+    $gp = Read-PccJson (Join-Path $gpSession 'git-projects.json')
+    $pBy = @{}; foreach ($x in @($gp.projects)) { $pBy[(Split-Path $x.Path -Leaf)] = $x }
+    Assert ($null -ne $gp -and $gp.gitRun -eq $false -and $gp.note -match '不對 repo 執行 git' -and $gpOut -match '不對 repo 執行 git') "結果與文字輸出都註明不執行 git、請自行確認（輸出：$(($gpOut -split "`n" | Select-Object -Last 2) -join ' ')）"
+    Assert ((@($pBy.Keys | Sort-Object) -join ',') -eq 'artrepo,fsmon,gitlink,innerlinks,nomarker,oldrepo,plain,wt1') "找到 8 個專案（$(@($pBy.Keys | Sort-Object) -join ',')）"
+    Assert (-not ($gp.projects | Where-Object { $_.PSObject.Properties['Verdict'] -or $_.PSObject.Properties['Remotes'] -or $_.PSObject.Properties['Branches'] })) '沒有保留／可移除的判斷，也沒有遠端、分支資訊'
+    Assert ($pBy['plain'].GitKind -eq 'dir' -and $pBy['wt1'].GitKind -eq 'file' -and $pBy['gitlink'].GitKind -eq 'link' -and $pBy['gitlink'].GitKindText -match '連結，未展開') ".git 是資料夾、檔案、連結分別標出（$($pBy['plain'].GitKind)、$($pBy['wt1'].GitKind)、$($pBy['gitlink'].GitKind)）"
+    Assert (@($pBy['plain'].Nested) -contains $gNestWt -and $pBy['plain'].WorkBytes -lt 4096 -and $pBy['wt1'].WorkBytes -ge 4096) "放在專案裡的 worktree 另外列出，不重複計算（$($pBy['plain'].WorkBytes)、$($pBy['wt1'].WorkBytes)）"
+    $artA = @($pBy['artrepo'].Artifacts)
+    Assert ($artA.Count -eq 1 -and $artA[0].Kind -eq 'Node.js' -and $artA[0].Bytes -ge 2MB -and $artA[0].Rebuild -match 'npm install' -and $pBy['artrepo'].ArtifactBytes -ge 2MB -and $pBy['artrepo'].Bytes -ge 2MB) "列出可重建的產物與重建方式（$(@($artA | ForEach-Object { "$($_.Kind) $($_.Bytes)" }) -join ', ')）"
+    Assert (@($pBy['nomarker'].Artifacts).Count -eq 0 -and $pBy['nomarker'].ArtifactBytes -eq 0) '旁邊沒有專案檔的 node_modules 不算產物'
+    $oldLw = "$($pBy['oldrepo'].LastWrite)"; if ($pBy['oldrepo'].LastWrite -is [datetime]) { $oldLw = $pBy['oldrepo'].LastWrite.ToString('yyyy-MM-dd') }
+    Assert ($oldLw -match '^2020-01-02' -and -not $pBy['oldrepo'].Recent -and $pBy['plain'].Recent) "最後修改時間依檔案系統（不看 .git 裡的檔案）（$oldLw）"
+    Assert ($pBy['gitlink'].Bytes -lt 1MB -and $pBy['gitlink'].GitBytes -eq 0) ".git 是 junction 時不跟進，不計入外面的檔案（$($pBy['gitlink'].Bytes)）"
+    Assert ($pBy['innerlinks'].Bytes -lt 1MB -and $pBy['innerlinks'].Links -ge 1 -and $gpOut -match '個連結，未展開') ".git 裡與工作目錄裡的 junction 不跟進（$($pBy['innerlinks'].Bytes)、連結 $($pBy['innerlinks'].Links)）"
+    if ($fileLinkOk) { Assert ($pBy['innerlinks'].GitBytes -lt 1MB) ".git 裡的檔案符號連結（packed-refs、FETCH_HEAD）不跟進（$($pBy['innerlinks'].GitBytes)）" }
+    # 靜態檢查：掃描腳本沒有執行 git、也沒有讀檔內容的指令
+    $gsCode = @(Get-Content -LiteralPath (Join-Path $scripts 'scan-git-projects.ps1') -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' } | ForEach-Object { $_ -replace "'[^']*'", "''" -replace '"[^"]*"', '""' })
+    $gsBad = @($gsCode | Where-Object { $_ -match '(?i)\bgit(\.exe)?\b\s*(@|-C|rev-parse|status|log|config|worktree)|Invoke-PccGit|Get-Command\s+git|Start-Process|Get-Content|ReadAll|OpenRead|OpenText|StreamReader|Import-Csv|ConvertFrom-Json|Select-String' })
+    Assert ($gsBad.Count -eq 0) "scan-git-projects.ps1 沒有執行 git 或讀檔內容的指令（$($gsBad -join ' | ')）"
+    Assert (-not (Get-Command Invoke-PccGit -ErrorAction SilentlyContinue) -and -not (Get-Command Get-PccGitNetworkRisk -ErrorAction SilentlyContinue) -and -not (Test-Path (Join-Path $scripts 'remove-worktree.ps1')) -and -not (Test-Path (Join-Path $scripts 'clean-project-artifacts.ps1'))) '執行 git 的函式與需要 git 判斷的刪除腳本都已移除'
+
+    # 掃描範圍：預設只找開發資料夾，下載、OneDrive 等排除
+    $fpr = Join-Path $work 'fake-profile'
+    foreach ($d in 'source', 'Code\inner', 'Downloads\GitHub', 'OneDrive\Documents\GitHub', 'Desktop', 'Videos') { New-Item -ItemType Directory -Path (Join-Path $fpr $d) -Force | Out-Null }
+    $fdr = Join-Path $work 'fake-drive'; foreach ($d in 'src', 'Downloads', 'Users') { New-Item -ItemType Directory -Path (Join-Path $fdr $d) -Force | Out-Null }
+    $dfr = Get-PccGitDefaultRoots -UserProfile $fpr -Documents (Join-Path $fpr 'OneDrive\Documents') -DriveRoots @($fdr) -Excluded @((Join-Path $fpr 'Downloads'), (Join-Path $fpr 'OneDrive'))
+    $workR = Get-PccResolved $work
+    $dfRoots = @($dfr.Roots | ForEach-Object { $_.Substring($workR.Length).TrimStart('\') })
+    Assert (($dfRoots -join '|') -eq 'fake-profile\source|fake-profile\Code|fake-drive\src' -and @($dfr.Skipped | Where-Object Reason -eq 'excluded').Count -eq 1) "預設範圍只含開發資料夾，下載與 OneDrive 裡的不掃（$($dfRoots -join ', ')；略過 $(@($dfr.Skipped).Count)）"
+    $scR = Join-Path $work 'scope-root'
+    foreach ($n in 'Downloads\dlrepo', 'Desktop\dkrepo', 'OneDrive\odrepo', 'OneDrive - Contoso\odcrepo') { New-FakeRepo (Split-Path $n -Leaf) -Root (Join-Path $scR (Split-Path $n -Parent)) | Out-Null }
+    New-FakeRepo 'okrepo' -Root (Join-Path $scR 'ok') | Out-Null
+    $scS = Join-Path $work 'gp-session-scope'
+    $scOut = Run 'scan-git-projects.ps1' @('-SessionDir', $scS, '-Roots', $scR)
+    $scS2 = Join-Path $work 'gp-session-unc'; Run 'scan-git-projects.ps1' @('-SessionDir', $scS2, '-Roots', '\\127.0.0.1\c$\pcc-test-nowhere') | Out-Null
+    $scS3 = Join-Path $work 'gp-session-missing'; Run 'scan-git-projects.ps1' @('-SessionDir', $scS3, '-Roots', (Join-Path $work 'no-such-root')) | Out-Null
+    $scJ = Read-PccJson (Join-Path $scS 'git-projects.json')
+    Assert ((@($scJ.projects | ForEach-Object Name) -join ',') -eq 'okrepo' -and @($scJ.scope.excludedNames) -contains 'Downloads') "-Roots 底下的 Downloads、Desktop、OneDrive、OneDrive - 公司名 也不進入（$(@($scJ.projects | ForEach-Object Path) -join ', ')）"
+    $skU = @((Read-PccJson (Join-Path $scS2 'git-projects.json')).scope.skippedRoots); $skM = @((Read-PccJson (Join-Path $scS3 'git-projects.json')).scope.skippedRoots)
+    Assert ($skU.Count -eq 1 -and $skU[0].Reason -eq 'not-local' -and $skM.Count -eq 1 -and $skM[0].Reason -eq 'missing' -and $scOut -match '掃描範圍') "-Roots 是 UNC 或不存在時略過並列出（$(@($skU + $skM | ForEach-Object { "$($_.Path)=$($_.Reason)" }) -join '; ')）"
+
+    # 掃描起點的本機路徑檢查
+    foreach ($v in @('\\127.0.0.1\c$\x', '//localhost/c$/x', '\??\UNC\127.0.0.1\c$\x', 'Z:x', 'C:\x::$DATA')) { Assert ([bool](Get-PccUnsafePathReason $v)) "掃描起點不接受 [$v]（$(Get-PccUnsafePathReason $v)）" }
+    Assert ($null -eq (Get-PccUnsafePathReason $gRoot)) '本機固定磁碟上的資料夾可以當掃描起點'
+    $jOut = Join-Path $work 'junction-to-unc'
+    try {
+        New-Item -ItemType Junction -Path $jOut -Target '\\127.0.0.1\c$\pcc-test-nowhere' -ErrorAction Stop | Out-Null
+        Assert ([bool](Get-PccUnsafePathReason (Join-Path $jOut 'x'))) "路徑上的 junction 指到 UNC 時不接受（$(Get-PccUnsafePathReason (Join-Path $jOut 'x'))）"
+    } catch { Write-Host "  （略過 junction 指到 UNC：$($_.Exception.Message)）" }
+    # subst：指到本機資料夾的磁碟代號可以接受；指到網路位置的要擋（建立不了時略過）
+    $freeL = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
+    if ($freeL) {
+        $sbDir = Join-Path $work 'subst-target'; New-Item -ItemType Directory -Path $sbDir | Out-Null
+        & subst.exe "$($freeL):" $sbDir 2>&1 | Out-Null
         try {
-            $env:PATH = "$gitBin;$env:PATH"
-            $rtOut = Run 'scan-git-projects.ps1' @('-SessionDir', $rtSession, '-Roots', $gRoot3, '-RecentDays', '0')
-        } finally { $env:PATH = $oldPath }
-        $rt = Read-PccJson (Join-Path $rtSession 'git-projects.json')
-        $wtBy = @{}; $repoBy = @{}
-        foreach ($r in @($rt.repos)) { $repoBy[(Split-Path $r.MainPath -Leaf)] = $r; foreach ($w in @($r.Worktrees)) { $wtBy[(Split-Path $w.Path -Leaf)] = $w } }
-        Assert ($null -ne $rt -and $rt.remoteData.fetch -eq $false -and $rt.remoteData.note -match '可能不是最新' -and $rtOut -match '依上次 fetch 的紀錄') "結果與文字輸出都註明依上次 fetch 的紀錄（輸出：$($rtOut.Trim() -replace '\s+', ' ')）"
-        Assert (-not (Test-Path -LiteralPath $mkVcs) -and -not (Test-Path -LiteralPath $mkUp2) -and -not (Test-Path -LiteralPath $mkName)) '掃描不執行任何網路操作：remote helper、uploadpack、長得像選項的遠端名稱都沒有留下標記'
-        Assert (-not (Test-Path -LiteralPath (Join-Path $rtNet '.git\FETCH_HEAD'))) '掃描不 fetch：沒有產生 FETCH_HEAD'
-        $okB = @($repoBy['pushed'].Branches)[0]
-        Assert ($wtBy['pushed'].Verdict -eq 'removable' -and $okB.Status -eq 'ok' -and $okB.Unpushed -eq 0 -and $okB.UpstreamUpdated -and $repoBy['pushed'].RemoteStatus -eq 'recorded' -and $repoBy['pushed'].LastFetch) "有 upstream 且已推送：可移除並附紀錄時間（$(Why 'pushed')；$($okB.UpstreamUpdated)）"
-        $ahB = @($repoBy['ahead'].Branches)[0]
-        Assert ((HasReason 'ahead' 'unpushed') -and $ahB.Status -eq 'unpushed' -and $ahB.Unpushed -eq 1) "比 upstream 多出提交：保留（$(Why 'ahead')）"
-        Assert ((HasReason 'noupstream' 'no-upstream') -and $wtBy['noupstream'].Verdict -ne 'removable') "有分支沒有 upstream：保留（$(Why 'noupstream')）"
-        Assert ((HasReason 'gone' 'upstream-gone') -and $wtBy['gone'].Verdict -ne 'removable') "upstream 的 ref 不存在：保留（$(Why 'gone')）"
-        Assert ((HasReason 'stale' 'remote-stale') -and $wtBy['stale'].Verdict -ne 'removable' -and $repoBy['stale'].RemoteStatus -eq 'stale') "遠端紀錄超過 30 天：保留（$(Why 'stale')）"
-        Assert (@($wtBy.Values | Where-Object { @($_.Reasons).Count -ne @($_.ReasonText).Count }).Count -eq 0) '新的原因都有文字說明'
-        Assert ((HasReason 'tagonly' 'local-refs') -and $wtBy['tagonly'].Verdict -ne 'removable' -and $repoBy['tagonly'].LocalRefOnly -eq 1) "第 4 輪：只在本機 annotated tag 上的提交讓主資料夾保留（$(Why 'tagonly')）"
-        Assert ((HasReason 'keepref' 'local-refs') -and $wtBy['keepref'].Verdict -ne 'removable') "第 4 輪：只在自訂 refs/keep/… 上的提交讓主資料夾保留（$(Why 'keepref')）"
-        Assert ((HasReason 'stashonly' 'stash') -and -not (HasReason 'stashonly' 'local-refs')) "第 4 輪：stash 不算成本機 ref（$(Why 'stashonly')）"
-        Assert ((HasReason 'selfremote' 'self-remote') -and $wtBy['selfremote'].Verdict -ne 'removable' -and @($repoBy['selfremote'].SelfRemotes) -contains 'self' -and (HasReason 'selfremote' 'unpushed')) "第 4 輪：指回自己的遠端不算已推送（$(Why 'selfremote')）"
-        Assert ((HasReason 'unmerged' 'unmerged-branch') -and $wtBy['unmerged'].Verdict -ne 'removable') "第 4 輪：已推送但沒合併進預設分支的分支讓主資料夾保留（$(Why 'unmerged')）"
-        $fhB = @($repoBy['fhother'].Branches | Where-Object Name -eq 'main')[0]
-        Assert ($fhB.Status -eq 'remote-stale' -and (HasReason 'fhother' 'remote-stale')) "第 4 輪：FETCH_HEAD 記錄的是另一個遠端時，不拿來當 origin 的紀錄時間（$($fhB.Status)；$(Why 'fhother')）"
-        $fwB = @($repoBy['fhwt'].Branches | Where-Object Name -eq 'main')[0]
-        Assert ($fwB.Status -eq 'ok' -and $repoBy['fhwt'].RemoteStatus -eq 'recorded') "第 4 輪：讀取 linked worktree 自己的 FETCH_HEAD（$($fwB.Status)、$($repoBy['fhwt'].RemoteStatus)）"
-        Assert ((HasReason 'netinclude' 'network-path') -and $wtBy['netinclude'].Verdict -eq 'keep' -and -not (@($repoBy['netinclude'].Remotes | ForEach-Object Name) -contains 'fromunc') -and (@($wtBy['netinclude'].ReasonText) -join ' ') -match 'config line \d+') "第 4 輪：include.path 指到 UNC 時不執行 git，判為保留並列出設定（$(@($wtBy['netinclude'].ReasonText) -join ' ')）"
-        Assert ((HasReason 'netgitdir' 'network-path') -and $wtBy['netgitdir'].Verdict -eq 'keep') "第 4 輪：.git 檔的 gitdir 指到 UNC 時不執行 git（$(Why 'netgitdir')）"
-        $blocked = { param($n) (HasReason $n 'network-path') -or (HasReason $n 'unverified-paths') }
-        $noUnc = { param($n) $repoBy.ContainsKey($n) -and -not (@($repoBy[$n].Remotes | ForEach-Object Name) -contains 'fromunc') -and $repoBy[$n].RemoteStatus -eq 'error' }
-        Assert ((& $blocked 'bypasscomment') -and (& $noUnc 'bypasscomment') -and (@($wtBy['bypasscomment'].ReasonText) -join ' ') -match 'continuation') "第 5 輪繞過 1：以反斜線結尾的註解行，不執行 git（$(Why 'bypasscomment')）"
-        Assert ((& $blocked 'bypasssemicolon') -and (& $noUnc 'bypasssemicolon')) "第 5 輪繞過 1：值後面 ; 註解以反斜線結尾，不執行 git（$(Why 'bypasssemicolon')）"
-        Assert ((& $blocked 'bypassprefix') -and (& $noUnc 'bypassprefix') -and (@($wtBy['bypassprefix'].ReasonText) -join ' ') -match 'prefix') "第 5 輪繞過 2：%(prefix) 開頭的路徑，不執行 git（$(Why 'bypassprefix')）"
-        Assert ((HasReason 'bypassslash' 'network-path') -and (& $noUnc 'bypassslash')) "第 5 輪繞過 3：/\主機\分享，不執行 git（$(Why 'bypassslash')）"
-        Assert ((HasReason 'bypassmailmap' 'network-path') -and (& $noUnc 'bypassmailmap')) "第 5 輪繞過 4：mailmap.file 指到 UNC，不執行 git（$(Why 'bypassmailmap')）"
-        Assert ((HasReason 'bypassgitlink' 'network-path') -and $wtBy['bypassgitlink'].Verdict -eq 'keep' -and $wtBy['bypassgitlink'].Modified -eq 0 -and (@($wtBy['bypassgitlink'].ReasonText) -join ' ') -match 'sub\\\.git') "第 5 輪繞過 5：沒列在 .gitmodules 的 gitlink 的 .git 指到 UNC，不執行 git status（$(Why 'bypassgitlink')）"
-        Assert ($repoBy['httpsremote'].RemoteStatus -ne 'error' -and -not (HasReason 'httpsremote' 'network-path') -and -not (HasReason 'httpsremote' 'unverified-paths') -and @($repoBy['httpsremote'].Remotes)[0].Url -match '^https://') "第 5 輪對照：https 遠端的一般專案不被誤判（$(Why 'httpsremote')）"
-        Assert ($rt.scope.default -eq $false -and @($rt.scope.roots).Count -eq 1 -and $rtOut -match '掃描範圍') "第 5 輪：結果與文字輸出列出實際掃描的範圍（$(@($rt.scope.roots) -join ', ')）"
-        foreach ($f in 'bs', 'fs') {
-            $lbl = if ($f -eq 'bs') { '\??\UNC\' } else { '/??/UNC/' }
-            foreach ($n in "b1alt-$f", "b1cwt-$f", "b1wtgd-$f") {
-                Assert ((& $blocked $n) -and $repoBy[$n].RemoteStatus -eq 'error' -and @($repoBy[$n].Branches).Count -eq 0) "第 6 輪 B-1：$n（$lbl）不執行 git，UNC 端的提交沒被讀到（$(Why $n)；$(@($wtBy[$n].ReasonText) -join ' ')）"
-            }
-        }
-        Assert ((@($wtBy['b1alt-bs'].ReasonText) -join ' ') -match 'alternates line 1: not an allowed local path') "第 6 輪 B-1：原因列出 alternates 的行號（$(@($wtBy['b1alt-bs'].ReasonText) -join ' ')）"
-        $prQQ = Run 'remove-worktree.ps1' @('-SessionDir', $rtSession, '-Repo', (Join-Path $gRoot3 'b1wtgd-bs'), '-Prune', '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $gRoot3 'b1wtgd-bs\.git\worktrees\far\gitdir')) -and $prQQ -match 'worktrees/far/gitdir') "第 6 輪 B-1：-Prune -Apply 遇到 \??\UNC\ 的 worktree 紀錄時拒絕、不執行 git（$($prQQ.Trim() -replace '\s+', ' ')）"
-        $caQQ = Run 'clean-project-artifacts.ps1' @('-SessionDir', $rtSession, '-Path', (Join-Path $gRoot3 'b1alt-fs\node_modules'), '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $gRoot3 'b1alt-fs\node_modules\a\i.js')) -and $caQQ -match 'alternates') "第 6 輪 B-1：clean-project-artifacts -Apply 遇到 /??/UNC/ 的 alternates 時略過（$($caQQ.Trim() -replace '\s+', ' ')）"
-        foreach ($n in 'relalt6', 'plainwt6', 'plainwt6-wt') { Assert (-not (& $blocked $n) -and $wtBy.ContainsKey($n)) "第 6 輪對照：$n 不被誤判（$(Why $n)）" }
-        $gpNf = Join-Path $work 'gp-session-en'
-        Run 'scan-git-projects.ps1' @('-SessionDir', $gpNf, '-Roots', $rtStale, '-RecentDays', '0', '-Lang', 'en') | Out-Null
-        $gpN = Read-PccJson (Join-Path $gpNf 'git-projects.json')
-        $nfW = @($gpN.repos)[0].Worktrees[0]
-        Assert (@($nfW.Reasons) -contains 'remote-stale' -and (@($nfW.ReasonText) -join ' ') -notmatch '[一-鿿]' -and $gpN.remoteData.note -notmatch '[一-鿿]') "英文的原因與說明沒有中文（$(@($nfW.Reasons) -join ', ')）"
-
-        Write-Host '== 逾時的 git 指令會被結束 =='
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $slow = Invoke-PccGit -Repo $gClean -Arguments @('-c', 'alias.pccslow=!sleep 60', 'pccslow') -TimeoutSeconds 2
-        $sw.Stop()
-        Assert ($slow.TimedOut -and $sw.Elapsed.TotalSeconds -lt 30) "逾時後結束程序（$([math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒）"
-
-        Write-Host '== clean-project-artifacts：預覽、執行、拒絕沒被忽略的資料夾 =='
-        $nmDir = Join-Path $gArt 'node_modules'
-        $caOut = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir)
-        Assert ((Test-Path $nmDir) -and $caOut -match '預覽') "預設只預覽（$($caOut.Trim() -replace '\s+', ' ')）"
-        Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir, '-Apply') | Out-Null
-        Assert (-not (Test-Path $nmDir)) '加 -Apply 刪除被忽略的 node_modules'
-        Assert ((Test-Path (Join-Path $gArt '.env')) -and (Test-Path (Join-Path $gArt 'package.json'))) '.env 與專案檔保留'
-        $artAct = @(Read-PccActions $gpSession | Where-Object { $_.category -eq 'project-artifacts' -and $_.result -eq 'done' })
-        Assert ($artAct.Count -eq 1 -and $artAct[0].reversible -eq 'reinstall' -and $artAct[0].undoHint -match 'npm install') '動作紀錄寫明重新產生的方式'
-        $nmDir2 = Join-Path $gNm 'node_modules'
-        $caOut2 = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', $nmDir2, '-Apply')
-        Assert ((Test-Path $nmDir2) -and $caOut2 -match '\.gitignore') "沒被 .gitignore 排除的 node_modules 不刪（$($caOut2.Trim() -replace '\s+', ' ')）"
-        $caOut3 = Run 'clean-project-artifacts.ps1' @('-SessionDir', $gpSession, '-Path', (Join-Path $gClean 'README.md'), '-Apply')
-        Assert ((Test-Path (Join-Path $gClean 'README.md')) -and $caOut3 -match '不是資料夾') '不是資料夾的路徑不刪'
-
-        Write-Host '== remove-worktree：只移除乾淨的 worktree，不動主資料夾 =='
-        $rwMain = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gClean, '-Apply')
-        Assert ((Test-Path (Join-Path $gClean 'README.md')) -and $rwMain -match '主資料夾') "拒絕移除專案的主資料夾（$($rwMain.Trim() -replace '\s+', ' ')）"
-        $rwDirty = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gWtDirty, '-Apply')
-        Assert ((Test-Path (Join-Path $gWtDirty 'README.md')) -and $rwDirty -match '未提交的修改') "拒絕移除有修改的 worktree（$($rwDirty.Trim() -replace '\s+', ' ')）"
-        $rwPrev = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gFeat)
-        Assert ((Test-Path $gFeat) -and $rwPrev -match '預覽' -and $rwPrev -match 'feat') "預設只預覽，並說明分支會保留（$($rwPrev.Trim() -replace '\s+', ' ')）"
-        Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Path', $gFeat, '-Apply') | Out-Null
-        Assert (-not (Test-Path $gFeat)) '加 -Apply 移除乾淨的 worktree'
-        Assert ((G -C $gWt branch --list feat) -match 'feat') '移除 worktree 後分支還在'
-        $rwAct = @(Read-PccActions $gpSession | Where-Object { $_.action -eq 'worktree-remove' -and $_.result -eq 'done' })
-        Assert ($rwAct.Count -eq 1 -and $rwAct[0].reversible -eq 'yes' -and $rwAct[0].undoHint -match 'worktree add') '動作紀錄附上重新建立 worktree 的指令'
-        $prPrev = Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Repo', $gWt, '-Prune')
-        Assert ($prPrev -match 'wtrepo-gone' -and (G -C $gWt worktree list --porcelain) -match 'wtrepo-gone') "-Prune 預覽列出要清除的紀錄但不動（$($prPrev.Trim() -replace '\s+', ' ')）"
-        Run 'remove-worktree.ps1' @('-SessionDir', $gpSession, '-Repo', $gWt, '-Prune', '-Apply') | Out-Null
-        Assert ((G -C $gWt worktree list --porcelain) -notmatch 'wtrepo-gone') '-Prune -Apply 清除資料夾已不在的 worktree 紀錄'
-        Write-Host '== 回歸：junction、showUntrackedFiles=no、repo 設定裡的指令、產物裡的 .git =='
-        $gRoot2 = Join-Path $work 'gitroot2'; New-Item -ItemType Directory -Path $gRoot2 | Out-Null; $gRoot2 = Get-PccResolved $gRoot2
-        # B1：worktree 裡被忽略的 logs 是指向外部資料夾的 junction
-        $lnRepo = New-TestRepo 'linkrepo' -Root $gRoot2
-        $lnWt = Join-Path $gRoot2 'linkrepo-wt'
-        G -C $lnRepo worktree add -q -b linkwt $lnWt | Out-Null
-        [IO.File]::WriteAllText((Join-Path $lnWt '.gitignore'), "logs/`n")
-        G -C $lnWt add -A | Out-Null; G -C $lnWt commit -q -m ignore-logs | Out-Null
-        $outside = Join-Path $work 'outside-data'; New-Item -ItemType Directory -Path $outside | Out-Null
-        [IO.File]::WriteAllText((Join-Path $outside 'keep.txt'), 'precious')
-        New-Item -ItemType Junction -Path (Join-Path $lnWt 'logs') -Target $outside | Out-Null
-        # B2：repo 設了 status.showUntrackedFiles=no，worktree 裡有未追蹤的檔案
-        $huRepo = New-TestRepo 'hideuntracked' -Root $gRoot2
-        G -C $huRepo config status.showUntrackedFiles no | Out-Null
-        $huWt = Join-Path $gRoot2 'hideuntracked-wt'
-        G -C $huRepo worktree add -q -b huwt $huWt | Out-Null
-        [IO.File]::WriteAllText((Join-Path $huWt 'notes.txt'), 'only here')
-        # B3：repo 設定裡的 core.fsmonitor、filter 都會執行指令；掃描不能執行它們
-        $fmRepo = New-TestRepo 'cmdrepo' -Root $gRoot2 -Files @{ 'README.md' = 'hi'; 'a.txt' = 'a'; '.gitattributes' = "*.txt filter=evil`n" }
-        $mkFs = Join-Path $work 'marker-fsmonitor.txt'; $mkFi = Join-Path $work 'marker-filter.txt'
-        G -C $fmRepo config core.fsmonitor "echo ran > '$($mkFs -replace '\\', '/')'; exit 1 #" | Out-Null
-        G -C $fmRepo config filter.evil.clean "echo ran > '$($mkFi -replace '\\', '/')'; cat" | Out-Null
-        # 改掉修改時間，git status 就得重新讀檔案內容（會用到 clean filter）
-        (Get-Item -LiteralPath (Join-Path $fmRepo 'a.txt')).LastWriteTime = (Get-Date).AddMinutes(-10)
-        # B4：被忽略的 node_modules 裡有另一個只在本機、有提交的 git 專案
-        $naRepo = New-TestRepo 'nestedart' -Root $gRoot2 -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n" }
-        $inner = Join-Path $naRepo 'node_modules\dep'; New-Item -ItemType Directory -Path $inner -Force | Out-Null
-        G -C $inner -c init.defaultBranch=main init -q | Out-Null
-        [IO.File]::WriteAllText((Join-Path $inner 'index.js'), 'local work'); G -C $inner add -A | Out-Null; G -C $inner commit -q -m local-only | Out-Null
-        # 建議 3：乾淨的 worktree，被忽略的 logs 會一起刪掉，預覽要列出
-        $plRepo = New-TestRepo 'plainrepo' -Root $gRoot2
-        $plWt = Join-Path $gRoot2 'plainrepo-wt'
-        G -C $plRepo worktree add -q -b plainwt $plWt | Out-Null
-        [IO.File]::WriteAllText((Join-Path $plWt '.gitignore'), "logs/`n")
-        G -C $plWt add -A | Out-Null; G -C $plWt commit -q -m ignore-logs | Out-Null
-        New-Item -ItemType Directory -Path (Join-Path $plWt 'logs') | Out-Null
-        [IO.File]::WriteAllBytes((Join-Path $plWt 'logs\app.log'), (New-Object byte[] 3000))
-        # 建議 1：worktree 本身乾淨，但它的 git 管理資料夾（.git\worktrees\<名稱>）裡有指向外部的 junction
-        $gdRepo = New-TestRepo 'gitdirlink' -Root $gRoot2
-        $gdWt = Join-Path $gRoot2 'gitdirlink-wt'; $gdGone = Join-Path $gRoot2 'gitdirlink-gone'
-        G -C $gdRepo worktree add -q -b gdwt $gdWt | Out-Null
-        G -C $gdRepo worktree add -q -b gdgone $gdGone | Out-Null
-        $outside2 = Join-Path $work 'outside-data2'; New-Item -ItemType Directory -Path $outside2 | Out-Null
-        [IO.File]::WriteAllText((Join-Path $outside2 'keep.txt'), 'precious')
-        New-Item -ItemType Junction -Path (Join-Path $gdRepo '.git\worktrees\gitdirlink-wt\evil') -Target $outside2 | Out-Null
-        New-Item -ItemType Junction -Path (Join-Path $gdRepo '.git\worktrees\gitdirlink-gone\evil') -Target $outside2 | Out-Null
-        Remove-PccTree -Path $gdGone
-        # 建議 5：被忽略的 node_modules 裡有 bare repo（沒有 .git，只有 HEAD、objects、refs）
-        $brRepo = New-TestRepo 'barenest' -Root $gRoot2 -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n" }
-        $brInner = Join-Path $brRepo 'node_modules\mirror.git'
-        G -c init.defaultBranch=main init -q --bare $brInner | Out-Null
-        G -C $brRepo push -q $brInner main | Out-Null
-
-        $rgSession = Join-Path $work 'gp-session-regress'
-        $rgOut = Run 'scan-git-projects.ps1' @('-SessionDir', $rgSession, '-Roots', $gRoot2, '-RecentDays', '0', '-MinArtifactMB', '0')
-        $rg = Read-PccJson (Join-Path $rgSession 'git-projects.json')
-        $wtBy = @{}; $repoBy = @{}
-        foreach ($r in @($rg.repos)) { $repoBy[(Split-Path $r.MainPath -Leaf)] = $r; foreach ($w in @($r.Worktrees)) { $wtBy[(Split-Path $w.Path -Leaf)] = $w } }
-        Assert ($null -ne $rg -and $wtBy.ContainsKey('linkrepo-wt')) "回歸掃描產生結果（輸出：$($rgOut.Trim() -replace '\s+', ' ')）"
-        Assert ($wtBy['linkrepo-wt'].Verdict -ne 'removable' -and (HasReason 'linkrepo-wt' 'links')) "B1：worktree 裡有 junction 時不判為可移除（$(Why 'linkrepo-wt')）"
-        Assert ($wtBy['hideuntracked-wt'].Verdict -ne 'removable' -and (HasReason 'hideuntracked-wt' 'untracked')) "B2：showUntrackedFiles=no 時仍看得到未追蹤的檔案（$(Why 'hideuntracked-wt')）"
-        Assert (-not (Test-Path -LiteralPath $mkFs)) 'B3：掃描不會執行 repo 設定的 core.fsmonitor'
-        Assert (-not (Test-Path -LiteralPath $mkFi)) 'B3：掃描不會執行 repo 設定的 filter（clean）'
-        Assert ($wtBy['nestedart'].Verdict -ne 'removable' -and (HasReason 'nestedart' 'nested-repos') -and @($wtBy['nestedart'].Artifacts).Count -eq 0) "B4：產物資料夾裡有 .git 時主資料夾不判為可移除、產物不列出（$(Why 'nestedart')）"
-        Assert ($repoBy['plainrepo'].RemoteStatus -eq 'recorded' -and $wtBy['plainrepo-wt'].Verdict -eq 'removable') "對照：沒有問題的 worktree 仍判為可移除（$(Why 'plainrepo-wt')）"
-        Assert ($wtBy['barenest'].Verdict -ne 'removable' -and (HasReason 'barenest' 'nested-repos') -and @($wtBy['barenest'].Artifacts).Count -eq 0) "建議 5：產物資料夾裡有 bare repo 時主資料夾不判為可移除、產物不列出（$(Why 'barenest')）"
-
-        $gd = Get-PccGitGuard -Repo $fmRepo
-        $cfg = @($gd.Config)
-        Assert ($gd.Ok -and @($cfg | Where-Object { $_ -like 'filter.evil.clean=*' }).Count -eq 1 -and -not ($cfg -match 'echo ran')) "B3：repo 設定的 filter 被覆寫成空值（$($cfg -join ' ')）"
-        # 建議 3：已暫存的子模組指標變更。第 5 輪起 status 完全不碰子模組（--ignore-submodules=all），改由索引裡的 gitlink 數量判斷保留
-        $smLib = New-TestRepo 'smlib' -Root $gRoot2 -NoRemote
-        $smRepo = New-TestRepo 'smparent' -Root $gRoot2 -NoRemote
-        G -C $smRepo -c protocol.file.allow=always submodule add -q $smLib lib | Out-Null
-        G -C $smRepo commit -q -m add-sub | Out-Null
-        $smBase = Get-PccWorktreeState -Path $smRepo
-        [IO.File]::WriteAllText((Join-Path $smRepo 'lib\new.txt'), 'n'); G -C (Join-Path $smRepo 'lib') add -A | Out-Null; G -C (Join-Path $smRepo 'lib') commit -q -m sub-more | Out-Null
-        G -C $smRepo add lib | Out-Null
-        $smState = Get-PccWorktreeState -Path $smRepo
-        Assert ($smBase.Ok -and $smBase.Gitlinks -eq 1 -and $smState.Ok -and $smState.Gitlinks -eq 1) "建議 3：有子模組（gitlink）時 Gitlinks 大於 0，掃描與移除都會保留（之前 $($smBase.Gitlinks)、之後 $($smState.Gitlinks)）"
-        $smWt = Join-Path $gRoot2 'smparent-wt'; G -C $smRepo worktree add -q -b smwt $smWt | Out-Null
-        $rwSm = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $smWt, '-Apply')
-        Assert ((Test-Path -LiteralPath $smWt) -and $rwSm -match 'gitlink') "第 5 輪：索引裡有 gitlink 的 worktree 拒絕移除（$($rwSm.Trim() -replace '\s+', ' ')）"
-
-        $rwLink = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $lnWt, '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $outside 'keep.txt')) -and (Test-Path -LiteralPath $lnWt) -and $rwLink -match 'junction') "B1：有 junction 的 worktree 拒絕移除，外部資料還在（$($rwLink.Trim() -replace '\s+', ' ')）"
-        $rwHu = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $huWt, '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $huWt 'notes.txt')) -and $rwHu -match '未追蹤') "B2：showUntrackedFiles=no 時仍拒絕移除有未追蹤檔案的 worktree（$($rwHu.Trim() -replace '\s+', ' ')）"
-        $caNa = Run 'clean-project-artifacts.ps1' @('-SessionDir', $rgSession, '-Path', (Join-Path $naRepo 'node_modules'), '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $inner '.git')) -and (Test-Path -LiteralPath (Join-Path $inner 'index.js')) -and $caNa -match '其他 git 專案' -and [regex]::Matches($caNa, [regex]::Escape((Join-Path $inner '.git'))).Count -eq 1) "B4：產物資料夾裡有 .git 時不刪，.git 只列一次（$($caNa.Trim() -replace '\s+', ' ')）"
-        $rwGd = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $gdWt, '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $outside2 'keep.txt')) -and (Test-Path -LiteralPath $gdWt) -and $rwGd -match 'junction') "建議 1：git 管理資料夾裡有 junction 時拒絕移除 worktree（$($rwGd.Trim() -replace '\s+', ' ')）"
-        $prGd = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Repo', $gdRepo, '-Prune', '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $outside2 'keep.txt')) -and (G -C $gdRepo worktree list --porcelain) -match 'gitdirlink-gone' -and $prGd -match 'junction') "建議 1：-Prune 要刪的管理資料夾裡有 junction 時拒絕（$($prGd.Trim() -replace '\s+', ' ')）"
-        $caBr = Run 'clean-project-artifacts.ps1' @('-SessionDir', $rgSession, '-Path', (Join-Path $brRepo 'node_modules'), '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $brInner 'HEAD')) -and $caBr -match '其他 git 專案') "建議 5：產物資料夾裡有 bare repo 時不刪（$($caBr.Trim() -replace '\s+', ' ')）"
-        $rwPl = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $plWt)
-        Assert ((Test-Path -LiteralPath $plWt) -and $rwPl -match 'logs' -and $rwPl -match '3 KB' -and $rwPl -match '可重新產生') "建議 3：預覽列出會一起刪掉的被忽略資料夾與大小（$($rwPl.Trim() -replace '\s+', ' ')）"
-        Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $plWt, '-Apply') | Out-Null
-        Assert (-not (Test-Path -LiteralPath $plWt)) '對照：沒有問題的 worktree 加 -Apply 會移除'
-        Assert (-not (Test-Path -LiteralPath $mkFs) -and -not (Test-Path -LiteralPath $mkFi)) 'B3：全部做完後仍沒有任何標記檔'
-        Write-Host '== 第 4 輪：執行 git 前的網路路徑預檢 =='
-        $toUnc2 = { param($p) '//localhost/' + $p.Substring(0, 1) + '$/' + ($p.Substring(3) -replace '\\', '/') }
-        Assert (@(Get-PccGitNetworkRisk -Path $gClean).Count -eq 0 -and @(Get-PccGitNetworkRisk -Path $plRepo).Count -eq 0) '一般的本機專案沒有網路路徑'
-        Assert ((Test-PccPathRemote '\\srv\share\x') -and (Test-PccPathRemote '//srv/share') -and (Test-PccPathRemote '\\?\UNC\srv\share') -and (Test-PccPathRemote 'file://srv/share/x') -and -not (Test-PccPathRemote 'file:///C:/x') -and -not (Test-PccPathRemote '\\?\C:\Windows') -and -not (Test-PccPathRemote $work)) 'UNC、帶主機的 file:// 判為網路路徑，本機路徑不是'
-        $nrRepo = Join-Path $work 'netcheck'; G -c init.defaultBranch=main init -q $nrRepo | Out-Null
-        $nrCfg = Join-Path $nrRepo '.git\config'; $nrBase = [IO.File]::ReadAllText($nrCfg)
-        $nrCase = {
-            param([string]$Extra, [string]$Expect, [string]$Name)
-            [IO.File]::WriteAllText($nrCfg, $nrBase + $Extra)
-            $got = @(Get-PccGitNetworkRisk -Path (Join-Path $nrRepo 'sub\dir'))
-            Assert (($got -join ' | ') -match $Expect) "預檢找出$Name（$($got -join ' | ')）"
-        }
-        $sepMsg = 'line \d+: two consecutive path separators'
-        & $nrCase "[core]`n`texcludesFile = ""\\\\srv\\share\\ex""`n" $sepMsg '引號裡跳脫的 core.excludesFile'
-        & $nrCase "[core]`n`tattributesFile = //srv/a`n" $sepMsg ' core.attributesFile'
-        & $nrCase "[core]`n`tworktree = \`n//srv/w`n" 'continuation' '用接續行寫的 core.worktree'
-        & $nrCase "[includeIf ""gitdir:never/""]`n`tpath = //srv/inc.cfg`n" $sepMsg '條件不成立的 includeIf 也檢查'
-        $nrInc = Join-Path $work 'netcheck-inc.cfg'; [IO.File]::WriteAllText($nrInc, "[core]`n`thooksPath = \\\\srv\\hooks`n")
-        & $nrCase "[include]`n`tpath = $($nrInc -replace '\\', '/')`n" 'netcheck-inc\.cfg line 2' '本機 include 檔裡的 core.hooksPath'
-        # 第 5 輪：極保守規則（每個繞過方式與「任何值含連續兩個分隔字元」）
-        & $nrCase "[core]`n# note \`n[include]`n`tpath = //localhost/C$/x/inc.cfg`n" 'continuation' '以反斜線結尾的註解行'
-        & $nrCase "[core]`n`tbare = false ; x \`n[include]`n`tpath = //localhost/C$/x/inc.cfg`n" 'continuation' '值後面的 ; 註解以反斜線結尾'
-        & $nrCase "[include]`n`tpath = %(prefix)///localhost/C$/x/inc.cfg`n" 'prefix' ' %(prefix) 開頭的路徑'
-        & $nrCase "[include]`n`tpath = /\\localhost\\C$\\x\\inc.cfg`n" $sepMsg ' /\主機\分享'
-        & $nrCase "[mailmap]`n`tfile = \\\\127.0.0.1\\C$\\x\\mm`n" $sepMsg ' mailmap.file'
-        & $nrCase "[user]`n`tname = a//b`n" $sepMsg '任何設定值裡的連續兩個斜線'
-        & $nrCase "[alias]`n`tx = !echo a\\\\b`n" $sepMsg '任何設定值裡跳脫後的連續兩個反斜線'
-        & $nrCase "[remote ""o""]`n`turl = file:///C:/x/repo.git`n" 'file:' ' file: 網址'
-        & $nrCase "[core]`n`tbare`n[weird`n" 'unsupported' '看不懂的區段標頭'
-        [IO.File]::WriteAllText($nrCfg, $nrBase + "[remote ""o""]`n`turl = https://github.com/example/x.git`n`tpushurl = git@github.com:example/x.git`n[http]`n`tproxy = http://127.0.0.1:8080`n")
-        Assert (@(Get-PccGitNetworkRisk -Path $nrRepo).Count -eq 0) "https、ssh、http 網址不被誤判（$(@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' | ')）"
-        # 第 6 輪：白名單
-        $qqU = '\??\UNC\127.0.0.1\c$\x'; $qqF = '/??/UNC/127.0.0.1/c$/x'
-        foreach ($v in @($qqU, $qqF, '//localhost/c$/x', '\\127.0.0.1\c$\x', 'Z:x', '%(prefix)/x', '~user/x', 'C:\x::$DATA', 'C:\GLOBALROOT\x', 'a|b', " C:\x", "C:\x`r")) {
-            $sr = Resolve-PccSafeGitPath -Value $v -Bases @($work) -AllowTilde
-            Assert ($sr.Why -and -not $sr.Path) "白名單擋下 [$($v -replace "`r", '\r')]（$($sr.Why)）"
-        }
-        foreach ($v in @('C:\Windows', 'C:/Windows/System32', 'rel/sub', '..\x', '~/x')) {
-            $sr = Resolve-PccSafeGitPath -Value $v -Bases @($work) -AllowTilde
-            Assert (-not $sr.Why -and $sr.Path -match '^[A-Za-z]:\\') "白名單接受本機路徑 [$v]（$($sr.Path)）"
-        }
-        Assert ($null -eq (Get-PccSafeGitOutputPath '//127.0.0.1/c$/x') -and $null -eq (Get-PccSafeGitOutputPath $qqU) -and (Get-PccSafeGitOutputPath ($work -replace '\\', '/'))) 'git 輸出的 UNC 路徑不會被開啟或還原'
-        & $nrCase "[core]`n`texcludesFile = Z:x`n" 'drive-relative' ' Z:x 磁碟相對路徑'
-        & $nrCase "[core]`n`tworktree = \\??\\UNC\\127.0.0.1\\c$\\x`n" 'device path' ' core.worktree 用 \??\UNC\'
-        & $nrCase "[core]`n`tworktree = /??/UNC/127.0.0.1/c$/x`n" 'device path' ' core.worktree 用 /??/UNC/'
-        & $nrCase "[user]`n`tname = a\\\\.\\\\b`n" 'device path' '設定值裡的 \\.\'
-        & $nrCase "[core]`n`tattributesFile = ""%""""(prefix)/x""`n" 'prefix' '去引號後才出現的 %(prefix)'
-        [IO.File]::WriteAllText($nrCfg, $nrBase + "[user]`n`tname = a`0b`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path (Join-Path $nrRepo 'sub\dir')) -join ' ') -match 'NUL') '設定檔含 NUL 時判為無法確認'
-        [IO.File]::WriteAllText($nrCfg, $nrBase + "[include]`n`tpath = //localhost/C$/x.cfg`n", [Text.Encoding]::Unicode)
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'UTF-16') 'UTF-16 的設定檔判為無法確認'
-        [IO.File]::WriteAllText($nrCfg, $nrBase)
-        New-Item -ItemType Directory -Path (Join-Path $nrRepo '.git\objects\info') -Force | Out-Null
-        $nrAlt = Join-Path $nrRepo '.git\objects\info\alternates'
-        [IO.File]::WriteAllBytes($nrAlt, [byte[]](@(0xFF, 0xFE) + [Text.Encoding]::ASCII.GetBytes("C:/nowhere/objects`n\\127.0.0.1\c$\x\objects`n")))
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'UTF-16') 'B-2：開頭是 UTF-16 BOM 的 alternates 判為無法確認'
-        [IO.File]::WriteAllText($nrAlt, "C:/nowhere/objects`r`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'alternates line 1: not an allowed local path: has leading or trailing whitespace') "alternates 行尾的 \r 視為內容，判為無法確認（$(@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ')）"
-        [IO.File]::WriteAllText($nrAlt, "$qqU`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'alternates line 1') 'alternates 用 \??\UNC\ 判為無法確認'
-        Remove-Item -LiteralPath $nrAlt
-        # subst：指到本機資料夾的磁碟代號可以接受；指到網路位置的要擋（subst 不接受 UNC 時略過）
-        $freeL = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
-        if ($freeL) {
-            $sbDir = Join-Path $work 'subst-target'; New-Item -ItemType Directory -Path $sbDir | Out-Null
-            & subst.exe "$($freeL):" $sbDir 2>&1 | Out-Null
-            try {
-                if (Test-Path "$($freeL):\") {
-                    Assert ($null -eq (Get-PccUnsafePathReason "$($freeL):\x")) "subst 到本機資料夾的磁碟（$($freeL):）可以接受"
-                } else { Write-Host "  （略過：無法建立 subst 磁碟）" }
-            } finally { & subst.exe "$($freeL):" /D 2>&1 | Out-Null }
-            # 磁碟檢查的結果在同一次執行內會快取；換一個 subst 目標前先清掉
-            $script:PccDriveCheck = @{}
-            $freeL2 = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
-            $sbOut = & subst.exe "$($freeL2):" '\\127.0.0.1\c$' 2>&1 | Out-String
-            try {
-                if ([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -eq "$($freeL2):\" }) {
-                    Assert ([bool](Get-PccUnsafePathReason "$($freeL2):\x")) "subst 到網路位置的磁碟（$($freeL2):）不接受（$(Get-PccUnsafePathReason "$($freeL2):\x")）"
-                } else { Write-Host "  （略過：subst 不接受網路路徑：$($sbOut.Trim())）" }
-            } finally { & subst.exe "$($freeL2):" /D 2>&1 | Out-Null; $script:PccDriveCheck = @{} }
-        } else { Write-Host '  （略過：沒有空的磁碟代號可以測 subst）' }
-        $nrGd = Join-Path $work 'netcheck-gd'; New-Item -ItemType Directory -Path $nrGd | Out-Null
-        [IO.File]::WriteAllText((Join-Path $nrGd '.git'), "gitdir: /\localhost\C$\x\.git`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrGd) -join ' ') -match 'not an allowed local path') '.git 檔的 gitdir 用 /\主機 也擋下'
-        Assert ((Test-PccPathRemote '/\localhost\C$\x') -and (Test-PccPathRemote '\/localhost/C$')) 'Test-PccPathRemote：一個斜線加一個反斜線也算 UNC'
-        # mailmap：Invoke-PccGit 覆寫 log.mailmap、mailmap.file、mailmap.blob，repo 設定的 mailmap.file 不會被讀
-        $mmRepo = Join-Path $work 'mailmaprepo'; G -c init.defaultBranch=main init -q $mmRepo | Out-Null
-        [IO.File]::WriteAllText((Join-Path $mmRepo 'a.txt'), 'a'); G -C $mmRepo add -A | Out-Null; G -C $mmRepo commit -q -m a | Out-Null
-        $mmName = (G -C $mmRepo log -1 --format=%an | Out-String).Trim(); $mmMail = (G -C $mmRepo log -1 --format=%ae | Out-String).Trim()
-        $mmFile = Join-Path $work 'mm.txt'; [IO.File]::WriteAllText($mmFile, "Mapped <$mmMail>`n")
-        G -C $mmRepo config mailmap.file ($mmFile -replace '\\', '/') | Out-Null
-        Assert ((G -C $mmRepo log -1 --format=%aN | Out-String).Trim() -eq 'Mapped') '對照：git 本身會讀 mailmap.file'
-        $mmG = Invoke-PccGit -Repo $mmRepo -Arguments @('log', '-1', '--format=%aN')
-        Assert ($mmG.Code -eq 0 -and $mmG.Out.Trim() -eq $mmName -and $mmName -ne 'Mapped') "Invoke-PccGit 不讀 repo 設定的 mailmap.file（$($mmG.Out.Trim())）"
-        # 預設掃描範圍：只找開發資料夾，下載、OneDrive 等排除
-        $fpr = Join-Path $work 'fake-profile'
-        foreach ($d in 'source', 'Code\inner', 'Downloads\GitHub', 'OneDrive\Documents\GitHub', 'Desktop', 'Videos') { New-Item -ItemType Directory -Path (Join-Path $fpr $d) -Force | Out-Null }
-        $fdr = Join-Path $work 'fake-drive'; foreach ($d in 'src', 'Downloads', 'Users') { New-Item -ItemType Directory -Path (Join-Path $fdr $d) -Force | Out-Null }
-        $dfr = Get-PccGitDefaultRoots -UserProfile $fpr -Documents (Join-Path $fpr 'OneDrive\Documents') -DriveRoots @($fdr) -Excluded @((Join-Path $fpr 'Downloads'), (Join-Path $fpr 'OneDrive'))
-        $workR = Get-PccResolved $work
-        $dfRoots = @($dfr.Roots | ForEach-Object { $_.Substring($workR.Length).TrimStart('\') })
-        Assert (($dfRoots -join '|') -eq 'fake-profile\source|fake-profile\Code|fake-drive\src' -and @($dfr.Skipped | Where-Object Reason -eq 'excluded').Count -eq 1) "預設範圍只含開發資料夾，下載與 OneDrive 裡的不掃（$($dfRoots -join ', ')；略過 $(@($dfr.Skipped).Count)）"
-        $scR = Join-Path $work 'scope-root'
-        foreach ($n in 'Downloads\dlrepo', 'Desktop\dkrepo', 'OneDrive\odrepo', 'OneDrive - Contoso\odcrepo') { $d = Join-Path $scR $n; New-Item -ItemType Directory -Path $d -Force | Out-Null; G -C $d -c init.defaultBranch=main init -q | Out-Null }
-        New-Item -ItemType Directory -Path (Join-Path $scR 'ok') | Out-Null; New-TestRepo 'okrepo' -Root (Join-Path $scR 'ok') -NoRemote | Out-Null
-        $scS = Join-Path $work 'gp-session-scope'
-        $scOut = Run 'scan-git-projects.ps1' @('-SessionDir', $scS, '-Roots', $scR, '-RecentDays', '0')
-        $scJ = Read-PccJson (Join-Path $scS 'git-projects.json')
-        Assert ((@($scJ.repos | ForEach-Object { Split-Path $_.MainPath -Leaf }) -join ',') -eq 'okrepo' -and @($scJ.scope.excludedNames) -contains 'Downloads') "-Roots 底下的 Downloads、Desktop、OneDrive、OneDrive - 公司名 也不進入（$(@($scJ.repos | ForEach-Object MainPath) -join ', ')）"
-        [IO.File]::WriteAllText($nrCfg, $nrBase)
-        New-Item -ItemType Directory -Path (Join-Path $nrRepo '.git\objects\info') -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $nrRepo '.git\objects\info\alternates'), "//srv/share/objects`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'alternates') '預檢找出 objects/info/alternates'
-        Remove-Item -LiteralPath (Join-Path $nrRepo '.git\objects\info\alternates')
-        New-Item -ItemType Directory -Path (Join-Path $nrRepo '.git\worktrees\far') -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $nrRepo '.git\worktrees\far\gitdir'), "//srv/share/far/.git`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'worktrees/far/gitdir') '預檢找出位在網路上的其他 worktree 紀錄'
-        Remove-Item -LiteralPath (Join-Path $nrRepo '.git\worktrees') -Recurse -Force
-        [IO.File]::WriteAllText((Join-Path $nrRepo '.gitmodules'), "[submodule ""m""]`n`tpath = mod`n`turl = x`n")
-        New-Item -ItemType Directory -Path (Join-Path $nrRepo 'mod') | Out-Null
-        [IO.File]::WriteAllText((Join-Path $nrRepo 'mod\.git'), "gitdir: //srv/share/m.git`n")
-        Assert ((@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ') -match 'submodule \.git \(mod\) line 1') "預檢找出子模組 .git 檔指到網路（$(@(Get-PccGitNetworkRisk -Path $nrRepo) -join ' ')）"
-        $nrG = Invoke-PccGit -Repo $nrRepo -Arguments @('status')
-        Assert ($nrG.Code -ne 0 -and $nrG.Err -match '^network-path') "Invoke-PccGit 遇到網路路徑時不執行 git（$($nrG.Err)）"
-        # remove-worktree、-Prune、clean-project-artifacts 也先預檢
-        $nwRepo = New-TestRepo 'netwt' -Root $gRoot2 -Files @{ 'package.json' = '{}'; '.gitignore' = "node_modules/`n" }
-        New-Item -ItemType Directory -Path (Join-Path $nwRepo 'node_modules\a') -Force | Out-Null; [IO.File]::WriteAllText((Join-Path $nwRepo 'node_modules\a\i.js'), 'x')
-        $nwWt = Join-Path $gRoot2 'netwt-wt'; G -C $nwRepo worktree add -q -b nwt $nwWt | Out-Null
-        [IO.File]::AppendAllText((Join-Path $nwRepo '.git\config'), "[core]`n`texcludesFile = $(& $toUnc2 (Join-Path $work 'nope-excludes'))`n")
-        $rwNet = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Path', $nwWt, '-Apply')
-        Assert ((Test-Path -LiteralPath $nwWt) -and $rwNet -match 'config line \d+') "remove-worktree 遇到網路路徑時拒絕且不執行 git（$($rwNet.Trim() -replace '\s+', ' ')）"
-        $prNet = Run 'remove-worktree.ps1' @('-SessionDir', $rgSession, '-Repo', $nwRepo, '-Prune', '-Apply')
-        Assert ($prNet -match 'config line \d+') "-Prune 遇到網路路徑時拒絕（$($prNet.Trim() -replace '\s+', ' ')）"
-        $caNet = Run 'clean-project-artifacts.ps1' @('-SessionDir', $rgSession, '-Path', (Join-Path $nwRepo 'node_modules'), '-Apply')
-        Assert ((Test-Path -LiteralPath (Join-Path $nwRepo 'node_modules\a\i.js')) -and $caNet -match 'config line \d+') "clean-project-artifacts 遇到網路路徑時不刪（$($caNet.Trim() -replace '\s+', ' ')）"
-        foreach ($k in $gitEnv.Keys) { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
-    } else { Write-Host '  （略過：這台電腦沒有 git）' }
+            if (Test-Path "$($freeL):\") { Assert ($null -eq (Get-PccUnsafePathReason "$($freeL):\x")) "subst 到本機資料夾的磁碟（$($freeL):）可以接受" }
+            else { Write-Host '  （略過：無法建立 subst 磁碟）' }
+        } finally { & subst.exe "$($freeL):" /D 2>&1 | Out-Null }
+        # 磁碟檢查的結果在同一次執行內會快取；換一個 subst 目標前先清掉
+        $script:PccDriveCheck = @{}
+        $freeL2 = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") })[0]
+        $sbOut = & subst.exe "$($freeL2):" '\\127.0.0.1\c$' 2>&1 | Out-String
+        try {
+            if ([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -eq "$($freeL2):\" }) {
+                Assert ([bool](Get-PccUnsafePathReason "$($freeL2):\x")) "subst 到網路位置的磁碟（$($freeL2):）不接受（$(Get-PccUnsafePathReason "$($freeL2):\x")）"
+            } else { Write-Host "  （略過：subst 不接受網路路徑：$($sbOut.Trim())）" }
+        } finally { & subst.exe "$($freeL2):" /D 2>&1 | Out-Null; $script:PccDriveCheck = @{} }
+    } else { Write-Host '  （略過：沒有空的磁碟代號可以測 subst）' }
 
     Write-Host '== scan-app-data：依通則找快取、舊版本與大型資料 =='
     $fp = Join-Path $work 'fakeprofile'
@@ -1066,10 +683,10 @@ try {
         caches = @([ordered]@{ Display = 'AppData\Local\FakeChat\Code Cache <i>'; Risk = 'A'; Bytes = 300MB; Method = '關閉程式後清除'; Hint = ''; RunningApps = @('FakeChat') })
         oldVersions = @([ordered]@{ Display = 'AppData\Local\ms-playwright\chromium-1091'; Risk = 'B'; Bytes = 400MB; Method = '有較新的版本'; Hint = 'npx playwright uninstall'; RunningApps = @() })
         largeData = @([ordered]@{ Display = '~\.ollama'; Risk = 'B'; Bytes = 20GB; UnusedShare = 0.5; ContainsListed = $false; Hint = 'ollama rm'; RunningApps = @() }) }) (Join-Path $repSession 'app-data.json')
-    Save-PccJson ([ordered]@{ gitFound = $true; scope = [ordered]@{ default = $true; roots = @('D:\src') }; summary = [ordered]@{ repos = 1; worktrees = 2; keep = 1; removable = 1; removableBytes = 1GB; prune = 0; artifactBytes = 500MB }
-        repos = @([ordered]@{ Name = 'proj'; MainPath = 'D:\src\proj'; RemoteStatus = 'recorded'; LastFetch = '2026-12-01T10:00:00+08:00'; UnpushedTotal = 2; StashCount = 1; Worktrees = @(
-            [ordered]@{ Path = 'D:\src\proj'; IsMain = $true; Branch = 'main'; LastCommit = '2026-01-02T03:04:05+08:00'; Verdict = 'keep-artifacts-ok'; Bytes = 2GB; Reasons = @('unpushed'); ReasonText = @('有提交還沒推送到任何遠端'); Artifacts = @([ordered]@{ Path = 'D:\src\proj\node_modules'; Kind = 'Node.js'; Bytes = 500MB }) },
-            [ordered]@{ Path = 'D:\src\proj-feat'; IsMain = $false; Branch = 'feat'; LastCommit = ''; Verdict = 'removable'; Bytes = 1GB; Reasons = @(); ReasonText = @(); Artifacts = @() }) }) }) (Join-Path $repSession 'git-projects.json')
+    Save-PccJson ([ordered]@{ gitRun = $false; scope = [ordered]@{ default = $true; roots = @('D:\src') }; summary = [ordered]@{ projects = 2; bytes = 3GB; artifactBytes = 500MB }
+        projects = @(
+            [ordered]@{ Name = 'proj'; Path = 'D:\src\proj'; GitKind = 'dir'; GitKindText = '.git 是資料夾（一般專案）'; Bytes = 2GB; LastWrite = '2026-01-02T03:04:05+08:00'; Links = 2; Artifacts = @([ordered]@{ Path = 'D:\src\proj\node_modules'; Kind = 'Node.js'; Bytes = 500MB; Rebuild = 'npm install / pnpm install / yarn' }) },
+            [ordered]@{ Name = 'proj-feat'; Path = 'D:\src\proj-feat'; GitKind = 'file'; GitKindText = '.git 是檔案（另外建立的 worktree 或子模組；內容沒有讀）'; Bytes = 1GB; LastWrite = ''; Links = 0; Artifacts = @() }) }) (Join-Path $repSession 'git-projects.json')
     Run 'build-report.ps1' @('-SessionDir', $repSession) | Out-Null
     $rh = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rh -match '系統層項目' -and $rh -match 'Windows\.old &lt;b&gt;' -and $rh -match 'AnalyzeComponentStore') '報告列出系統層項目（有跳脫）與管理員步驟'
@@ -1079,11 +696,11 @@ try {
     Assert ($rh -match '效能設定' -and $rh -match '在設定開啟') '報告列出效能設定與建議'
     Assert ($rh -match '依通則找到的項目' -and $rh -match 'Code Cache &lt;i&gt;' -and $rh -match 'playwright uninstall' -and $rh -match '使用中：FakeChat') '報告列出依通則找到的項目（有跳脫）、官方做法與使用中的程式'
     Assert ($rh -match '掃描範圍（預設的開發資料夾' -and $rh -match '<code>D:\\src</code>') '報告列出 git 掃描的範圍'
-    Assert ($rh -match 'Git 專案與 worktree' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '保留，產物可清' -and $rh -match '未推送的提交 2 個' -and $rh -match 'proj\\node_modules' -and $rh -match '依上次 fetch 的紀錄' -and $rh -match '2026-12-01') '報告列出 git 專案、判斷、未推送的提交、產物與遠端紀錄的日期'
+    Assert ($rh -match 'Git 專案（只列資訊）' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '本工具不對 repo 執行 git，是否已推送請自行確認' -and $rh -match 'proj\\node_modules' -and $rh -match 'npm install' -and $rh -match '2026-01-02' -and $rh -match '2 個連結，未展開' -and $rh -notmatch '可移除') '報告列出 git 專案、大小、產物與最後修改時間，並註明不執行 git'
     Run 'build-report.ps1' @('-SessionDir', $repSession, '-Lang', 'en') | Out-Null
     $rhEn = [IO.File]::ReadAllText((Join-Path $repSession 'report.html'), [Text.Encoding]::UTF8)
     Assert ($rhEn -match 'System items' -and $rhEn -match 'Installed programs' -and $rhEn -match 'Performance settings') '英文報告也有新章節'
-    Assert ($rhEn -match 'Items found by general rules' -and $rhEn -match 'Git repositories and worktrees' -and $rhEn -match 'Keep; artifacts can go') '英文報告也有通則與 git 章節'
+    Assert ($rhEn -match 'Items found by general rules' -and $rhEn -match 'Git repositories \(information only\)' -and $rhEn -match 'does not run git') '英文報告也有通則與 git 章節'
 
     Write-Host '== HTML 報告 =='
     $out = Join-Path $session 'report.html'

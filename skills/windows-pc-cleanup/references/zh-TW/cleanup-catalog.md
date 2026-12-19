@@ -64,7 +64,7 @@
 | `~\.cache\<工具>` | XDG 慣例的工具快取（pip、Hugging Face、uv…） | B | 優先用工具自己的清除指令 |
 | 舊版本 | 同一層只差版本號的資料夾；最新的保留，較舊的只有在 90 天（`-UnusedDays`）內沒有任何檔案變動時才列出 | B | 優先用程式自己的移除功能（見下表）；沒有的話確認不再使用舊版後再刪 |
 | 大型資料 | 使用者資料夾裡超過 500 MB 的點資料夾、`AppData` 裡超過 1 GB 的資料夾，附上 90 天沒動的比例 | B | 只列出給使用者判斷；模型庫、SDK 要用它們自己的工具清 |
-| 專案產物（`scan-git-projects.ps1`） | `node_modules`、`target`、`build`、`bin`／`obj`、`.venv`、`__pycache__`、`vendor`、Unity 的 `Library`、`.terraform`…，**只有**在資料夾名稱與同層的專案檔相符、被 gitignore 排除、裡面沒有被追蹤的檔案時才算 | B | `clean-project-artifacts.ps1`；之後用專案的安裝或建置指令重新產生 |
+| 專案產物（`scan-git-projects.ps1`） | `node_modules`、`target`、`build`、`bin`／`obj`、`.venv`、`__pycache__`、`vendor`、Unity 的 `Library`、`.terraform`…，只依資料夾名稱與同層的專案檔判斷；因為掃描不執行 git，沒有確認是否被 `.gitignore` 排除 | B | 只列出大小。由使用者自己用 git（`git status --ignored`）確認被忽略後自己刪；之後用專案的安裝或建置指令重新產生 |
 
 已知程式與官方做法（列在 `Hint`）：
 
@@ -83,33 +83,25 @@
 
 這是設定，不是要刪除的檔案：讓 Windows 把系統檔以壓縮方式存放。Microsoft 對 Windows 10 1607 的資料顯示可省下約 2.75～4.75 GB。由系統管理員用 `compact.exe /CompactOS:query` 查詢、`compact.exe /CompactOS:always` 開啟、`compact.exe /CompactOS:never` 關閉。只在系統磁碟很小或快滿時建議；讀取系統檔時要解壓縮，舊電腦可能稍慢。本 skill 只回報狀態；查詢指令只有英文輸出能直接判斷，其他語言時改看幾個常見系統檔有沒有被 WOF 壓縮（`likely-compact`／`likely-not-compact`）。
 
-## Git 專案與 worktree（`scan-git-projects.ps1`）
+## Git 專案（`scan-git-projects.ps1`）
 
-| 判斷 | 意思 | 怎麼做 |
-|---|---|---|
-| `keep` | `Reasons` 裡至少有一個原因（未提交、未追蹤、stash、未推送的提交、沒有遠端、只存在本機的被忽略檔案如 `.env`、有其他 worktree 依附、裡面有其他專案（包含藏在 `node_modules` 等被忽略資料夾裡的）、裡面有 junction／符號連結、有分支沒有 upstream、upstream 的 ref 已不存在、遠端追蹤紀錄超過 30 天或時間不明、有提交只在本機的 tag 或其他非分支 ref 上（`local-refs`）、有本機分支沒合併進預設分支（`unmerged-branch`）、分支追蹤的是指回自己的遠端（`self-remote`）、設定裡有網路路徑（`network-path`）、有無法確認安全的 git 設定或指標檔（`unverified-paths`）、索引裡有子模組或巢狀 repo 的指標（gitlink，`nested-repos`）、最近還有在動…） | 不動，告訴使用者原因 |
-| `keep-artifacts-ok` | 資料夾要保留，但裡面被 gitignore 排除的專案產物可以清 | `clean-project-artifacts.ps1` |
-| `removable` | 全部已提交；每個本機分支都在它的 upstream 上（依上次 fetch 的紀錄）且已合併進預設分支；沒有只在本機 tag、notes 或其他非分支 ref 上的提交（`git rev-list --all --not --branches --remotes`，stash 另外算）；沒有只在本機的東西；最近也沒有動 | 另外建立的 worktree：`remove-worktree.ps1`（分支保留）。主資料夾：使用者看過原因後自己刪；沒有腳本會刪除整個專案 |
-| `prune` | 資料夾已經不在的 worktree，只剩 git 的紀錄 | `remove-worktree.ps1 -Repo <專案> -Prune` |
+**這一版完全不執行 git，也不讀 `.git` 裡的任何檔案。** 掃描只從檔案系統列出專案：列舉名稱、讀取大小、屬性與修改時間，不跟進任何 junction／符號連結；不讀 `HEAD`、`config`、`FETCH_HEAD`、refs、索引或 `.git` 檔的內容。先前的版本會先檢查 git 可能讀的每個設定與指標檔再執行 git，但每一輪 review 都找到新的方法，讓 repo 可以使 git（或讀這些檔案的 PowerShell）經 SMB 連到其他電腦（可能送出 NTLM 認證），或執行 repo 裡指定的指令：設定、alternates 與 worktree 紀錄裡的 UNC 與裝置路徑、特殊編碼的檔案、`.git` 裡的檔案符號連結等。專案可能來自別人，所以掃描完全不碰它的內容。
 
-「已推送」指分支的提交都在它 upstream 在本機的遠端追蹤分支上（例如 `refs/remotes/origin/main`），而且目前簽出分支的提交都在某個遠端追蹤分支上。**掃描不 fetch、不使用任何網路協定**：不執行 `fetch`、`ls-remote` 或其他遠端指令，所以結果只和上次 fetch 或 push 一樣新。每個分支的 `UpstreamUpdated` 取該遠端上次 fetch 的時間與該 ref 的 reflog（`.git/logs/refs/remotes/...`）修改時間中較新的一個，不知道時是空的；遠端上次 fetch 的時間來自每一份 `FETCH_HEAD`（主資料夾在 `.git`，其他 worktree 在 `.git/worktrees/<名稱>`），只算給檔案裡記錄的網址所對應的遠端。`LastFetch` 是其中最新的；JSON 的 `remoteData.note` 與文字輸出都會註明「依上次 fetch 的紀錄，可能不是最新」。有分支沒有 upstream（`no-upstream`）、upstream 的 ref 已不存在（`upstream-gone`），或紀錄超過 `-MaxRemoteAgeDays`（預設 30 天）或時間不明（`remote-stale`）時，主資料夾一律 `keep`；使用者可以自己在那個專案執行 `git fetch` 後重新掃描。網址解析後指回專案自己的遠端（例如 `git remote add self .`）不採用：它的遠端追蹤分支不算已推送。遠端已刪除的分支（例如 squash merge 之後），在加 `--prune` 的 fetch 移除它的遠端追蹤分支之前看起來仍像已推送，所以只要有本機分支沒合併進預設分支，主資料夾就保留（`unmerged-branch`）。遠端也有、但指向不在任何遠端分支上的提交的 tag 也會算成 `local-refs`，因為 tag 不是遠端追蹤分支。
+對每個含 `.git` 的資料夾（往下最多 `-MaxDepth` 層），`git-projects.json` 會列出：
 
-**掃描的範圍。** 預設只找常見的開發資料夾：使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及每顆本機固定磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`（往下最多 `-MaxDepth` 層）。不論在哪一層，都不進入 `Downloads`（下載）、`Desktop`（桌面）、OneDrive（含商用帳號的「OneDrive - 公司名」資料夾）、暫存資料夾與 `AppData`：這些地方的檔案常常來自別人，下載來的專案設定可能讓 git 連到其他電腦。預設資料夾本身位在這些位置裡（例如「文件」被重新導向到 OneDrive）時會略過並列出。`-Roots` 可改掃其他位置（底下同名的資料夾仍然略過）；不要指到下載資料夾等放來路不明檔案的地方。JSON（`scope`）與文字輸出都會列出實際掃描與略過的資料夾。
+| 欄位 | 意思 |
+|---|---|
+| `Path` | 專案資料夾 |
+| `GitKind` | `dir`：`.git` 是資料夾（一般專案）。`file`：`.git` 是檔案（另外建立的 worktree 或子模組；沒有讀這個檔案，所以不知道屬於哪個專案）。`link`：`.git` 是 junction 或符號連結，標成「連結，未展開」 |
+| `Bytes` | 總大小：`WorkBytes`（`.git` 與產物以外的檔案）＋`GitBytes`（`.git` 是一般資料夾時的大小）＋`ArtifactBytes` |
+| `Artifacts` | 至少 `-MinArtifactMB`（10 MB）的專案產物：資料夾、種類、大小與重新產生的方式。只依資料夾名稱與同層的專案檔判斷，沒有檢查 `.gitignore` |
+| `LastWrite`、`Recent` | `.git`、產物與巢狀專案以外的檔案中最新的修改時間，以及是否在 `-RecentDays`（30）天內。這是檔案系統的時間，不是最後一次提交的時間 |
+| `Links` | 裡面有幾個 junction／符號連結；不跟進，也不計入它們指向的內容 |
+| `Nested` | 放在這個資料夾裡的其他專案（例如 `.claude\worktrees\<名稱>`、子模組）；各自另外列出，不重複計算 |
 
-**只有證明 repo 裡寫的每個路徑都在本機，才執行 git（白名單）。** git 會照 repo 檔案裡寫的路徑開檔，所以 UNC 路徑（`\\主機\分享`、`//主機/分享`、`\??\UNC\主機\分享`、`/??/UNC/...`）、帶主機名稱的 `file://` 網址或網路磁碟機上的路徑，會讓 git 經 SMB 連到其他電腦（可能送出 NTLM 認證）。對一個專案執行任何 git 指令之前（掃描、`remove-worktree.ps1`、`-Prune`、`clean-project-artifacts.ps1`；`Invoke-PccGit` 對每個收到的資料夾也會檢查），本工具會自己讀 git 可能讀的每個設定與指標檔，不經過 git，也不跟進連結：`.git` 檔、`commondir`、`config` 與 `config.worktree` 以及透過 `include.path`／`includeIf.*.path` 找得到的每個檔案（條件一律當成成立，最多 10 層）、`objects/info/alternates`（遞迴）、`objects/info/http-alternates`（存在就擋）、`worktrees/*/gitdir` 與 `worktrees/*/commondir`、`.gitmodules` 與它列出的子模組的 `.git` 檔。掃描與 `remove-worktree.ps1` 也會先走訪 worktree（不跟進連結），檢查每個連結指向哪裡、裡面找到的每個 `.git` 檔（含沒列在 `.gitmodules` 的 gitlink、`node_modules` 裡的專案）。
+沒有 `keep`／`removable` 的判斷。專案有沒有未提交、未追蹤、stash 的修改，或沒有推送的提交，本工具都不知道，文字與 HTML 輸出都會寫明「本工具不對 repo 執行 git，是否已推送請自行確認」。由使用者自己在專案裡確認，例如 `git status`、`git stash list`、`git log --branches --not --remotes`（信任這個專案時可先 `git fetch`），產物用 `git status --ignored`。這一版沒有腳本會刪除專案、worktree 或產物；由使用者自己刪除決定要刪的（worktree 用 `git worktree remove`，整個專案送資源回收筒）。
 
-- **讀原始位元組。** 只讀沒有 BOM 或 UTF-8 BOM、沒有 NUL、是有效 UTF-8、1 MB 以內的檔案；其他（例如 UTF-16）一律 `unverified-paths`。和 git 一樣只用 `\n` 分行，`\r` 算在內容裡。
-- **路徑值必須在白名單內。** 每個路徑值（`.git` 檔的 `gitdir:`、`commondir`、alternates 的每一行、`worktrees/*/gitdir`、`worktrees/*/commondir`、子模組的 `.git` 檔、`include.path`、`includeIf.*.path`、`core.worktree`、`core.excludesFile`、`core.attributesFile`、`core.hooksPath`、`mailmap.file`、`diff.orderFile`、`blame.ignoreRevsFile`、`commit.template`、`init.templateDir`、`gpg.ssh.allowedSignersFile`）只接受：`X:\...`／`X:/...`，或不以分隔字元、`%`、`~` 開頭的相對路徑（設定檔裡的 `~/` 展開後通過也可以）；不含 `? * " < > |`、NUL 或控制字元，不含 `GLOBALROOT` 或 `::`，冒號只能是第二個字元（所以 `Z:x` 不接受），前後沒有空白；`GetFullPath` 成功；磁碟是本機固定磁碟（`DriveType` 為 Fixed，網路、抽取式、光碟都不接受），且 `QueryDosDevice` 的目標是本機磁碟區（`\Device\HarddiskVolumeN`）或 `subst` 到本機資料夾（`subst` 到 `\??\UNC\` 或 `\Device\Mup` 不接受）；路徑上每個存在的部分都是一般資料夾，或目標同樣通過這些檢查的 junction／符號連結。路徑後段不存在可以接受，因為 git 只會在本機找不到（例如資料夾已刪掉的 worktree）。其他值一律讓專案 `unverified-paths`（是 UNC 路徑時為 `network-path`），並列出檔案、行號與設定鍵。
-- **其他設定行**（不是路徑的值，例如 `url`、`user.name`）仍用黑名單：依 git 規則處理跳脫字元後，含兩個連續的分隔字元（`\\`、`//`、`\/`、`/\`；緊接在 `https://`、`ssh://` 這類網址協定後的除外，`file:` 一律擋下）、裝置路徑寫法（`\??\`、`\\.\`、`\\?\`，斜線寫法也算）、`GLOBALROOT`、`%(prefix)`（去掉引號後也檢查）、控制字元或 NUL（處理跳脫字元後）、網路磁碟機的磁碟代號，或以反斜線結尾（接續行，註解行也算），就擋下。
-- 也會擋下：檔案讀不到或是 junction／符號連結、區段標頭看不懂、include 超過 10 層、git 資料夾裡有 junction／符號連結或讀不到的資料夾、加了引號的 alternates 行、要檢查的連結或 `.git` 檔超過 2000 個。
-
-PowerShell 自己要開啟 git 輸出的路徑（`rev-parse`、`worktree list`）前，以及掃描的起點，也用同一套白名單。這些規則可能讓無害的專案也被保留（例如放在隨身碟上的 worktree、設定值本來就含 `//`），這是刻意的。每次呼叫 git 也都會加上 `log.mailmap=false`、`mailmap.file=`、`mailmap.blob=`。限制：檢查結果在同一次執行內會快取（檢查之後、執行 git 之前才被改掉的檔案看不到；這個檢查與使用之間的時間差是可接受的，因為要專案的擁有者在掃描當下去改才會發生），也不檢查使用者自己的全域／系統 git 設定。
-
-**不執行專案自己設定裡的指令。** 專案資料夾可能來自別人（例如下載解壓縮、連同 `.git` 的壓縮檔），而 git 會執行設定檔裡指定的指令。每次呼叫 git 都會關閉 `core.fsmonitor`、hook（`core.hooksPath` 指到不存在的資料夾）、`log.showSignature` 與 `core.askPass`，不允許任何傳輸協定（`protocol.allow=never`，另外把 `file`、`git`、`ssh`、`http`、`https`、`ext` 都設成 `never`；remote helper 也會被擋下），設定 `GIT_OPTIONAL_LOCKS=0` 與 `GIT_NO_LAZY_FETCH=1`（partial clone 缺物件時不會自動下載，git 2.44 起），並關閉自動 gc／maintenance。執行 `git status` 與 `git worktree remove` 前，專案自己設定（`local`／`worktree` 範圍，含它 include 的檔案）裡的 `filter.<名稱>.clean`／`smudge`／`process` 會改用系統／全域設定的值（例如 Git LFS），沒有就改成不執行任何東西的空值。`git status` 完全不看子模組（`--ignore-submodules=all`，git 不會去讀子模組的 `.git` 檔與設定）；改用 `git ls-files -s` 數出索引裡子模組與巢狀 repo 的指標（gitlink，模式 `160000`，含沒列在 `.gitmodules` 的），有任何 gitlink 就判為 `keep`（`nested-repos`），`remove-worktree.ps1` 也會拒絕。已簽出的子模組會被當成獨立的專案檢查。
-
-沒有覆寫、因為本工具執行的指令不會用到的鍵：`credential.helper`、`core.sshCommand`、`core.gitProxy`、`remote.<名稱>.uploadpack`／`receivepack` 與 `remote.<名稱>.vcs`（只有 fetch、ls-remote、push 等連網指令會用到，本工具都不執行；注意 `remote.<名稱>.vcs` 可以用相對路徑指定程式，會執行專案裡的檔案，所以也不要在不信任的專案裡自己執行連網指令）、`diff.external`、`diff.<驅動程式>.textconv`、`core.pager`（輸出不是終端機）、`core.editor`、`gpg.program`（簽章驗證已關閉）、merge 驅動程式。需要 git 2.26 以上（`git config --show-scope`）；較舊的 git 讀取狀態會失敗而判為 `keep`。這只防止設定檔裡指定的指令被執行，無法防範 git 本身的漏洞。
-
-`remove-worktree.ps1` 也會拒絕裡面有 junction／符號連結（Git for Windows 刪除 worktree 時會跟進 junction）、其他 git 專案（任何深度的 `.git`，包含被忽略的資料夾裡），或只在雲端的檔案的 worktree。預覽會列出所有會跟著 worktree 一起刪掉的被忽略項目與大小，包含視為可重新產生的資料夾（`logs`、`out`、`tmp`、`dist`、`.idea`、`.vs`…）。
+**掃描的範圍。** 預設只找常見的開發資料夾：使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及每顆本機固定磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`（往下最多 `-MaxDepth` 層）。不論在哪一層，都不進入 `Downloads`（下載）、`Desktop`（桌面）、OneDrive（含商用帳號的「OneDrive - 公司名」資料夾）、暫存資料夾與 `AppData`。預設資料夾本身位在這些位置裡（例如「文件」被重新導向到 OneDrive）時會略過並列出。`-Roots` 可改掃其他位置（底下同名的資料夾仍然略過）；每個起點都必須在本機固定磁碟上，路徑上的 junction／符號連結也不能指到網路、抽取式或 `subst` 到網路的磁碟，否則略過（`not-local`）。不要把 `-Roots` 指到下載資料夾等放來路不明檔案的地方。JSON（`scope`）與文字輸出都會列出實際掃描與略過的資料夾。
 
 ## 已安裝程式（`scan-installed-apps.ps1`）
 

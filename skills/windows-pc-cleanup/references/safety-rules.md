@@ -14,7 +14,6 @@ English | [繁體中文](zh-TW/safety-rules.md)
 | Changing settings (startup, scheduled tasks, registry, power plan, services) | The original value, the new value, and how to change it back |
 | Moving user files | Show a preview list first; call out sensitive files separately |
 | Actions that need administrator rights | Hand them to the user to do, with steps |
-| Removing a git worktree or project artifacts | The verdict and its reasons from `scan-git-projects.ps1`, the size, the git-ignored items the worktree preview says are deleted with it, that the branch is kept (worktree) or how to rebuild (artifacts), and that the deletion is permanent |
 
 Approval covers only what was asked at that moment. For example, approving "Category A" does not approve Category B, and approving deletion of the TEST1 VM does not approve deleting any other VM.
 
@@ -29,13 +28,9 @@ Approval covers only what was asked at that moment. For example, approving "Cate
 - Try to bypass UIPI, UAC, or any other permission boundary (for example by scripting clicks on an elevated window).
 - Report estimates to make the numbers look better; report only measured values, and label any estimate as such.
 - Clean temp data or processes of AI tools, IDEs, or dev servers that are currently running.
-- Delete a whole git repository by script, or remove a worktree with `--force`. A repository marked `removable` is still deleted by the user.
-- Treat a repository as safe to delete when it has uncommitted, untracked or stashed changes, unpushed commits, no remote, gitignored files that exist only there (such as `.env`), or when the local remote-tracking record cannot confirm it is pushed (a branch without an upstream, an upstream ref that is gone, a record older than 30 days or of unknown age, a branch not merged into the default branch, commits only on local tags or other non-branch refs). Those are always `keep`.
-- Remove a worktree when it, or its git admin folder (`.git/worktrees/<name>`), contains junctions or symbolic links, or when it contains another git repository; delete a project artifact folder that contains a `.git` or a bare repository.
-- Run commands named in a repository's own git config (fsmonitor, filters, hooks) while scanning or removing, or run any network git command (`fetch`, `ls-remote`, `push`) in a repository; see `cleanup-catalog.md`. When current remote status is needed, the user runs `git fetch` themselves and scans again.
-- Run git in a repository that is on a network location or whose files name a network path (UNC path, `file://host/`, network drive); git would connect to that computer. The check is a whitelist: git runs only when every path named in the repository's settings and pointer files is proven to be on a local fixed drive (no UNC or device path, no network / removable / `subst`-to-network drive, no link pointing elsewhere), the files are plain UTF-8, and no other config line looks like a network or device path (two separators in a row outside a URL scheme such as `https://`, `\??\`, `GLOBALROOT`, `%(prefix)`, `file:`, NUL or a trailing backslash). Anything it cannot prove safe also blocks git. Such repositories are `keep` (`network-path` / `unverified-paths`).
-- Look for git repositories in `Downloads`, `Desktop`, OneDrive, temp folders or `AppData`. By default the git scan looks only in common developer folders (see cleanup-catalog); `-Roots` should not point at places with files of unknown origin.
-- Change git's safety settings (for example `safe.directory`) to read a repository git refuses.
+- Run git in a repository, or open any file inside `.git`, while scanning. `scan-git-projects.ps1` lists repositories from the file system only (names, sizes, times; no junction or symbolic link is followed), because a repository may come from someone else and its settings or pointer files can make git or PowerShell connect to another computer over SMB, or run commands named in the repository. Whether a repository is pushed is for the user to check with git themselves.
+- Delete a git repository, a worktree or project artifacts by script, or call a repository pushed or safe to delete. This version has no script for that; the user checks with git and deletes it themselves.
+- Look for git repositories in `Downloads`, `Desktop`, OneDrive, temp folders or `AppData`. By default the git scan looks only in common developer folders (see cleanup-catalog); `-Roots` must be on a local fixed drive and should not point at places with files of unknown origin.
 
 ## Dry runs and logging
 

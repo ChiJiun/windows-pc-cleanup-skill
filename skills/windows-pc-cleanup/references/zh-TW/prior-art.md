@@ -12,7 +12,7 @@
 | [sifty](https://vortrix5.github.io/sifty/) | 終端機清理工具 | 只刪到資源回收筒，讓每次清理都能還原 |
 | macOS cleaner skills（例如 daymade、fernandezbaptiste 的 `macos-cleaner`） | Claude Code skill | 互動式分析、刪除前先徵求確認的流程 |
 | [kondo](https://github.com/tbillington/kondo) | 專案產物清理工具（MIT） | 用資料夾名稱加上同層的專案檔辨識產物（`node_modules`＋`package.json`、`target`＋`Cargo.toml`…） |
-| [npkill](https://github.com/voidcosmos/npkill) | 找 `node_modules` 的工具（MIT） | 標出已安裝程式需要的 `node_modules`，不列為可刪；本 skill 則只列出 git 專案裡被 gitignore 排除的資料夾 |
+| [npkill](https://github.com/voidcosmos/npkill) | 找 `node_modules` 的工具（MIT） | 依大小列出 `node_modules` 讓使用者決定，而不是自動刪除 |
 
 「已知程式」附註參考的官方說明：[Playwright：管理瀏覽器](https://playwright.dev/docs/browsers)、[JetBrains：IDE 使用的資料夾](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html)、[Ollama CLI](https://docs.ollama.com/cli)、[Microsoft：Compact OS](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/compact-os)。
 
@@ -20,6 +20,6 @@
 
 - 專注 Windows，處理 junction、硬連結、UIPI、PowerShell 5.1 編碼等 Windows 特有陷阱。
 - 清理、檔案整理、軟硬體健康檢查放在同一個流程，最後產生可溯源的 HTML 報告。
-- 用通則（快取資料夾名稱、只差版本號的資料夾、gitignore 加專案檔）找可清的空間，而不是替每個程式維護一份清單。
-- 判斷 git 專案能不能移除前，比對本機的遠端追蹤分支（不 fetch、不使用網路協定；預設只找常見的開發資料夾，不找下載、桌面、OneDrive、暫存、AppData；只有專案寫的每個路徑都證明在本機固定磁碟上（白名單）才執行 git，其他跳過；列出紀錄的時間，無法確認的一律保留）；不執行專案自己 git 設定裡的指令；腳本絕不刪除整個專案。
+- 用通則（快取資料夾名稱、只差版本號的資料夾、資料夾名稱加專案檔）找可清的空間，而不是替每個程式維護一份清單。
+- 只從檔案系統列出 git 專案的大小、可重建的產物與最後修改時間（完全不執行 git、不讀 `.git` 裡的內容、不跟進連結；預設只找常見的開發資料夾，不找下載、桌面、OneDrive、暫存、AppData），是否已推送交給使用者自己用 git 確認；沒有腳本會刪除專案、worktree 或產物。
 - 所有會改動電腦的腳本預設試跑，每個動作都寫入 `actions.jsonl`，並附還原方式。

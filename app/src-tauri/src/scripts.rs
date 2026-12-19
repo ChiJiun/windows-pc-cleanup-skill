@@ -30,8 +30,6 @@ static FILES: &[(&str, &str, &[u8])] = embed![
     "scripts" / "measure-free.ps1",
     "scripts" / "clear-folder.ps1",
     "scripts" / "clean-old-files.ps1",
-    "scripts" / "clean-project-artifacts.ps1",
-    "scripts" / "remove-worktree.ps1",
     "scripts" / "organize-plan.ps1",
     "scripts" / "organize-apply.ps1",
     "scripts" / "organize-undo.ps1",

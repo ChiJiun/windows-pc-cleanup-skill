@@ -92,7 +92,7 @@ Save-PccJson $result (Join-Path $SessionDir 'large-items.json')
 foreach ($t in $result.rootTotals) {
     Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
 }
-foreach ($sk in $skippedRoots) { Msg "略過（不在本機固定磁碟上）：$($sk.Path)（$($sk.Reason)）" "Skipped (not on a local fixed drive): $($sk.Path) ($($sk.Reason))" }
+foreach ($sk in $skippedRoots) { Msg "略過（不在本機固定磁碟上，或路徑上的連結指到別處）：$($sk.Path)（$($sk.Reason)）" "Skipped (not on a local fixed drive, or a link on the path leads elsewhere): $($sk.Path) ($($sk.Reason))" }
 Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"
 $sysMark = Msg '（系統檔，不能直接刪）' ' (system file, do not delete directly)'
 Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):"

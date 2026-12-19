@@ -88,8 +88,9 @@ pub(crate) fn build_args(p: &Parsed, stdin: &mut dyn Read) -> Result<Value, Stri
             Some(s)
         }
         (Some(j), _) => Some(j.clone()),
-        // 開啟前先擋 UNC、\\?\、\\.\、\??\ 這類形式（可能經 SMB 連到外部主機）；一般的相對與磁碟路徑照常
-        (None, Some(f)) if is_unc_like(&f.to_string_lossy()) => return Err(format!("--json-file must be a local path, not UNC or \\\\?\\ forms: {}", f.display())),
+        // 開啟前先確認：相對路徑以目前資料夾補成完整路徑後，必須在本機磁碟區上、存在、路徑上沒有連結
+        // （UNC、\\?\、網路磁碟機、經由連結的路徑可能經 SMB 連到外部主機，一律不開啟）
+        (None, Some(f)) if !json_file_ok(f) => return Err(format!("--json-file must be an existing file on a local drive, not UNC, \\\\?\\ forms, a network drive or a path through a link: {}", f.display())),
         (None, Some(f)) => Some(std::fs::read_to_string(f).map_err(|e| format!("cannot read {}: {e}", f.display()))?),
         (None, None) => None,
     };
@@ -112,6 +113,26 @@ pub(crate) fn build_args(p: &Parsed, stdin: &mut dyn Read) -> Result<Value, Stri
 fn is_unc_like(s: &str) -> bool {
     let t = s.trim_start().replace('/', "\\");
     t.starts_with("\\\\") || t.starts_with("\\??\\")
+}
+
+/// --json-file：UNC 類的形式直接拒絕；其他以目前資料夾補成完整路徑後交給 tools::local_path_exists
+/// （本機磁碟區、逐段不跟進連結）。目前資料夾本身是 UNC 時，相對路徑也會被拒
+fn json_file_ok(f: &Path) -> bool {
+    let s = f.to_string_lossy();
+    if is_unc_like(&s) {
+        return false;
+    }
+    let full = if tools::is_drive_abs(&s) {
+        s.replace('/', "\\")
+    } else if s.starts_with(['\\', '/']) || s.get(1..2) == Some(":") {
+        return false; // \x（目前磁碟的根目錄）與 C:x（磁碟代號後接相對路徑）不接受，避免依賴各磁碟的目前資料夾
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => d.join(s.replace('/', "\\").as_str()).to_string_lossy().into_owned(),
+            Err(_) => return false,
+        }
+    };
+    tools::local_path_exists(&full)
 }
 
 /// --session：只接受工作階段根資料夾底下、已有 baseline.json 的資料夾；latest 代表最新的一個
@@ -328,9 +349,23 @@ mod precheck_tests {
             let p = Parsed { command: "scan_overview".into(), json_file: Some(PathBuf::from(f)), ..Default::default() };
             let t = std::time::Instant::now();
             let e = build_args(&p, &mut std::io::empty()).unwrap_err();
-            assert!(e.contains("local path"), "{f}: {e}");
+            assert!(e.contains("local drive"), "{f}: {e}");
             assert!(t.elapsed() < std::time::Duration::from_millis(500), "{f}");
         }
         assert!(!is_unc_like(r"C:\x\args.json") && !is_unc_like("args.json") && !is_unc_like(r"sub\args.json"));
+        // 本機磁碟上存在的檔案可以讀；不存在的、經由 junction 的、\x 與 C:x 形式都拒絕
+        let base = std::env::temp_dir().join(format!("pcc-jsonfile-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let f = base.join("args.json");
+        std::fs::write(&f, r#"{"a":1}"#).unwrap();
+        let link = base.join("link");
+        let st = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&base).output().unwrap();
+        assert!(st.status.success(), "mklink /J failed");
+        assert!(json_file_ok(&f), "{}", f.display());
+        assert!(!json_file_ok(&base.join("missing.json")));
+        assert!(!json_file_ok(&link.join("args.json")), "經由 junction");
+        assert!(!json_file_ok(Path::new(r"\args.json")) && !json_file_ok(Path::new("C:args.json")));
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -200,15 +200,25 @@ try {
     # Windows 內建的相容性連結：路徑中間或最後一層是 junction／symlink
     $das = Join-Path ($env:SystemDrive + '\Documents and Settings') (Join-Path $env:USERNAME 'AppData')
     # 下面這幾個經由連結或系統管理共用的路徑，可能先被「只能整理本機固定磁碟上的資料夾」的檢查擋下（連結讀不到或是 UNC），也算拒絕
-    if (Get-PccFinalPath $das) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $das)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由 Documents and Settings 的 AppData' }
+    # 另外直接檢查 Get-PccTargetUnsafeReason：解析連結後的實際位置（AppData、ProgramData）仍會被判為不適合整理
+    if (Get-PccFinalPath $das) {
+        Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $das)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由 Documents and Settings 的 AppData'
+        Assert ([bool](Get-PccTargetUnsafeReason $das 'Organize')) 'Get-PccTargetUnsafeReason 拒絕經由 Documents and Settings 的 AppData'
+    }
     else { Write-Host '  SKIP  沒有 Documents and Settings 相容性連結' }
     $allUsers = Join-Path (Split-Path $env:USERPROFILE -Parent) 'All Users'
-    if (Get-PccFinalPath $allUsers) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $allUsers)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕 All Users（實際是 ProgramData）' }
+    if (Get-PccFinalPath $allUsers) {
+        Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $allUsers)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕 All Users（實際是 ProgramData）'
+        Assert ([bool](Get-PccTargetUnsafeReason $allUsers 'Organize')) 'Get-PccTargetUnsafeReason 拒絕 All Users（實際是 ProgramData）'
+    }
     else { Write-Host '  SKIP  沒有 All Users 相容性連結' }
     $defAppData = Join-Path (Split-Path $env:USERPROFILE -Parent) 'Default\AppData'
     if (Test-Path -LiteralPath $defAppData) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $defAppData)) -match '不建議整理') '拒絕預設使用者設定檔' }
     $adminShare = '\\localhost\' + $env:SystemDrive.TrimEnd(':') + '$\Users\' + $env:USERNAME + '\AppData'
-    if (Get-PccFinalPath $adminShare) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $adminShare)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由本機系統管理共用的 AppData' }
+    if (Get-PccFinalPath $adminShare) {
+        Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $adminShare)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由本機系統管理共用的 AppData'
+        Assert ([bool](Get-PccTargetUnsafeReason $adminShare 'Organize')) 'Get-PccTargetUnsafeReason 拒絕經由本機系統管理共用的 AppData'
+    }
     else { Write-Host '  SKIP  無法存取本機系統管理共用' }
     Assert ((Get-PccFinalPath (Join-Path $scan 'link')) -eq $real) 'Get-PccFinalPath 解析 junction'
     Assert ($null -eq (Get-PccFinalPath (Join-Path $work 'no-such-dir'))) 'Get-PccFinalPath 解析失敗時回傳 null'

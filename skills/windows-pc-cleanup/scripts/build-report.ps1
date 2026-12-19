@@ -311,7 +311,8 @@ if ($dev -and $dev.PSObject.Properties['items']) {
     if ($dupList.Count) { $sum += ' ' + (Msg "另有 $($dupList.Count) 個 git 專案裡的產物（$(Format-PccSize $dupBytes)）兩支掃描都找到，只列在上方「Git 專案」表格（標示「開發產物掃描也找到」），這裡的合計已扣除。" "$($dupList.Count) artifacts inside git repositories ($(Format-PccSize $dupBytes)) were found by both scans; they are shown only in the Git repositories table above (marked ""also found by the build artifact scan"") and are not included in this total.") }
     A ('<h3>{0}</h3><p class="note">{1}</p><p class="note">{2}</p>' -f (Msg '開發產物與 AI 工具工作區（只列出，未清理）' 'Build artifacts and AI tool workspaces (listed only, nothing cleaned)'), (Enc $sum), (Msg '這些項目不會被自動清理。標示「使用中」的項目（正在執行的 session、任務、建置）不能動；其他項目也要先和使用者確認「刪除前要先確認的事」。' 'None of these are cleaned automatically. Items marked "in use" (running sessions, tasks, builds) must not be touched; for the rest, go through the checklist with the user first.'))
     A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>{3}</th><th>{4}</th><th>{5}</th></tr></thead><tbody>' -f (Msg '類別' 'Category'), (Msg '項目與路徑' 'Item and path'), (Msg '大小' 'Size'), (Msg '風險' 'Risk'), (Msg '最後寫入' 'Last write'), (Msg '建議做法與刪除前確認' 'Suggested method and checks'))
-    foreach ($d in (@($dev.items | Where-Object { -not $devDup.ContainsKey((Get-PccReportKey $_.Path)) }) | Select-Object -First 25)) {
+    $devShown = @($dev.items | Where-Object { -not $devDup.ContainsKey((Get-PccReportKey $_.Path)) })
+    foreach ($d in ($devShown | Select-Object -First 25)) {
         $what = "$(Enc $d.Name)<div><code>$(Enc $d.Path)</code></div>"
         if ($d.InUse) { $what += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' + "<div class=""note"">$(Enc (@($d.InUseReasons) -join '; '))</div>" }
         $how = Enc $d.Method
@@ -319,6 +320,7 @@ if ($dev -and $dev.PSObject.Properties['items']) {
         A ("<tr><td>{0}</td><td>{1}</td><td class=""num"">{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>" -f (Enc $devCat["$($d.Category)"]), $what, (Enc (Sz $d.Bytes)), (Enc $d.Risk), (Enc $d.LastWrite), $how)
     }
     A '</tbody></table></div>'
+    if ($devShown.Count -gt 25) { $rest = @($devShown | Select-Object -Skip 25); $restBytes = [int64]0; foreach ($r in $rest) { $restBytes += [int64]$r.Bytes }; A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $($rest.Count) 項（$(Format-PccSize $restBytes)）未顯示，完整清單見 dev-artifacts.json。" "$($rest.Count) more items ($(Format-PccSize $restBytes)) are not shown; the full list is in dev-artifacts.json."))) }
     if (@($dev.excludedImages).Count) { A ('<p class="note">{0}</p>' -f (Enc (Msg "另有 $(@($dev.excludedImages).Count) 個正在使用或由程式管理的虛擬磁碟（WSL、Docker、掛載中等）未列入，不要手動刪除。" "$(@($dev.excludedImages).Count) virtual disks in use or managed by a program (WSL, Docker, attached, ...) were left out; do not delete them by hand."))) }
 }
 if ($startup) {

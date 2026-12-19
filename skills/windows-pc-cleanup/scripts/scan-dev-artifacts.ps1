@@ -42,7 +42,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
-public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; public bool InRepo; public string RepoRoot; }
+public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; public bool InRepo; public string RepoRoot; public bool ToolZone; }
 public class PccDevFile { public string Path; public long Bytes; public long Allocated = -1; public DateTime LastWrite; public uint Attr; }
 public class PccDevWs {
     public string Path; public long Bytes; public long Files; public long RecentBytes; public long SparseSaved; public int Errors; public DateTime NewestWrite = DateTime.MinValue;
@@ -276,7 +276,7 @@ public static class PccDevWalker {
                     if (wt >= cut) w.RecentBytes += real;
                     if (wt > newest) newest = wt;
                     AddChild(w, cur.B1, real); AddChild(w, cur.B2, real);
-                    if (len >= minBig) {
+                    if (len >= minBig && (d.Attr & REPARSE) == 0) {
                         PccDevFile f = new PccDevFile(); f.Path = full; f.Bytes = len; f.Allocated = real; f.Attr = d.Attr; f.LastWrite = SafeFileTime(wt);
                         w.Big.Add(f);
                     }
@@ -291,11 +291,11 @@ public static class PccDevWalker {
         return w;
     }
 
-    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; public string RepoRoot; }
+    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; public string RepoRoot; public bool ZoneRepo; }
 
     // skip：完全不進入的資料夾。zone：工具或程式自己管理的位置（AppData、~\.vscode 等），裡面的 node_modules、venv 是程式的一部分，
     // 不列為建置產物，也不進入名稱就能判斷的產物資料夾；zoneExit：在 zone 裡面但要恢復判斷的位置（例如 Temp）。
-    // git 專案（含 worktree）裡的建置產物也記下來並標 InRepo，由 PowerShell 決定只計數（交給 scan-git-projects.ps1）或列出。
+    // git 專案（含 worktree）裡的建置產物也記下來，標 InRepo 與最外層的專案資料夾；程式自管位置裡的 git 專案標 ToolZone。
     public static PccDevScan Walk(string root, int maxDepth, long minImage, long minArchive, string[] skip, string[] zone, string[] zoneExit, int threads) {
         DateTime t0 = DateTime.UtcNow;
         PccDevScan res = new PccDevScan(); res.Root = root;
@@ -333,8 +333,8 @@ public static class PccDevWalker {
         }
         // repoRoot：最外層的 git 專案資料夾（不在 git 專案裡時為 null）
         static bool IsGit(string name) { return name.Equals(".git", StringComparison.OrdinalIgnoreCase); }
-        void Hit(string path, string kind, int pf, int of, string repoRoot) {
-            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
+        void Hit(string path, string kind, int pf, int of, string repoRoot, bool toolZone) {
+            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.ToolZone = toolZone; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
             lock (res.Hits) res.Hits.Add(h);
         }
         long Threshold(string name) {
@@ -385,7 +385,8 @@ public static class PccDevWalker {
                                 }
                                 if (IsGit(name)) own |= F_GITFILE;
                                 own |= FileFlag(name);
-                                if ((a & (OFFLINE | RECALL_ON_DATA)) != 0) continue;
+                                // 只在雲端的檔案、符號連結等 reparse point（開啟會讀到目標）不列入大型檔案
+                                if ((a & (OFFLINE | RECALL_ON_DATA | REPARSE)) != 0) continue;
                                 long thr = Threshold(name);
                                 if (thr < 0) continue;
                                 long len = ((long)d.SizeHigh << 32) | d.SizeLow;
@@ -396,27 +397,31 @@ public static class PccDevWalker {
                             } while (FindNextFileW(h, out d));
                         } finally { FindClose(h); }
 
-                        string ok = cur.Zone ? null : OwnKind(Leaf(cur.Path), own);
+                        bool hasGit = (own & (F_GITDIR | F_GITFILE)) != 0;
+                        // 程式自管位置（zone）裡遇到 git 專案（例如 Codex 的 worktree）：從這個資料夾往下恢復判斷，產物標成在程式自管位置
+                        bool zoneRepo = cur.ZoneRepo || (cur.Zone && hasGit);
+                        bool zoneHere = cur.Zone && !hasGit;
+                        string ok = zoneHere ? null : OwnKind(Leaf(cur.Path), own);
                         // 這個資料夾或上層有 .git（資料夾，或 worktree 的 .git 檔）：在 git 專案裡
-                        bool inRepo = cur.Repo || (own & (F_GITDIR | F_GITFILE)) != 0;
+                        bool inRepo = cur.Repo || hasGit;
                         string repoRoot = cur.RepoRoot != null ? cur.RepoRoot : (inRepo ? cur.Path : null);
-                        // git 專案裡的產物也記下來（InRepo），由 PowerShell 依 scan-git-projects.ps1 的掃描範圍決定只計數或列出
+                        // git 專案裡的產物也記下來（InRepo、RepoRoot），程式自管位置裡的 git 專案另標 ToolZone
                         if (ok != null) {
-                            Hit(cur.Path, ok, cur.ParentFlags, own, cur.RepoRoot);
+                            Hit(cur.Path, ok, cur.ParentFlags, own, cur.RepoRoot, cur.ZoneRepo);
                         } else {
                             if (big.Count > 0) lock (res.Files) res.Files.AddRange(big);
                             foreach (string sub in subs) {
                                 string full = cur.Path + @"\" + sub;
                                 if (sk.Contains(full)) continue;
                                 // Python 安裝或 conda 環境（有 python.exe 或 conda-meta）底下、以及 ZoneNames 的資料夾：工具自己管理
-                                bool z = ZoneOf(full, cur.Zone || (own & F_PYHOME) != 0 || ZoneNames.Contains(sub));
+                                bool z = ZoneOf(full, zoneHere || (own & F_PYHOME) != 0 || ZoneNames.Contains(sub));
                                 // node_modules 只有旁邊有 package.json 才是專案的；沒有的（例如 Node.js 安裝資料夾）或在 Electron 程式的 resources\app 裡，是程式的一部分：不列出也不進入
                                 if (sub.Equals("node_modules", StringComparison.OrdinalIgnoreCase) && ((own & F_PKG) == 0 || cur.Path.EndsWith(@"\resources\app", StringComparison.OrdinalIgnoreCase))) { zoneSkipped++; continue; }
                                 string nk = NameKind(sub);
-                                if (nk != null) { if (z) zoneSkipped++; else Hit(full, nk, own, 0, repoRoot); continue; }
-                                if (!z) { string pk = ParentKind(sub, own); if (pk != null) { Hit(full, pk, own, 0, repoRoot); continue; } }
+                                if (nk != null) { if (z) zoneSkipped++; else Hit(full, nk, own, 0, repoRoot, zoneRepo); continue; }
+                                if (!z) { string pk = ParentKind(sub, own); if (pk != null) { Hit(full, pk, own, 0, repoRoot, zoneRepo); continue; } }
                                 if (cur.Depth + 1 > maxDepth) { depthLimited++; continue; }
-                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo; k.RepoRoot = repoRoot;
+                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo; k.RepoRoot = repoRoot; k.ZoneRepo = zoneRepo;
                                 kids.Add(k);
                             }
                         }
@@ -529,17 +534,16 @@ function Test-PccLocalArg([string]$Path, [string]$Param) {
     $true
 }
 $Roots = @($Roots | Where-Object { Test-PccLocalArg $_ '-Roots' })
-if ($ClaudeTempDir -and -not (Test-PccLocalArg $ClaudeTempDir '-ClaudeTempDir')) { $ClaudeTempDir = $null; $noClaudeTemp = $true }
-if ($ClaudeProjectsDir -and -not (Test-PccLocalArg $ClaudeProjectsDir '-ClaudeProjectsDir')) { $ClaudeProjectsDir = $null }
-if ($CodexDirs) { $CodexDirs = @($CodexDirs | Where-Object { Test-PccLocalArg $_ '-CodexDirs' }); if (-not $CodexDirs) { $noCodex = $true } }
-$resolved = @(foreach ($r in $Roots) { $real = Resolve-PccRealPath $r; if ($real) { $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) } })
+# 和 scan-git-projects.ps1 一樣用 GetFinalPath 的路徑，報告依路徑去重時才對得上
+$resolved = @(foreach ($r in $Roots) { $real = Resolve-PccRealPath $r; if ($real) { $real = Get-PccResolved $real; $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) } })
 $walkRoots = @($resolved | Where-Object { $x = Get-PccNorm $_; -not ($resolved | Where-Object { $o = Get-PccNorm $_; $o -ne $x -and $x.StartsWith($o + '\') }) } | Sort-Object { Get-PccNorm $_ } -Unique)
 
 # ---- AI 工具工作區的位置（走訪時跳過，另外逐一計算） ----
-if (-not $ClaudeTempDir -and -not $noClaudeTemp -and $env:TEMP) { $ClaudeTempDir = Join-Path $env:TEMP 'claude' }
-$claudeTemp = if ($ClaudeTempDir) { Resolve-PccRealPath $ClaudeTempDir } else { $null }
-if (-not $CodexDirs -and -not $noCodex) { $CodexDirs = @((Join-Path $env:USERPROFILE 'Documents\Codex'), (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex')) }
-$codexRoots = @($CodexDirs | ForEach-Object { Resolve-PccRealPath $_ } | Where-Object { $_ } | Sort-Object { Get-PccNorm $_ } -Unique)
+# 指定的與預設的位置都要在本機固定磁碟上；被拒絕的不退回預設位置
+if (-not $ClaudeTempDir -and $env:TEMP) { $ClaudeTempDir = Join-Path $env:TEMP 'claude' }
+$claudeTemp = if ($ClaudeTempDir -and (Test-PccLocalArg $ClaudeTempDir '-ClaudeTempDir')) { Resolve-PccRealPath $ClaudeTempDir } else { $null }
+if (-not $CodexDirs) { $CodexDirs = @((Join-Path $env:USERPROFILE 'Documents\Codex'), (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Codex')) }
+$codexRoots = @($CodexDirs | Where-Object { $_ -and (Test-PccLocalArg $_ '-CodexDirs') } | ForEach-Object { Resolve-PccRealPath $_ } | Where-Object { $_ } | Sort-Object { Get-PccNorm $_ } -Unique)
 
 # 完全不進入：系統資料夾、資源回收筒、系統還原資料，以及另外計算的 AI 工作區
 $skip = New-Object System.Collections.Generic.List[string]
@@ -654,6 +658,7 @@ $hits = @(@($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique)
 # git 專案（含 worktree）裡的產物也一律列出，並標出所屬專案（InGitRepo、GitRepo）。scan-git-projects.ps1 也會列出其中一部分；
 # 不預測它會列出哪些（範圍、略過的名稱、深度都可能不同），兩份結果由 build-report.ps1 依完整路徑去重，寧可重複也不遺漏
 $gitRepoArts = New-Object System.Collections.Generic.List[object]
+$toolZoneNote = Msg '位於程式自管位置（例如 Codex worktree），可能由該程式管理，刪除前請確認程式沒有在用' 'In a program-managed location (for example a Codex worktree); the program may manage it, so make sure it is not in use before deleting'
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}
 $allForTotal = New-Object System.Collections.Generic.List[object]
@@ -666,6 +671,8 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     if ($h.Kind -eq 'cachedir-tag' -or ($h.Kind -eq 'rust-target' -and -not ($h.ParentFlags -band [PccDevWalker]::F_CARGO))) { $project = $null }
     $risk = $info.Risk
     if ($h.Kind -eq 'node-modules' -and -not ($h.ParentFlags -band [PccDevWalker]::F_LOCK)) { $risk = 'B' }
+    # 程式自管位置（例如 ~\.codex 的 worktree、~\go\src）裡的 git 專案：可能由該程式管理，風險至少 B
+    if ($h.ToolZone -and $risk -eq 'A') { $risk = 'B' }
     $allForTotal.Add([pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; Category = 'dev-build'; Risk = $risk; InUse = $false })
     $gr = $null; if ($h.InRepo) { $gr = [pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; GitRepo = $h.RepoRoot; Risk = $risk; InUse = $false }; $gitRepoArts.Add($gr) }
     if ($s.Bytes -lt $minItem) {
@@ -681,10 +688,12 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     if ($h.Kind -eq 'node-modules') { $extra.hasLockfile = [bool]($h.ParentFlags -band [PccDevWalker]::F_LOCK) }
     if ($h.Kind -eq 'python-venv') { $extra.projectHasRequirements = [bool]($h.ParentFlags -band ([PccDevWalker]::F_PYREQ -bor [PccDevWalker]::F_PYPROJ -bor [PccDevWalker]::F_SETUP)) }
     if ([int64]$s.SparseSaved -gt 0) { $extra.sparseSavedBytes = [int64]$s.SparseSaved }
+    $check = @($info.Check)
+    if ($h.ToolZone) { $extra.toolManagedLocation = $true; $check = @($toolZoneNote) + $check }
     $items.Add([pscustomobject]@{
         Category = 'dev-build'; Kind = $h.Kind; Name = $info.Label; Path = $h.Path; Project = $project
         Bytes = [int64]$s.Bytes; Files = [int64]$s.Files; LastWrite = (Format-PccDate $s.NewestWrite)
-        InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = $risk; Method = $info.Method; CheckBefore = @($info.Check); Extra = $extra
+        InUse = [bool]$reasons.Count; InUseReasons = @($reasons); Risk = $risk; Method = $info.Method; CheckBefore = @($check); Extra = $extra
         InGitRepo = [bool]$h.InRepo; GitRepo = $h.RepoRoot
     })
 }
@@ -733,9 +742,10 @@ $gitMethod = Msg '裡面有 git 專案，不要直接刪除整個資料夾：先
 $aiItems = New-Object System.Collections.Generic.List[object]
 # Claude Code：Temp\claude\<專案雜湊>\<session id>；標題與專案從 ~\.claude\projects\<專案>\<session id>.jsonl 取得
 $claudeProjects = if ($ClaudeProjectsDir) { $ClaudeProjectsDir } else { Join-Path $U '.claude\projects' }
+if (-not (Test-PccLocalArg $claudeProjects '-ClaudeProjectsDir')) { $claudeProjects = $null }
 # 先把所有對話紀錄依 session id 建索引，不必每個 session 都到每個專案資料夾找一次
 $jsonlIndex = @{}
-if (Test-Path -LiteralPath $claudeProjects) {
+if ($claudeProjects -and (Test-Path -LiteralPath $claudeProjects)) {
     foreach ($p in @(Get-ChildItem -LiteralPath $claudeProjects -Directory -Force -ErrorAction SilentlyContinue)) {
         foreach ($j in @(Get-ChildItem -LiteralPath $p.FullName -Filter '*.jsonl' -File -Force -ErrorAction SilentlyContinue)) { if (-not $jsonlIndex.ContainsKey($j.BaseName)) { $jsonlIndex[$j.BaseName] = $j } }
     }
@@ -948,7 +958,7 @@ $result = [ordered]@{
     notes = @(
         (Msg '全部只讀取：沒有刪除、搬移或修改任何檔案，也沒有執行 npm、cargo、git 等工具。' 'Read-only: nothing was deleted, moved or changed, and no npm, cargo, git or similar tool was run.'),
         (Msg '合計只算最外層的項目（例如 Codex 任務裡的映像不重複相加）。' 'Totals count only the outermost items (an image inside a Codex task is not added twice).'),
-        (Msg 'git 專案（含 worktree）裡的建置產物也列出，標 InGitRepo 與 GitRepo（最外層的專案資料夾）；gitRepoArtifacts 列出全部（含沒有逐項列出的小項目）。同一次也跑了 scan-git-projects.ps1 時，兩邊都找到的產物由 build-report.ps1 依完整路徑合併成一筆，大小只算一次。兩支腳本都不執行 git，是否已推送要使用者自己確認。' 'Build artifacts inside git repositories and worktrees are listed too, marked InGitRepo with GitRepo (the outermost repository folder); gitRepoArtifacts lists all of them, including small ones not listed individually. If scan-git-projects.ps1 ran in the same session, build-report.ps1 merges artifacts found by both into one entry by full path, so they are counted once. Neither script runs git; the user checks whether work is pushed.'),
+        (Msg 'git 專案（含 worktree）裡的建置產物也列出，標 InGitRepo 與 GitRepo（最外層的專案資料夾）；gitRepoArtifacts 列出全部（含沒有逐項列出的小項目）。同一次也跑了 scan-git-projects.ps1 時，兩邊都找到的產物由 build-report.ps1 依完整路徑合併成一筆，大小只算一次。程式自管位置（AppData、~\.codex、~\go 等）裡只列 git 專案內的產物，標 Extra.toolManagedLocation，風險至少 B。兩支腳本都不執行 git，是否已推送要使用者自己確認。' 'Build artifacts inside git repositories and worktrees are listed too, marked InGitRepo with GitRepo (the outermost repository folder); gitRepoArtifacts lists all of them, including small ones not listed individually. If scan-git-projects.ps1 ran in the same session, build-report.ps1 merges artifacts found by both into one entry by full path, so they are counted once. In program-managed locations (AppData, ~\.codex, ~\go and so on) only artifacts inside git repositories are listed, marked Extra.toolManagedLocation and at least risk B. Neither script runs git; the user checks whether work is pushed.'),
         (Msg 'AI 工作區（Claude session、Codex 任務）裡的 git 專案記在 Extra.containsGitRepos；若 scan-git-projects.ps1 的掃描範圍也包含這些位置，同一個專案會同時出現在 git-projects.json，大小不要重複相加。所有大小都是實際佔用（稀疏或壓縮的檔案只算實際配置的空間，省下的部分在 Extra.sparseSavedBytes）。工作區裡的 worktree 要先用 git worktree remove；Extra.unreadableDirs 大於 0 時不能確定裡面沒有 git 專案。' 'git repositories inside AI workspaces (Claude sessions, Codex tasks) are recorded in Extra.containsGitRepos; if scan-git-projects.ps1 also covers these locations, the same repository appears in git-projects.json too, so do not add the sizes twice. All sizes are actual allocation (sparse or compressed files count only allocated space; the difference is in Extra.sparseSavedBytes). Remove worktrees inside a workspace with git worktree remove first; if Extra.unreadableDirs is above 0 it is not certain there is no git repository inside.'),
         (Msg 'AppData、.vscode、.cargo、site-packages、Python 安裝與 conda 環境等程式自己管理的位置裡的 node_modules、venv、__pycache__ 是程式的一部分，不列出。' 'node_modules, venvs and __pycache__ inside locations managed by programs (AppData, .vscode, .cargo, site-packages, Python installs, conda environments, ...) are part of those programs and are not listed.'),
         (Msg '「使用中」是根據程序的工作目錄、執行檔、命令列與最近的寫入時間推測；讀不到工作目錄的程序（其他使用者、32 位元、受保護程序）不會被偵測到。' '"In use" is inferred from process working directories, executables, command lines and recent writes; processes whose working directory cannot be read (other users, 32-bit, protected) are not detected.'),

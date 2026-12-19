@@ -726,6 +726,22 @@ try {
     Run 'scan-dev-artifacts.ps1' @('-SessionDir', $uncSession, '-Roots', '\\127.0.0.1\c$\pcc-test-nowhere', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', '\\127.0.0.1\c$\pcc-test-codex', '-SkipAppCaches') | Out-Null
     $daUnc = Read-PccJson (Join-Path $uncSession 'dev-artifacts.json')
     Assert ($daUnc -and @($daUnc.skippedPaths).Count -eq 2 -and @($daUnc.walk).Count -eq 0 -and @($daUnc.items).Count -eq 0) "UNC 的 -Roots／-CodexDirs 不掃描，記在 skippedPaths（$(@($daUnc.skippedPaths).Count) 個）"
+    # 程式自管位置（假的使用者資料夾裡的 ~\.codex、~\go）：git 專案裡的產物恢復判斷並列出（風險至少 B、加註），不在 git 專案裡的仍略過
+    $fakeHome = Join-Path $dev 'home'
+    $cxRepo = Join-Path $fakeHome '.codex\worktrees\a1b2\myrepo'; $goRepo = Join-Path $fakeHome 'go\src\github.com\me\web'; $cxTool = Join-Path $fakeHome '.codex\cache\tool'
+    New-Item -ItemType Directory -Path (Join-Path $cxRepo 'node_modules'), (Join-Path $cxRepo 'target'), (Join-Path $goRepo '.GIT'), (Join-Path $goRepo 'node_modules'), (Join-Path $cxTool 'node_modules') -Force | Out-Null
+    'gitdir: C:\nowhere\.git\worktrees\a1b2' | Set-Content (Join-Path $cxRepo '.git')
+    foreach ($pp in $cxRepo, $goRepo, $cxTool) { '{}' | Set-Content (Join-Path $pp 'package.json'); 'x' | Set-Content (Join-Path $pp 'package-lock.json'); 'x' | Set-Content (Join-Path $pp 'node_modules\m.js') }
+    '[package]' | Set-Content (Join-Path $cxRepo 'Cargo.toml'); 'x' | Set-Content (Join-Path $cxRepo 'target\t.bin')
+    $zoneSession = Join-Path $work 'dev-session-zone'; $realProfile = $env:USERPROFILE
+    try { $env:USERPROFILE = $fakeHome; Run 'scan-dev-artifacts.ps1' @('-SessionDir', $zoneSession, '-Roots', $fakeHome, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', (Join-Path $dev 'none'), '-SkipAppCaches') | Out-Null }
+    finally { $env:USERPROFILE = $realProfile }
+    $daZ = Read-PccJson (Join-Path $zoneSession 'dev-artifacts.json')
+    $zp = @{}; foreach ($i in @($daZ.items)) { $zp[$i.Path.ToLowerInvariant()] = $i }
+    $zNm = $zp[(Join-Path $cxRepo 'node_modules').ToLowerInvariant()]; $zT = $zp[(Join-Path $cxRepo 'target').ToLowerInvariant()]; $zGo = $zp[(Join-Path $goRepo 'node_modules').ToLowerInvariant()]
+    Assert ($zNm -and $zT -and $zGo -and $zNm.InGitRepo -and $zGo.InGitRepo -and $zGo.GitRepo -eq $goRepo) 'Codex worktree（.git 是檔案）與 ~\go\src（.GIT 資料夾，大小寫不同）裡的產物有列出'
+    Assert ($zNm -and $zNm.Risk -eq 'B' -and $zT.Risk -eq 'B' -and $zNm.Extra.toolManagedLocation -and (@($zNm.CheckBefore)[0]) -match '程式自管位置') '程式自管位置裡 git 專案的產物風險至少 B 並加註'
+    Assert ($daZ -and -not $zp.ContainsKey((Join-Path $cxTool 'node_modules').ToLowerInvariant()) -and [int64]$daZ.walk[0].toolManagedSkipped -ge 1) '程式自管位置裡不在 git 專案的 node_modules 仍略過'
     # 文字輸出預算：很多長路徑的項目時，中英文都不超過約 5000 字，並提示其餘的在 JSON
     $budgetRoot = Join-Path $dev 'budget'; $budgetCodex = Join-Path $dev 'budget-codex'; $longName = 'a-very-long-project-folder-name-for-output-budget-testing-' * 2
     foreach ($bi in 1..14) {
@@ -869,6 +885,17 @@ try {
     Assert ($rh -match 'Data Deduplication') '報告註明 Data Dedup 磁碟區的大小會高估'
     $dupHits = [regex]::Matches($rh, [regex]::Escape((Join-Path $wtOpen 'target'))).Count
     Assert ($rh -match '開發產物掃描也找到' -and $rh -match '兩支掃描都找到' -and $dupHits -eq 1) "兩支掃描都找到的產物在報告中只顯示一次並註明（出現 $dupHits 次）"
+    # 扣除後的數字：合計、風險 A、使用中都要扣掉重複的那一項
+    $dupG = @($da.gitRepoArtifacts.items | Where-Object { $_.Path -eq (Join-Path $wtOpen 'target') })[0]
+    $expTotal = Format-PccSize ([int64]$da.totals.bytes - [int64]$dupG.Bytes)
+    $expA = Format-PccSize ([int64]$da.totals.byRisk.A - $(if ($dupG.Risk -eq 'A') { [int64]$dupG.Bytes } else { 0 }))
+    $expUse = [int]$da.totals.inUseCount - $(if ($dupG.InUse) { 1 } else { 0 })
+    Assert ($dupG -and $rh.Contains("合計 $expTotal（") -and $rh.Contains("風險 A $expA、") -and $rh.Contains("看起來正在使用 $expUse 項")) "報告扣除重複後的合計、風險 A 與使用中數字正確（合計 $expTotal、A $expA、使用中 $expUse）"
+    # 開發產物超過 25 項時，報告提示其餘未顯示的項目數與大小
+    $bSession = Join-Path $work 'dev-session-budget-zh-TW'; $bDa = Read-PccJson (Join-Path $bSession 'dev-artifacts.json')
+    Run 'build-report.ps1' @('-SessionDir', $bSession) | Out-Null
+    $bh = [IO.File]::ReadAllText((Join-Path $bSession 'report.html'), [Text.Encoding]::UTF8)
+    Assert (@($bDa.items).Count -gt 25 -and $bh -match "另有 $(@($bDa.items).Count - 25) 項（[^）]+）未顯示，完整清單見 dev-artifacts\.json") "開發產物超過 25 項時報告提示未顯示的項目（共 $(@($bDa.items).Count) 項）"
     Assert ($rh -match '依通則找到的項目' -and $rh -match 'Code Cache &lt;i&gt;' -and $rh -match 'playwright uninstall' -and $rh -match '使用中：FakeChat') '報告列出依通則找到的項目（有跳脫）、官方做法與使用中的程式'
     Assert ($rh -match '掃描範圍（預設的開發資料夾' -and $rh -match '<code>D:\\src</code>') '報告列出 git 掃描的範圍'
     Assert ($rh -match 'Git 專案（只列資訊）' -and $rh -match 'D:\\src\\proj-feat' -and $rh -match '本工具不對 repo 執行 git，是否已推送請自行確認' -and $rh -match 'proj\\node_modules' -and $rh -match 'npm install' -and $rh -match '2026-01-02' -and $rh -match '2 個連結，未展開' -and $rh -notmatch '可移除') '報告列出 git 專案、大小、產物與最後修改時間，並註明不執行 git'

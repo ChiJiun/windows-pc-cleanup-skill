@@ -111,7 +111,7 @@
 
 ## 開發產物與 AI 工作區（`scan-dev-artifacts.ps1`）
 
-一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。git 專案裡的建置產物也會列出（`InGitRepo`、`GitRepo`）；`scan-git-projects.ps1` 也列出同一路徑時，`build-report.ps1` 只顯示一次（在 Git 專案表格）、大小只算一次。程式自己管理的位置（暫存以外的 `AppData`、`~\.vscode` 等）不列出。兩支腳本都不執行 git、也不開啟 `.git` 裡的檔案；是否已推送由使用者自己確認。
+一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。git 專案裡的建置產物也會列出（`InGitRepo`、`GitRepo`）；`scan-git-projects.ps1` 也列出同一路徑時，`build-report.ps1` 只顯示一次（在 Git 專案表格）、大小只算一次。程式自己管理的位置（暫存以外的 `AppData`、`~\.vscode`、`~\.codex`、`~\go` 等）不列出；但裡面若有 git 專案（例如 Codex worktree），專案裡的產物會列出，標 `Extra.toolManagedLocation`、風險至少 B，可能仍由該程式管理，刪除前要確認程式沒有在用。兩支腳本都不執行 git、也不開啟 `.git` 裡的檔案；是否已推送由使用者自己確認。
 
 | 項目 | 等級 | 建議做法 | 注意事項 |
 |---|---|---|---|
@@ -120,7 +120,8 @@
 | Python `.venv`／`venv`（有 `pyvenv.cfg`） | B | 先 `pip freeze > requirements.txt` 再刪；用 `python -m venv` 重建 | 沒有 requirements 或 lock 檔時，可能裝不回同樣的版本 |
 | `__pycache__`、`.pytest_cache`、`.mypy_cache` | A | 直接刪除 | 下次執行會重建 |
 | `.next`、`.nuxt`、`.turbo`（旁邊有 `package.json`）、專案的 `.gradle` | A | 停止 dev server／Gradle daemon（`gradlew --stop`）後刪除 | 下次建置比較慢 |
-| 其他標記為快取的資料夾（內含 `CACHEDIR.TAG`，例如共用的 `CARGO_TARGET_DIR`） | B | 關閉產生它的工具後刪除 | `CACHEDIR.TAG` 只表示可以重新產生；可能由多個專案共用，先確認是哪個工具在用 | 確認沒有要保留的發行檔或安裝檔後刪除 | 沒有專案檔佐證的同名資料夾一律不列出 |
+| 其他標記為快取的資料夾（內含 `CACHEDIR.TAG`，例如共用的 `CARGO_TARGET_DIR`） | B | 關閉產生它的工具後刪除 | `CACHEDIR.TAG` 只表示可以重新產生；可能由多個專案共用，先確認是哪個工具在用 |
+| `build`、`dist`（旁邊有專案檔） | B | 確認沒有要保留的發行檔或安裝檔後刪除 | 沒有專案檔佐證的同名資料夾一律不列出 |
 | Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中。`Extra.containsGitRepos` 不是空的（一般專案、worktree、bare repo 或 `.git` 是連結），刪除前由使用者確認每個專案都已推送（只在本機的提交刪掉就沒了；掃描不執行 git）；worktree 由使用者先用 `git worktree remove` 移除（未提交的變更會遺失）。`Extra.unreadableDirs` 大於 0 時，不能確定裡面沒有 git 專案 |
 | Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔。大小是實際佔用（稀疏映像只算實際配置的空間）。`Extra.containsGitRepos` 的規則同上 |
 | Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。有 `scan-app-data.ps1` 時，`AppData\Roaming`／`AppData\Local` 裡的同類快取由它找出；沒有時這支腳本也會看 `AppData\Roaming\Claude`、`ChatGPT`、`Cursor` |

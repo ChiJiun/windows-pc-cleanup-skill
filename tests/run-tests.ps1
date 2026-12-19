@@ -199,15 +199,16 @@ try {
     } else { Write-Host '  SKIP  系統磁碟沒有 8.3 短檔名，略過 PROGRA~1 測試' }
     # Windows 內建的相容性連結：路徑中間或最後一層是 junction／symlink
     $das = Join-Path ($env:SystemDrive + '\Documents and Settings') (Join-Path $env:USERNAME 'AppData')
-    if (Get-PccFinalPath $das) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $das)) -match '不建議整理') '拒絕經由 Documents and Settings 的 AppData' }
+    # 下面這幾個經由連結或系統管理共用的路徑，可能先被「只能整理本機固定磁碟上的資料夾」的檢查擋下（連結讀不到或是 UNC），也算拒絕
+    if (Get-PccFinalPath $das) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $das)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由 Documents and Settings 的 AppData' }
     else { Write-Host '  SKIP  沒有 Documents and Settings 相容性連結' }
     $allUsers = Join-Path (Split-Path $env:USERPROFILE -Parent) 'All Users'
-    if (Get-PccFinalPath $allUsers) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $allUsers)) -match '不建議整理') '拒絕 All Users（實際是 ProgramData）' }
+    if (Get-PccFinalPath $allUsers) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $allUsers)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕 All Users（實際是 ProgramData）' }
     else { Write-Host '  SKIP  沒有 All Users 相容性連結' }
     $defAppData = Join-Path (Split-Path $env:USERPROFILE -Parent) 'Default\AppData'
     if (Test-Path -LiteralPath $defAppData) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $defAppData)) -match '不建議整理') '拒絕預設使用者設定檔' }
     $adminShare = '\\localhost\' + $env:SystemDrive.TrimEnd(':') + '$\Users\' + $env:USERNAME + '\AppData'
-    if (Get-PccFinalPath $adminShare) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $adminShare)) -match '不建議整理') '拒絕經由本機系統管理共用的 AppData' }
+    if (Get-PccFinalPath $adminShare) { Assert ((Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $adminShare)) -match '不建議整理|只能整理本機固定磁碟上的資料夾') '拒絕經由本機系統管理共用的 AppData' }
     else { Write-Host '  SKIP  無法存取本機系統管理共用' }
     Assert ((Get-PccFinalPath (Join-Path $scan 'link')) -eq $real) 'Get-PccFinalPath 解析 junction'
     Assert ($null -eq (Get-PccFinalPath (Join-Path $work 'no-such-dir'))) 'Get-PccFinalPath 解析失敗時回傳 null'
@@ -492,6 +493,30 @@ try {
     $sw = [Diagnostics.Stopwatch]::StartNew(); $scOut4 = Run 'scan-git-projects.ps1' @('-SessionDir', $scS4, '-Roots', '\\127.0.0.1\nosuchshare\ABCDEF~1'); $sw.Stop()
     $skS = @((Read-PccJson (Join-Path $scS4 'git-projects.json')).scope.skippedRoots)
     Assert ($skS.Count -eq 1 -and $skS[0].Reason -eq 'not-local' -and $scOut4 -match '指定的位置都沒有掃描' -and $scOut4 -notmatch '預設的開發資料夾）') "scan-git-projects 的 -Roots 是含 ~ 的 UNC 時直接略過，並說明指定的位置都沒有掃描（$([int]$sw.Elapsed.TotalSeconds) 秒）"
+    # scan-large-items、organize-plan：先用字串與磁碟代號檢查，通過後才解析路徑（不存在的磁碟代號代表「不是本機固定磁碟」，不會碰到網路）
+    $noDrive = @([char[]]([int][char]'P'..[int][char]'Y') | Where-Object { -not (Test-Path "$($_):\") -and -not ([System.IO.DriveInfo]::GetDrives() | Where-Object Name -eq "$($_):\") })[0]
+    $liRoot = Join-Path $work 'li-root'; New-Item -ItemType Directory -Path $liRoot -Force | Out-Null
+    # powershell -File 不能傳陣列，所以每種 -Roots 各跑一次
+    $liRun = { param($tag, $root) $d = Join-Path $work "li-session-$tag"; Run 'scan-large-items.ps1' @('-SessionDir', $d, '-Roots', $root, '-MinSizeMB', '1') | Out-Null; Read-PccJson (Join-Path $d 'large-items.json') }
+    $liJ = & $liRun 'unc' '\\127.0.0.1\nosuchshare\ABCDEF~1'
+    Assert ($liJ -and @($liJ.roots).Count -eq 0 -and @($liJ.skippedRoots).Count -eq 1) "scan-large-items 的 -Roots 是含 ~ 的 UNC 時略過並記在 skippedRoots，不會改掃所有磁碟（$(@($liJ.skippedRoots | ForEach-Object Reason) -join '; ')）"
+    if ($noDrive) {
+        $liJ2 = & $liRun 'nodrive' "$($noDrive):\ABCDEF~1"
+        Assert ($liJ2 -and @($liJ2.roots).Count -eq 0 -and "$(@($liJ2.skippedRoots)[0].Reason)" -match "drive $($noDrive):") "scan-large-items 的 -Roots 不在本機固定磁碟上時，只看磁碟代號就略過（$(@($liJ2.skippedRoots)[0].Reason)）"
+    }
+    $liJ3 = & $liRun 'ok' $liRoot
+    Assert ($liJ3 -and @($liJ3.roots).Count -eq 1 -and @($liJ3.skippedRoots).Count -eq 0) 'scan-large-items 的本機 -Roots 照常掃描'
+    $opOut = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'op-session-unc'), '-Root', '\\127.0.0.1\nosuchshare\ABCDEF~1', '-AllowUnsafeRoot')
+    Assert ($opOut -match '只能整理本機固定磁碟上的資料夾') "organize-plan 的 -Root 是 UNC 時拒絕，-AllowUnsafeRoot 也不放寬"
+    if ($noDrive) {
+        $opOut2 = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'op-session-nodrive'), '-Root', "$($noDrive):\ABCDEF~1")
+        Assert ($opOut2 -match '只能整理本機固定磁碟上的資料夾' -and $opOut2 -match "drive $($noDrive):") "organize-plan 的 -Root 不在本機固定磁碟上時，只看磁碟代號就拒絕（$noDrive`:）"
+    }
+    foreach ($pair in @(@('scan-large-items.ps1', 'Resolve-PccRealPath $r'), @('organize-plan.ps1', 'Resolve-Path -LiteralPath $Root'))) {
+        $src = [IO.File]::ReadAllText((Join-Path $scripts $pair[0]))
+        $iCheck = $src.IndexOf('Get-PccUnsafePathReason'); $iResolve = $src.IndexOf($pair[1])
+        Assert ($iCheck -ge 0 -and $iResolve -gt $iCheck) "$($pair[0]) 先檢查路徑，才解析路徑"
+    }
     $jOut = Join-Path $work 'junction-to-unc'
     try {
         New-Item -ItemType Junction -Path $jOut -Target '\\127.0.0.1\c$\pcc-test-nowhere' -ErrorAction Stop | Out-Null

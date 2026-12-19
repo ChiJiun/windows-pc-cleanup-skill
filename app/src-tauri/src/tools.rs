@@ -77,7 +77,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec { name: "scan_system_items", zh: "盤點系統層的大項目：Windows.old、升級暫存、休眠檔、分頁檔、系統還原點、WinSxS、傳遞最佳化、錯誤報告、記憶體傾印、縮圖快取。全部是 C 類（只能由使用者用 Windows 內建功能處理或需要系統管理員），不能用 clear_folder／clean_old_files 清理；需要管理員才能查的項目會標成 needs-admin 並附操作步驟。唯讀。", en: "Inventory large system items: Windows.old, upgrade temp files, hibernation file, page file, restore points, WinSxS, Delivery Optimization, error reports, memory dumps, thumbnail cache. All are category C (the user handles them with built-in Windows tools, or they need admin) and cannot be cleaned with clear_folder/clean_old_files; items that need admin to view are marked needs-admin with steps. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_installed_apps", zh: "列出已安裝的程式（名稱、發行者、版本、安裝日期、大小、安裝位置、最後使用的線索），協助使用者判斷哪些又大又久沒用。只列出，不解除安裝；解除安裝請使用者自己到「設定 > 應用程式」處理。可能要 2～4 分鐘。唯讀。", en: "List installed programs (name, publisher, version, install date, size, location, last-used hints) to help the user spot large programs they no longer use. Lists only, never uninstalls; the user uninstalls from Settings > Apps. May take 2-4 minutes. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "scan_dev_artifacts", zh: "找出 AI 工具工作區（Claude Code 暫存 session 與 scratchpad、Codex 任務、AI 桌面程式在 Packages 裡的快取）、大型映像／封存檔（區分稀疏檔的實際佔用），以及開發建置產物（Rust target、node_modules、Python venv、__pycache__、.next、build／dist 等，git 專案裡的也列出並標出所屬專案），標出是否看起來正在使用、風險等級、建議清理方式與刪除前要確認的事。這些項目不能用 clear_folder／clean_old_files 清理，只能提供建議、由使用者決定與處理；正在使用的 session 不能動；工作區裡有 git 專案（containsGitRepos）時要先確認已推送。掃整顆磁碟可能要數分鐘。唯讀。", en: "Find AI tool workspaces (Claude Code temp sessions and scratchpads, Codex tasks, AI desktop app caches under Packages), large images/archives (actual size of sparse files), and build artifacts (Rust target, node_modules, Python venvs, __pycache__, .next, build/dist, ...; ones inside git repositories are listed too, with their repository), with whether each looks in use, risk level, suggested method and what to check before deleting. These cannot be cleaned with clear_folder/clean_old_files: give advice and let the user decide and act; sessions in use must not be touched; workspaces that contain git repositories (containsGitRepos) need their commits confirmed pushed first. A full-drive scan may take several minutes. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "maxDepth": { "type": "integer" }, "recentHours": { "type": "integer" } }), &[]) },
-        ToolSpec { name: "scan_git_projects", zh: "列出常見開發資料夾（或 roots 指定的位置）裡的 git 專案：路徑、總大小、可重建的專案產物（node_modules、target、.venv 等）大小、檔案最後修改時間，以及 .git 是資料夾、檔案（worktree／子模組）還是連結。只看檔案系統：不執行 git、不讀 .git 裡的任何內容、不跟進 junction／符號連結，所以不判斷是否已推送或有沒有未提交的修改，請使用者自行確認（例如在專案裡執行 git status、git stash list、git log --branches --not --remotes）。預設不掃下載、桌面、OneDrive、暫存、AppData；roots 只接受本機固定磁碟上的位置，其他的會略過並列出。這些專案與產物不能用 clear_folder／clean_old_files 清理，只提供資訊，由使用者決定與處理。唯讀。", en: "List git repositories in the common developer folders (or the places given in roots): path, total size, size of rebuildable project artifacts (node_modules, target, .venv, ...), last-modified time of the files, and whether .git is a folder, a file (worktree/submodule) or a link. File system only: never runs git, never reads anything inside .git and follows no junction or symbolic link, so it does not tell whether a repository is pushed or has uncommitted changes; the user must check that themselves (for example git status, git stash list, git log --branches --not --remotes in the repository). Downloads, Desktop, OneDrive, temp and AppData are not scanned by default; roots must be on a local fixed drive, others are skipped and listed. These repositories and artifacts cannot be cleaned with clear_folder/clean_old_files: give information and let the user decide and act. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "maxDepth": { "type": "integer" }, "recentDays": { "type": "integer" } }), &[]) },
+        ToolSpec { name: "scan_git_projects", zh: "列出常見開發資料夾（或 roots 指定的位置）裡的 git 專案：路徑、總大小、可重建的專案產物（node_modules、target、.venv 等）大小、檔案最後修改時間，以及 .git 是資料夾、檔案（worktree／子模組）還是連結。只看檔案系統：不執行 git、不讀 .git 裡的任何內容、不跟進 junction／符號連結，所以不判斷是否已推送或有沒有未提交的修改，請使用者自行確認（例如在專案裡執行 git status、git stash list、git log --branches --not --remotes）。預設不掃下載、桌面、OneDrive、暫存、AppData。roots 必須是本機磁碟上 X:\\ 開頭的完整路徑：UNC、\\\\?\\ 形式或含 ~ 的路徑會讓整個呼叫失敗；腳本判斷不能掃的位置（例如網路磁碟機代號）會略過並列出。這些專案與產物不能用 clear_folder／clean_old_files 清理，只提供資訊，由使用者決定與處理。唯讀。", en: "List git repositories in the common developer folders (or the places given in roots): path, total size, size of rebuildable project artifacts (node_modules, target, .venv, ...), last-modified time of the files, and whether .git is a folder, a file (worktree/submodule) or a link. File system only: never runs git, never reads anything inside .git and follows no junction or symbolic link, so it does not tell whether a repository is pushed or has uncommitted changes; the user must check that themselves (for example git status, git stash list, git log --branches --not --remotes in the repository). Downloads, Desktop, OneDrive, temp and AppData are not scanned by default. roots must be absolute paths on a local drive (X:\\...): UNC paths, \\\\?\\ forms or paths containing ~ make the whole call fail; places the script itself refuses (for example a mapped network drive) are skipped and listed. These repositories and artifacts cannot be cleaned with clear_folder/clean_old_files: give information and let the user decide and act. Read-only.", schema: obj(json!({ "roots": { "type": "array", "items": { "type": "string" } }, "maxDepth": { "type": "integer" }, "recentDays": { "type": "integer" } }), &[]) },
         ToolSpec { name: "scan_app_data", zh: "用通則找 AppData 與使用者資料夾裡可能可以清理的空間：依名稱找快取資料夾（Code Cache、GPUCache、ShaderCache、Cache 等，以及 ~\\.cache 底下各工具）、同一層有較新版本而且很久沒動的舊版本資料夾、大型資料夾（例如 ~\\.ollama、~\\.android），附上大小、多久沒動、相關程式是否執行中；已知程式附上官方清理方式（Hint）。先執行 scan_cleanup_targets 的話，已列過的位置不會重複列。這些項目不能用 clear_folder／clean_old_files 清理：優先建議 Hint 的官方做法，否則由使用者關閉程式後自行處理；模型庫等大型資料夾不要手動刪。可能要數分鐘。唯讀。", en: "Find space in AppData and the user folder by general rules: cache folders by name (Code Cache, GPUCache, ShaderCache, Cache, ..., and each tool folder under ~\\.cache), old version folders next to a newer one that have not changed for a long time, and large data folders (such as ~\\.ollama, ~\\.android), with size, how long they have been untouched and whether related apps are running; known apps get their official cleanup method (Hint). If scan_cleanup_targets ran first, locations it listed are not repeated. These items cannot be cleaned with clear_folder/clean_old_files: suggest the official method in Hint first, otherwise the user closes the app and handles it; never delete large data folders such as model stores by hand. May take several minutes. Read-only.", schema: obj(json!({ "top": { "type": "integer" }, "unusedDays": { "type": "integer" } }), &[]) },
         ToolSpec { name: "scan_startup", zh: "列出開機啟動項目與登入時執行的排程工作。唯讀。", en: "List startup items and scheduled tasks that run at logon. Read-only.", schema: obj(json!({}), &[]) },
         ToolSpec { name: "health_check", zh: "軟硬體健康檢查：CPU、記憶體、磁碟健康與剩餘空間、電池、事件記錄、Defender、異常程序，以及效能設定（電源計畫、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式；只檢查不修改）。約 30 秒到數分鐘。唯讀。", en: "Hardware/software health check: CPU, memory, disk health and free space, battery, event logs, Defender, abnormal processes, plus performance settings (power plan, Storage Sense, non-Microsoft auto-start services, SSD TRIM, drive optimization schedule, background apps; checked, never changed). From about 30 seconds to a few minutes. Read-only.", schema: obj(json!({}), &[]) },
@@ -136,7 +136,7 @@ fn arg_arr(a: &Value, k: &str) -> Vec<String> {
 
 /// 只看字串：X:\ 或 X:/ 開頭的磁碟路徑，不含控制字元、? * " < > |，第 3 個字元之後也不能再有 :（擋 ADS）。
 /// 不呼叫任何檔案系統 API；UNC（\\主機、//主機）、\\?\、\\.\、C:相對路徑都不通過。
-fn is_drive_abs(s: &str) -> bool {
+pub(crate) fn is_drive_abs(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3
         && b[0].is_ascii_alphabetic()
@@ -159,6 +159,10 @@ pub(crate) fn check_path_args(name: &str, args: &Value, zh: bool) -> Result<(), 
     let bad: Vec<String> = match name {
         "scan_large_items" | "scan_dev_artifacts" | "scan_git_projects" => arg_arr(args, "roots").iter().map(|r| expand(r)).filter(|r| !is_safe_scan_root(r)).collect(),
         "organize_plan" => arg_s(args, "root").filter(|r| !is_safe_scan_root(r)).into_iter().collect(),
+        // 整理計畫、紀錄與隔離資料夾：之後還會先用字串確認在工作階段（或整理）資料夾內，才開啟
+        "organize_apply" => ["plan", "quarantineDir"].iter().filter_map(|k| arg_s(args, k)).filter(|r| !is_safe_scan_root(r)).collect(),
+        "organize_undo" => arg_s(args, "log").filter(|r| !is_safe_scan_root(r)).into_iter().collect(),
+        // 清理的 path 允許 ~：catalog_target 只在字串和清單項目相符時才開啟它
         "clear_folder" | "clean_old_files" => arg_s(args, "path").filter(|r| !is_drive_abs(r)).into_iter().collect(),
         _ => vec![],
     };
@@ -169,8 +173,8 @@ pub(crate) fn check_path_args(name: &str, args: &Value, zh: bool) -> Result<(), 
     let shown: Vec<String> = bad.iter().map(|b| b.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()).collect();
     Err(msg(
         zh,
-        &format!("路徑參數不合格，沒有執行：只接受本機磁碟上 X:\\ 開頭的完整路徑，不能是 UNC（\\\\主機）、\\\\?\\ 等形式，也不能含 ~（短檔名）或 ? * \" < > | 等字元。被拒絕的路徑：{}", short_list(&shown, zh)),
-        &format!("Path argument rejected; nothing was run. Only absolute paths on a local drive starting with X:\\ are accepted: no UNC (\\\\host), \\\\?\\ or similar forms, no ~ (short names) and no ? * \" < > | characters. Rejected: {}", short_list(&shown, zh)),
+        &format!("路徑參數不合格，沒有執行：只接受本機磁碟上 X:\\ 開頭的完整路徑，不能是 UNC（\\\\主機）、\\\\?\\ 等形式，不能含 ? * \" < > | 等字元；roots、root、plan、log、quarantineDir 也不能含 ~（短檔名）。被拒絕的路徑：{}", short_list(&shown, zh)),
+        &format!("Path argument rejected; nothing was run. Only absolute paths on a local drive starting with X:\\ are accepted: no UNC (\\\\host), \\\\?\\ or similar forms and no ? * \" < > | characters; roots, root, plan, log and quarantineDir also must not contain ~ (short names). Rejected: {}", short_list(&shown, zh)),
     ))
 }
 
@@ -186,6 +190,20 @@ pub fn canonical(p: &Path) -> Option<PathBuf> {
 
 fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+}
+
+/// 開啟呼叫端給的檔案之前，先只用字串確認它在 dirs 其中一個資料夾底下（/ 視為 \\，不能含 . 或 .. 片段）。
+/// direct = true 時必須是那個資料夾的直接子項目。dirs 是本程式自己的資料夾（工作階段），可以先解析。
+pub(crate) fn string_inside_any(p: &str, dirs: &[&Path], direct: bool) -> bool {
+    let p = PathBuf::from(p.replace('/', "\\"));
+    plain_abs(&p)
+        && dirs.iter().any(|d| {
+            if direct {
+                p.parent().is_some_and(|x| same_path(x, d))
+            } else {
+                is_inside(&p, d)
+            }
+        })
 }
 
 pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
@@ -494,6 +512,19 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
         "measure_free" => return Ok(finish(scripts::run(&root, "measure-free.ps1", &[lang_arg()])?, Value::Null)),
         "organize_undo" => {
             let log = arg_s(args, "log").ok_or_else(|| msg(zh, "缺少 log。", "Missing log."))?;
+            // 先只用字串確認在工作階段資料夾內，才開啟（避免呼叫端給的 UNC 或外部路徑在檢查前就被存取）
+            let (sroot0, csroot0) = (sessions_root(), canonical(&sessions_root()));
+            let mut dirs: Vec<&Path> = vec![&sroot0];
+            if let Some(c) = &csroot0 {
+                dirs.push(c);
+            }
+            if !string_inside_any(&log, &dirs, false) {
+                return Err(msg(
+                    zh,
+                    &format!("只接受工作階段資料夾（{}）內的整理紀錄（organize_apply 回傳的 logFile）。", sroot0.display()),
+                    &format!("Only organize logs inside the sessions folder ({}) are accepted (the logFile returned by organize_apply).", sroot0.display()),
+                ));
+            }
             let lp = canonical(Path::new(&log)).ok_or_else(|| msg(zh, "找不到紀錄檔。", "Log file not found."))?;
             let fname = lp.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             if !lp.is_file() || !fname.starts_with("organize-log-") || !fname.ends_with(".csv") {
@@ -695,11 +726,15 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
             Ok(finish(out, data))
         }
         "organize_apply" => {
+            let csess = canonical(&session).unwrap_or(session.clone());
             let plan = match arg_s(args, "plan") {
+                // 先只用字串確認是目前工作階段資料夾的直接子項目，才開啟
+                Some(p) if !string_inside_any(&p, &[&session, &csess], true) => {
+                    return Err(msg(zh, "只接受目前工作階段內的 organize-plan-*.csv。", "Only organize-plan-*.csv files in the current session are accepted."));
+                }
                 Some(p) => canonical(Path::new(&p)).ok_or_else(|| msg(zh, "找不到計畫檔。", "Plan file not found."))?,
                 None => list_files(&session, "organize-plan-", ".csv").pop().map(|x| x.0).ok_or_else(|| msg(zh, "請先執行 organize_plan。", "Run organize_plan first."))?,
             };
-            let csess = canonical(&session).unwrap_or(session.clone());
             let fname = plan.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             if !plan.parent().is_some_and(|p| same_path(p, &csess)) || !fname.starts_with("organize-plan-") || !fname.ends_with(".csv") {
                 return Err(msg(zh, "只接受目前工作階段內的 organize-plan-*.csv。", "Only organize-plan-*.csv files in the current session are accepted."));
@@ -1090,6 +1125,30 @@ mod tests {
         // 錯誤訊息裡的控制字元換成空白
         let e = check_path_args("scan_git_projects", &json!({ "roots": ["\\\\h\\s\n假說明"] }), true).unwrap_err();
         assert!(!e.contains('\n'), "{e}");
+    }
+
+    #[test]
+    fn organize_paths_are_checked_as_strings_before_opening() {
+        // check_path_args：plan、quarantineDir、log 必須是磁碟路徑且不含 ~，否則在建立工作階段前就拒絕
+        for (name, k) in [("organize_apply", "plan"), ("organize_apply", "quarantineDir"), ("organize_undo", "log")] {
+            for bad in [r"\\127.0.0.1\nosuchshare\organize-log-x.csv", r"\\?\UNC\127.0.0.1\x\organize-plan-x.csv", r"\\.\C:\x.csv", "//127.0.0.1/s/x.csv", r"C:\PROGRA~1\organize-log-x.csv", "relative.csv"] {
+                assert!(check_path_args(name, &json!({ k: bad }), true).is_err(), "{name}.{k} {bad}");
+            }
+            assert!(check_path_args(name, &json!({ k: r"C:\Users\a\PCCleanup\s\organize-log-1.csv" }), true).is_ok(), "{name}.{k}");
+        }
+        assert!(check_path_args("organize_apply", &json!({}), true).is_ok());
+        // clear_folder 的 path 允許 ~（只有和清單字串相符才會開啟）
+        assert!(check_path_args("clear_folder", &json!({ "path": r"C:\Users\RUNNER~1\AppData\Local\Temp" }), true).is_ok());
+        // string_inside_any：只看字串，不開啟
+        let (root, sess) = (Path::new(r"C:\U\a\PCCleanup"), Path::new(r"C:\U\a\PCCleanup\20250101-000000"));
+        assert!(string_inside_any(r"C:\U\a\PCCleanup\s\organize-log-1.csv", &[root], false));
+        assert!(string_inside_any("C:/U/a/pccleanup/s/organize-log-1.csv", &[root], false));
+        assert!(!string_inside_any(r"C:\U\a\PCCleanup\..\x\organize-log-1.csv", &[root], false), "不能用 .. 跳出");
+        assert!(!string_inside_any(r"C:\U\a\PCCleanupEvil\organize-log-1.csv", &[root], false));
+        assert!(!string_inside_any(r"\\127.0.0.1\s\organize-log-1.csv", &[root], false));
+        assert!(string_inside_any(r"C:\U\a\PCCleanup\20250101-000000\organize-plan-1.csv", &[sess], true));
+        assert!(!string_inside_any(r"C:\U\a\PCCleanup\20250101-000000\sub\organize-plan-1.csv", &[sess], true), "直接子項目");
+        assert!(!string_inside_any(r"C:\U\a\PCCleanup\20250101-000000", &[sess], false));
     }
 
     #[test]

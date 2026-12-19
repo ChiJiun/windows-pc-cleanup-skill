@@ -16,6 +16,13 @@ $t0 = Get-Date
 
 # 預設掃描所有本機固定磁碟的根目錄（包含系統磁碟；使用者資料夾在系統磁碟底下，不需要另外掃）
 if (-not $Roots) { $Roots = @(Get-PccDriveSnapshot | ForEach-Object { "$($_.Drive)\" }) }
+# 只掃本機固定磁碟：先只用字串與磁碟代號檢查（UNC、網路磁碟機、路徑上指到外部的連結都不接受），通過後才解析路徑。
+# 指定的位置全部被拒時就不掃，不會改掃預設範圍
+$skippedRoots = New-Object System.Collections.Generic.List[object]
+$Roots = @(foreach ($r in $Roots) {
+    $why = Get-PccUnsafePathReason (ConvertTo-PccArgPath $r)
+    if ($why) { $skippedRoots.Add([pscustomobject]@{ Path = $r; Reason = $why }) } else { $r }
+})
 
 # 展開 junction 後去掉重複或被其他根目錄包含的項目，避免同一個位置算兩次
 $norm = { param($p) $p.TrimEnd('\').ToLowerInvariant() }
@@ -62,6 +69,8 @@ $isRootChild = { param($x) $rootSet -contains (& $norm $x.Parent) }
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     roots = @($walkRoots | ForEach-Object { $_.Real }); minSizeMB = $MinSizeMB
+    # 沒有掃描的位置（不在本機固定磁碟上，或路徑上的連結指到外部）與原因
+    skippedRoots = $skippedRoots.ToArray()
     isAdmin = (Test-PccIsAdmin)
     durationSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
     largeFiles = @($big | Sort-Object Bytes -Descending | Select-Object -First $Top)
@@ -83,6 +92,7 @@ Save-PccJson $result (Join-Path $SessionDir 'large-items.json')
 foreach ($t in $result.rootTotals) {
     Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
 }
+foreach ($sk in $skippedRoots) { Msg "略過（不在本機固定磁碟上）：$($sk.Path)（$($sk.Reason)）" "Skipped (not on a local fixed drive): $($sk.Path) ($($sk.Reason))" }
 Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"
 $sysMark = Msg '（系統檔，不能直接刪）' ' (system file, do not delete directly)'
 Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):"

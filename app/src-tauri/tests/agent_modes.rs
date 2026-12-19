@@ -282,6 +282,17 @@ fn unsafe_roots_are_rejected_before_anything_runs() {
             assert!(t.elapsed() < Duration::from_secs(2), "{tool} {root}: {:?}", t.elapsed());
         }
     }
+    // 其他路徑參數（整理計畫、紀錄、隔離資料夾、整理根目錄、清理路徑）：不需要 apply 也不能在檢查前開啟 UNC
+    for (tool, key) in [("organize_apply", "plan"), ("organize_apply", "quarantineDir"), ("organize_undo", "log"), ("organize_plan", "root"), ("clear_folder", "path"), ("clean_old_files", "path")] {
+        for bad in [r"\\127.0.0.1\nosuchshare\organize-log-x.csv", r"\\?\UNC\127.0.0.1\x\organize-plan-x.csv", r"\\.\C:\x"] {
+            let t = Instant::now();
+            let r = m.request(id, "tools/call", json!({ "name": tool, "arguments": { key: bad } }));
+            id += 1;
+            assert_eq!(r["result"]["isError"], true, "{tool}.{key} {bad}: {r}");
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{tool}.{key} {bad}: {r}");
+            assert!(t.elapsed() < Duration::from_secs(2), "{tool}.{key} {bad}: {:?}", t.elapsed());
+        }
+    }
     m.close();
     // 沒有建立任何工作階段（代表沒有執行 PowerShell）
     assert!(!sessions.exists(), "sessions folder was created");

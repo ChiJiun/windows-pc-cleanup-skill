@@ -15,6 +15,10 @@ param(
 # Windows PowerShell 5.1 在 param 預設值中取不到 $PSScriptRoot，所以在這裡補
 if (-not $RulesFile) { $RulesFile = Get-PccDefaultRulesFile }
 $SessionDir = Get-PccSessionDir $SessionDir
+# 先只用字串與磁碟代號確認在本機固定磁碟上（UNC、網路磁碟機、路徑上指到外部的連結都不接受），通過後才解析路徑；
+# -AllowUnsafeRoot 不會放寬這一項
+$rootWhy = Get-PccUnsafePathReason (ConvertTo-PccArgPath $Root)
+if ($rootWhy) { throw (Msg "只能整理本機固定磁碟上的資料夾：$Root（$rootWhy）" "Only folders on a local fixed drive can be organized: $Root ($rootWhy)") }
 $Root = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
 
 # 擋下危險的整理目標：磁碟根目錄、使用者資料夾本身或它的上層、系統與程式資料夾、預設使用者設定檔、

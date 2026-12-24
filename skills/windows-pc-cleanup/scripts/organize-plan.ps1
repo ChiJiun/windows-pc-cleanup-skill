@@ -107,7 +107,9 @@ if ($rules.subfolders.move) {
 }
 
 $out = Join-Path $SessionDir ("organize-plan-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-$plan | Export-Csv -LiteralPath $out -NoTypeInformation -Encoding UTF8
+# -NoTypeInformation 只在 Windows PowerShell 5.1 需要；新版 PowerShell 7 會對它發出過時警告（警告文字跟著系統語言，會混進輸出）
+$csvArgs = @{ Encoding = 'UTF8' }; if ($PSVersionTable.PSVersion.Major -lt 6) { $csvArgs.NoTypeInformation = $true }
+$plan | Export-Csv -LiteralPath $out @csvArgs
 Msg "計畫：$out（共 $($plan.Count) 筆，沒有搬動任何檔案）" "Plan: $out ($($plan.Count) entries; nothing was moved)"
 Msg '— 搬移 —' '— Move —'
 $plan | Where-Object Action -eq 'Move' | Group-Object Category | Sort-Object Name | ForEach-Object { "  {0,-24} {1,4}" -f $_.Name, $_.Count }

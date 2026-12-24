@@ -233,7 +233,7 @@ if ($appData -and (@($appData.caches).Count -or @($appData.oldVersions).Count -o
 }
 if ($gitProj -and $gitProj.PSObject.Properties['projects'] -and @($gitProj.projects).Count) {
     $gs = $gitProj.summary
-    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案（只列資訊）' 'Git repositories (information only)'), (Enc (Msg "共 $($gs.projects) 個專案，合計 $(Format-PccSize $gs.bytes)，其中專案產物 $(Format-PccSize $gs.artifactBytes)。本工具不對 repo 執行 git，是否已推送請自行確認（例如在專案裡執行 git status、git log --branches --not --remotes）；本工具不會刪除專案或產物。" "$($gs.projects) repositories, $(Format-PccSize $gs.bytes) in total, of which $(Format-PccSize $gs.artifactBytes) are project artifacts. This tool does not run git in any repository; check yourself whether a repository is pushed (for example git status and git log --branches --not --remotes in that repository). This tool never deletes repositories or artifacts.")))
+    A ('<h3>{0}</h3><p class="note">{1}</p>' -f (Msg 'Git 專案（只列資訊）' 'Git repositories (information only)'), (Enc (Msg "共 $($gs.projects) 個專案，合計 $(Format-PccSize $gs.bytes)，其中專案產物 $(Format-PccSize $gs.artifactBytes)。本工具不對 repo 執行 git，是否已推送請自行確認（例如在專案裡執行 git status、git log --branches --not --remotes；來路不明的專案先不要在裡面執行 git，專案的設定可以讓 git 執行它指定的程式）；本工具不會刪除專案或產物。" "$($gs.projects) repositories, $(Format-PccSize $gs.bytes) in total, of which $(Format-PccSize $gs.artifactBytes) are project artifacts. This tool does not run git in any repository; check yourself whether a repository is pushed (for example git status and git log --branches --not --remotes in that repository; do not run git inside a repository of unknown origin, because its settings can make git run a program it names). This tool never deletes repositories or artifacts.")))
     if ($gitProj.PSObject.Properties['scope'] -and $gitProj.scope) {
         # 實際找專案的範圍（預設只找常見的開發資料夾，不找下載、桌面、OneDrive、暫存、AppData）
         $sc = $gitProj.scope
@@ -254,11 +254,16 @@ if ($gitProj -and $gitProj.PSObject.Properties['projects'] -and @($gitProj.proje
             $dk = Get-PccReportKey $a.Path
             if ($devDup.ContainsKey($dk)) {
                 $both = ' <span class="chip">' + (Msg '開發產物掃描也找到' 'also found by the build artifact scan') + '</span>'
-                if ($devDup[$dk].InUse) { $both += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' }
+                # 這一筆不會出現在下方的開發產物表格，所以開發產物掃描給的風險與「程式自管位置」提醒要在這裡顯示
+                $dd = $devDup[$dk]
+                if ($dd.Risk) { $both += ' <span class="chip">' + (Enc (Msg "風險 $($dd.Risk)" "Risk $($dd.Risk)")) + '</span>' }
+                if ($dd.PSObject.Properties['ToolManaged'] -and $dd.ToolManaged) { $both += ' <span class="chip c-warn">' + (Msg '程式自管位置' 'Program-managed location') + '</span> <span class="note">' + (Enc (Msg '可能是其他程式或外掛自己的 git clone，刪除後該程式可能要重新安裝' 'this may be another program''s or plugin''s own git clone; that program may need to be reinstalled after it is deleted')) + '</span>' }
+                if ($dd.InUse) { $both += ' <span class="chip c-warn">' + (Msg '使用中' 'In use') + '</span>' }
             }
             $notes += "$(Enc $a.Kind)：<code>$(Enc $a.Path)</code> $(Enc (Sz $a.Bytes))$rb$both"
         }
         if ($pr.Links) { $notes += Enc (Msg "裡面有 $($pr.Links) 個連結，未展開" "$($pr.Links) links inside, not followed") }
+        if ($pr.PSObject.Properties['ArtifactsTruncated'] -and $pr.ArtifactsTruncated) { $notes += Enc (Msg '資料夾太多，產物只找了一部分' 'Too many folders; only some artifacts were found') }
         A ("<tr><td>{0}</td><td class=""num"">{1}</td><td>{2}</td><td>{3}</td></tr>" -f $what, (Enc (Sz $pr.Bytes)), (Enc $day), ($notes -join '<br>'))
     }
     A '</tbody></table></div>'

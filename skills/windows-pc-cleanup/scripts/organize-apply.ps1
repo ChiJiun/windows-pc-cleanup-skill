@@ -61,7 +61,9 @@ foreach ($r in $rows) {
 }
 
 $logFile = Join-Path $SessionDir "organize-log-$stamp.csv"
-$log | Export-Csv -LiteralPath $logFile -NoTypeInformation -Encoding UTF8
+# -NoTypeInformation 只在 Windows PowerShell 5.1 需要；新版 PowerShell 7 會對它發出過時警告（警告文字跟著系統語言，會混進輸出）
+$csvArgs = @{ Encoding = 'UTF8' }; if ($PSVersionTable.PSVersion.Major -lt 6) { $csvArgs.NoTypeInformation = $true }
+$log | Export-Csv -LiteralPath $logFile @csvArgs
 # 在整理目標底下留一份紀錄與還原腳本，工作階段資料夾被刪掉也能還原
 $firstSource = ($rows | Select-Object -First 1).Source
 $targetRoot = if ($firstSource) { Split-Path $firstSource -Parent } else { $null }

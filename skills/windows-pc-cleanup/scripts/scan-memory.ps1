@@ -244,34 +244,82 @@ $pageFiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue
 })
 
 # ---- 程序快照 ----
-# 使用者資料夾的各種寫法：C:\Users\名稱、C:/Users/名稱、/c/Users/名稱（Git Bash／MSYS）、/mnt/c/Users/名稱（WSL）、8.3 短檔名
-$script:PccUserPatterns = @()
-if ($env:USERPROFILE) {
-    $forms = New-Object System.Collections.Generic.List[string]
-    $forms.Add($env:USERPROFILE)
-    try { $sp = [PccMemInfo]::ShortPath($env:USERPROFILE); if ($sp) { $forms.Add($sp) } } catch { }
-    $script:PccUserPatterns = @($forms | Select-Object -Unique | ForEach-Object {
-        if ($_ -match '^([A-Za-z]):\\(.*)$') {
+function Get-PccHideRules {
+    # 要從輸出遮掉的個資樣式：每一項是 @(regex, 替換文字)，Hide-PccUser 依序套用。只做字串處理。
+    # UserProfiles：使用者資料夾（完整路徑與 8.3 短檔名）；UserNames：使用者名稱；ComputerNames：電腦名稱（NetBIOS 與 DNS 主機名稱）
+    param([string[]]$UserProfiles = @(), [string[]]$UserNames = @(), [string[]]$ComputerNames = @())
+    $rules = New-Object System.Collections.Generic.List[object]
+    # 使用者資料夾的各種寫法：C:\Users\名稱、C:/Users/名稱、/c/Users/名稱（Git Bash／MSYS）、/mnt/c/Users/名稱（WSL）、8.3 短檔名
+    foreach ($f in @($UserProfiles | Where-Object { $_ } | Select-Object -Unique)) {
+        if ($f -match '^([A-Za-z]):\\(.*)$') {
             $drive = $Matches[1]; $parts = @($Matches[2] -split '\\' | ForEach-Object { [regex]::Escape($_) })
             # 磁碟代號後面可接 \ 或 /；路徑分隔可重複（例如 \\ 或 //，JSON 跳脫或 shell 引號裡常見）
-            '(?i)(?:\b' + $drive + ':|/mnt/' + $drive + '|/' + $drive + ')[\\/]+' + ($parts -join '[\\/]+') + '(?![^\\/"''\s;,)\]}])'
+            $rules.Add(@(('(?i)(?:\b' + $drive + ':|/mnt/' + $drive + '|/' + $drive + ')[\\/]+' + ($parts -join '[\\/]+') + '(?![^\\/"''\s;,)\]}])'), '%USERPROFILE%'))
         }
-    })
+    }
+    # URL 編碼的路徑（C%3A%5CUsers%5C名稱、…%2FUsers%2F名稱）：名稱到下一個編碼的分隔符號為止
+    $enc = '(?:%5C|%2F)'
+    $rules.Add(@(('(?i)(' + $enc + '+Users' + $enc + '+)(?:(?!' + $enc + ')[^\\/"''\s;,&])+'), '$1<user>'))
+    # 其他使用者的資料夾。名稱含空白時（C:\Users\Mary Jones\…）整段一起遮：要接著路徑分隔、引號或字串結尾才算，避免把後面的參數吃掉
+    $nm = '[^\\/"''\s;,:|=+*?<>\[\]]'
+    $rules.Add(@(('(?i)([\\/]Users[\\/]+)(?!Public\b|Default\b|All Users\b|%USERPROFILE%)(?:' + $nm + '+(?: ' + $nm + '+)+(?=[\\/"'']|$)|[^\\/"''\s;,]+)'), '$1<user>'))
+    # WSL／Linux 的家目錄：/home/名稱、\\wsl.localhost\<發行版>\home\名稱、\\wsl$\<發行版>\home\名稱
+    $rules.Add(@('(?i)([\\/]home[\\/]+)[^\\/"''\s;,:]+', '$1<user>'))
+    # 使用者名稱本身（不在 Users 底下的路徑如 D:\名稱\proj、--user 名稱）。太短的名稱，以及 user、admin 這類不是個資的通用帳號名稱不遮：
+    # 遮了會把 --user-data-dir 之類的旗標弄亂。前後不能緊鄰英數字，避免遮到別的字的一部分
+    $generic = 'user', 'users', 'admin', 'administrator', 'owner', 'guest', 'test', 'root', 'home', 'default', 'public', 'system', 'dev', 'pc'
+    foreach ($n in @($UserNames | Where-Object { $_ } | Select-Object -Unique | Sort-Object Length -Descending)) {
+        $min = if ($n -match '^[\x00-\x7f]+$') { 3 } else { 2 }
+        if ($n.Length -lt $min -or $generic -contains $n) { continue }
+        $rules.Add(@(('(?i)(?<![A-Za-z0-9_<%])' + [regex]::Escape($n) + '(?![A-Za-z0-9_>%])'), '<user>'))
+    }
+    # 電腦名稱：NetBIOS 名稱最多 15 個字，DNS 主機名稱可能比較長，兩個都遮（長的先）
+    foreach ($n in @($ComputerNames | Where-Object { $_ -and $_.Length -ge 3 } | Select-Object -Unique | Sort-Object Length -Descending)) {
+        $rules.Add(@(('(?i)\b' + [regex]::Escape($n) + '\b'), '<computer>'))
+    }
+    , $rules.ToArray()
 }
+$upForms = New-Object System.Collections.Generic.List[string]
+if ($env:USERPROFILE) {
+    $upForms.Add($env:USERPROFILE)
+    try { $sp = [PccMemInfo]::ShortPath($env:USERPROFILE); if ($sp) { $upForms.Add($sp) } } catch { }
+}
+# DNS 主機名稱：只讀本機的設定，不做名稱查詢
+$dnsHost = try { [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().HostName } catch { $null }
+$script:PccHideRules = Get-PccHideRules -UserProfiles $upForms.ToArray() -UserNames @($env:USERNAME, $(if ($env:USERPROFILE) { Split-Path $env:USERPROFILE -Leaf })) -ComputerNames @($env:COMPUTERNAME, $dnsHost)
 function Hide-PccUser([string]$s) {
-    # 把使用者資料夾換成 %USERPROFILE%、其他使用者的資料夾換成 <user>、電腦名稱換成 <computer>，避免輸出帶出個資
+    # 把使用者資料夾換成 %USERPROFILE%、其他使用者的資料夾與使用者名稱換成 <user>、電腦名稱換成 <computer>，避免輸出帶出個資
     if (-not $s) { return $s }
-    foreach ($re in $script:PccUserPatterns) { $s = [regex]::Replace($s, $re, '%USERPROFILE%') }
-    $s = [regex]::Replace($s, '(?i)([\\/]Users[\\/]+)(?!Public\b|Default\b|All Users\b|%USERPROFILE%)[^\\/"''\s;,]+', '$1<user>')
-    if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 3) { $s = [regex]::Replace($s, '(?i)\b' + [regex]::Escape($env:COMPUTERNAME) + '\b', '<computer>') }
+    foreach ($r in $script:PccHideRules) { $s = [regex]::Replace($s, $r[0], $r[1]) }
     $s
 }
 function Protect-PccCmd([string]$s) {
-    # 命令列：遮蔽使用者名稱，並把 token／password／key 之類參數的值換成 ***
+    # 命令列：遮蔽使用者名稱，並把 token／password／key 之類參數的值換成 ***。寧可多遮，也不要漏掉機密；只有明顯不是機密的才保留。
     if (-not $s) { return $s }
     $s = Hide-PccUser $s
-    $s = [regex]::Replace($s, '(?i)((?:--?|/)?\b(?:[a-z0-9]+[-_])*(?:token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|credential|bearer)s?\b["'']?\s*[=:\s]\s*)("[^"]*"|''[^'']*''|[^\s"'']+)', '$1***')
-    $s = [regex]::Replace($s, '(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', '$1***@')
+    # Authorization 標頭：連同 Bearer／Basic 之類的類型一起遮
+    $s = [regex]::Replace($s, '(?i)(\bauthorization["'']?\s*[:=]\s*)(?:[a-z]+\s+)?[^\s"'']+', '$1***')
+    # 名稱含 token／password／secret／key／auth／credential 的參數，後面的值換成 ***（--secret-key=x、--api-key x、MY_TOKEN=x、"token": "x"）。
+    # 不比對的情況（用 lookahead 排除，後面的字才能繼續被檢查）：
+    #   --no-auth、--disable-auth 這類否定旗標後面接的不是它的值（--no-auth server.js）；
+    #   不帶旗標符號的 auth／credential 後面接純小寫英文字的子指令（git credential fill、gh auth login）。
+    $kw = '(?<![\w-])(?!(?:--?|/)(?:no|disable|disabled|skip|without|ignore)[-_][a-z0-9_-]*(?=\s|$))(?!(?:auth|credentials?)[ \t]+(?-i:[a-z]+(?:-[a-z]+)*)(?=\s|$))' +
+        '(?<pre>(?:--?|/)?\b(?<name>(?:[a-z0-9]+[-_])*(?<kw>token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|credential|bearer)(?<pl>s)?(?:[-_][a-z0-9]+)*)\b["'']?\s*[=:\s]\s*)(?<val>"[^"]*"|''[^'']*''|[^\s"'']+)'
+    $s = [regex]::Replace($s, $kw, [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        # 數量不是機密：複數的 tokens，或名稱帶 max／limit／count 等字的 token 參數，後面是純數字時保留（--tokens 5、--max-tokens=4096）
+        if ($m.Groups['kw'].Value -eq 'token' -and $m.Groups['val'].Value -match '^["'']?\d{1,9}["'']?$' -and
+            ($m.Groups['pl'].Success -or $m.Groups['name'].Value -match '(?i)(^|[-_])(max|min|num|n|limit|count|budget|size|length|len|window)([-_]|$)')) { return $m.Value }
+        $m.Groups['pre'].Value + '***'
+    }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    # 網址裡的帳號密碼或 token（https://user:pass@host、https://ghp_xxx@github.com）
+    $s = [regex]::Replace($s, '(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@', '$1***@')
+    # -p 值（mysql、sshpass 等的密碼）：純數字或連接埠對應（-p 8080、-p 8080:80）明顯不是密碼，其餘都遮
+    $s = [regex]::Replace($s, '(?<![\w-])(-p\s+)("[^"]*"|''[^'']*''|[^\s"'']+)', [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        if ($m.Groups[2].Value -match '^["'']?[\d.:]{1,21}["'']?$' -or $m.Groups[2].Value -eq '***') { return $m.Value }
+        $m.Groups[1].Value + '***'
+    })
     $s
 }
 function Get-PccShort([string]$s, [int]$Max = 300) { if (-not $s) { return $s }; $s = ($s -replace '\s+', ' ').Trim(); if ($s.Length -gt $Max) { $s.Substring(0, $Max) + '…' } else { $s } }
@@ -289,7 +337,7 @@ $browserNames = @('brave.exe', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'opera
 # agent 只看程式名稱與路徑，再加上 node／python 等直譯器的命令列；瀏覽器的命令列（擴充功能名稱、網址）容易誤判，不判斷
 $agentPattern = 'claude|codex|gemini|cursor|windsurf|copilot|\baider\b|opencode'
 # 開發工具：開發伺服器與編輯器的命令列特徵，加上建置工具與直譯器的程式名稱（C# 端以「名稱 路徑 命令列」比對）
-$devToolNames = 'cargo|rustc|rust-analyzer|python|pythonw|py|uv|node|deno|bun|go|gopls|dotnet|java|javaw|ruby|php|esbuild'
+$devToolNames = 'cargo|rustc|rust-analyzer|python|pythonw|python3(?:\.\d+)?|py|uv|node|deno|bun|go|gopls|dotnet|msbuild|devenv|cl|cmake|ninja|make|java|javaw|ruby|php|esbuild'
 $devPattern = '\bvite\b|next(\.js)? dev|webpack|npm(\.cmd)? (run|start)|pnpm|yarn|uvicorn|flask|runserver|gunicorn|nodemon|jupyter|ipykernel|\.vscode|microsoft vs code|jetbrains|(^|[\\/ "])(' + $devToolNames + ')(\.exe)?(?=[ "]|$)'
 $interpNames = @('node.exe', 'bun.exe', 'deno.exe', 'python.exe', 'pythonw.exe', 'uv.exe')
 
@@ -379,8 +427,11 @@ $vmNote = Msg '虛擬機（Hyper-V、Windows 沙箱、容器）裡可能有正�
 function Get-PccAppCaution($a) {
     if ($a.RootName -match '^vmmemwsl$') { return $wslNote }
     if ($a.RootName -match '^vmmem') { return $vmNote }
-    if ($a.Agent -or $a.DevServer) { return $inUseNote }
+    # Session 0 的服務就算名稱或命令列像 agent／開發工具（例如 codex-windows-sandbox-service.exe、以服務執行的 node），也要先提醒「不要直接結束」；
+    # 同名的程式可能同時有使用者自己開的，所以兩條都附
+    if ($a.Service -and ($a.Agent -or $a.DevServer)) { return "$serviceNote $inUseNote" }
     if ($a.Service) { return $serviceNote }
+    if ($a.Agent -or $a.DevServer) { return $inUseNote }
     ''
 }
 $apps = @($appTable.Values | ForEach-Object {
@@ -457,7 +508,7 @@ if (Test-Path -LiteralPath $wslCfgPath -PathType Leaf) {
                 elseif ($section -eq 'experimental' -and $k -eq 'automemoryreclaim') { $wslCfg.autoMemoryReclaim = $v }
             }
         }
-    } catch { $wslCfg.error = $_.Exception.Message }
+    } catch { $wslCfg.error = Hide-PccUser $_.Exception.Message }
 }
 
 # ---- 收效能計數器結果 ----
@@ -489,6 +540,7 @@ $S = { param($b) Format-PccSize $b }
 $noKill = Msg '由你決定要關閉哪些；這個工具不會自動結束任何程序。' 'You decide what to close; this tool never ends processes on its own.'
 function Get-PccAppAdvice($a) {
     $est = & $S $a.PrivateBytes
+    $serviceAdvice = Msg "$($a.Label) 是 Windows 服務（Session 0），不要直接結束它；先找出是哪個功能在用它（例如 vmcompute 對應 WSL、Docker、Windows 沙箱；MsMpEng 是防毒），從那個功能關閉或調整，用量就會下降。" "$($a.Label) is a Windows service (session 0); do not end it directly. Find the feature that uses it (vmcompute serves WSL, Docker and Windows Sandbox; MsMpEng is antivirus) and close or adjust that feature instead."
     if ($a.Browser) {
         $tabs = $a.Kinds | Where-Object Kind -in 'renderer', 'tab' | Select-Object -First 1
         $ext = $a.Kinds | Where-Object Kind -eq 'extension' | Select-Object -First 1
@@ -496,10 +548,11 @@ function Get-PccAppAdvice($a) {
         $e = if ($ext) { Msg "，擴充功能 $($ext.Count) 個共 $(& $S $ext.PrivateBytes)" ", $($ext.Count) extensions using $(& $S $ext.PrivateBytes)" } else { '' }
         return (Msg "關閉不用的 $($a.Label) 分頁（$t$e），或開啟「記憶體節省」讓閒置分頁休眠；完全關閉約可釋放 $est（估計值）。" "Close $($a.Label) tabs you are not using ($t$e), or turn on Memory Saver so idle tabs sleep; closing it completely frees about $est (estimate).")
     }
+    # Windows 服務（Session 0）先判斷：就算它看起來像 agent 或開發工具，也不能建議使用者直接結束
+    if ($a.Service -and $a.RootName -notmatch '^vmmem') { return $serviceAdvice }
     if ($a.Agent) { return (Msg "結束已完成的 $($a.Label) session，或存檔後重新啟動它（會一併收掉底下的 node、bash、編譯器等子程序）；全部結束約可釋放 $est（估計值）。" "End $($a.Label) sessions that are finished, or restart it after saving (this also ends its node, bash and compiler child processes); ending all of it frees about $est (estimate).") }
     if ($a.RootName -match '^vmmemwsl$') { return (Msg "見 WSL 的建議；關閉 WSL 約可釋放 $est（估計值）。" "See the WSL advice; shutting WSL down frees about $est (estimate).") }
     if ($a.RootName -match '^vmmem') { return (Msg "這是虛擬機（Hyper-V、Windows 沙箱、Docker 等）的記憶體；從對應的管理工具關閉不用的虛擬機或容器，約可釋放 $est（估計值）。" "This is VM memory (Hyper-V, Windows Sandbox, Docker and so on); shut down VMs or containers you do not use from their own tool to free about $est (estimate).") }
-    if ($a.Service) { return (Msg "$($a.Label) 是 Windows 服務（Session 0），不要直接結束它；先找出是哪個功能在用它（例如 vmcompute 對應 WSL、Docker、Windows 沙箱；MsMpEng 是防毒），從那個功能關閉或調整，用量就會下降。" "$($a.Label) is a Windows service (session 0); do not end it directly. Find the feature that uses it (vmcompute serves WSL, Docker and Windows Sandbox; MsMpEng is antivirus) and close or adjust that feature instead.") }
     if ($a.DevServer) { return (Msg "確認建置、測試、開發伺服器或編輯器是否還在用，停止不再需要的；全部結束約可釋放 $est（估計值）。" "Check whether the builds, tests, dev servers or editors are still needed and stop the ones that are not; ending all of them frees about $est (estimate).") }
     Msg "不用時關閉 $($a.Label)；關閉約可釋放 $est（估計值）。" "Close $($a.Label) when not in use; closing it frees about $est (estimate)."
 }

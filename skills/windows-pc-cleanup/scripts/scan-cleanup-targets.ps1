@@ -3,15 +3,48 @@ param([Parameter(Mandatory)][string]$SessionDir, [int]$OlderThanDays = 7, [switc
 . "$PSScriptRoot\common.ps1"
 $SessionDir = Get-PccSessionDir $SessionDir
 
+function Test-PccToolQueryOnPath {
+    # 程式所在的資料夾，是不是 PATH 裡某一個「完整路徑項目」（X:\… 或 \\主機\… 開頭）。只比對字串，不碰檔案系統。
+    # 項目去掉前後空白與引號、結尾反斜線，正規化（. 與 ..）後不分大小寫比對。
+    # 相對或不完整的項目（.、空字串、node_modules\.bin、C:foo、\foo）會依目前資料夾解析，不算。
+    param([string]$Exe, [string]$PathValue)
+    $dir = try { [System.IO.Path]::GetDirectoryName((ConvertTo-PccLexicalFullPath $Exe)) } catch { $null }
+    if (-not $dir) { return $false }
+    $dir = $dir.TrimEnd('\')
+    foreach ($entry in "$PathValue" -split ';') {
+        $p = $entry.Trim().Trim('"').Trim()
+        if ($p -notmatch '^([A-Za-z]:\\|\\\\)') { continue }
+        $n = try { (ConvertTo-PccLexicalFullPath $p).TrimEnd('\') } catch { $null }
+        if ($n -and [string]::Equals($n, $dir, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    $false
+}
+function Resolve-PccToolQuery {
+    # 找出查詢指令實際會執行的程式。只找 .exe／.cmd／.bat（不執行 .ps1，也不呼叫 python，避免觸發 Microsoft Store 的 python 捷徑）。
+    # 只執行「從 PATH 裡的完整路徑項目找到」的程式：PATH 裡有相對或不完整的項目（.、node_modules\.bin、C:foo、\foo）時，
+    # 同名的程式會從目前資料夾解析出來，執行它等於執行那個資料夾裡來路不明的程式。
+    # 使用者自己以完整路徑放進 PATH 的資料夾一律信任（即使在目前資料夾或某個專案底下）。
+    # 可以執行時回傳完整路徑；指令不存在回傳 $null；不能執行時記在 $script:PccToolQuerySkipped（輸出會註明）並回傳 $null，不改找 PATH 後面的同名程式。
+    param([string]$Name)
+    if ($null -eq $script:PccToolQuerySkipped) { $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object] }
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' } | Select-Object -First 1
+    if (-not $cmd) { return $null }
+    $exe = "$($cmd.Source)"; $full = $null
+    # PATH 的項目是相對路徑時 Get-Command 回傳相對位置；項目是「.」時回傳的卻是完整路徑，所以還要對照 PATH 的項目
+    if ([System.IO.Path]::IsPathRooted($exe) -and $exe -match '^([A-Za-z]:\\|\\\\)') { $full = try { ConvertTo-PccLexicalFullPath $exe } catch { $null } }
+    if (-not $full -or -not (Test-PccToolQueryOnPath $full $env:Path)) {
+        if (-not @($script:PccToolQuerySkipped | Where-Object { $_.Name -eq $Name }).Count) { $script:PccToolQuerySkipped.Add([pscustomobject]@{ Name = $Name; Path = $exe; Reason = 'relative-path' }) }
+        return $null
+    }
+    $full
+}
 function Start-PccToolQuery {
     # 啟動唯讀的查詢指令（例如 npm config get cache），不等待結束；所有查詢同時跑，最後再用 Get-PccToolQuery 收結果。
-    # 只找 .exe／.cmd（不執行 .ps1，也不呼叫 python，避免觸發 Microsoft Store 的 python 捷徑）。指令不存在時回傳 $null。
+    # 指令不存在、或解析到不能執行的位置（見 Resolve-PccToolQuery）時回傳 $null。
     param([string]$Name, [string[]]$Arguments)
     if ($SkipToolQueries) { return $null }
-    # PATH 中有相對路徑時 Get-Command 可能回傳相對位置（會依目前資料夾解析成別的檔案），只接受完整路徑
-    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' -and [System.IO.Path]::IsPathRooted($_.Source) -and $_.Source -match '^([A-Za-z]:\\|\\\\)' } | Select-Object -First 1
-    if (-not $cmd) { return $null }
-    $exe = $cmd.Source
+    $exe = Resolve-PccToolQuery $Name
+    if (-not $exe) { return $null }
     $argLine = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     if ($exe -match '\.(cmd|bat)$') { $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'; $psi.Arguments = "/d /s /c `"`"$exe`" $argLine`"" }
@@ -45,6 +78,8 @@ function Get-PccToolQuery {
     if ($line) { try { return [System.IO.Path]::GetFullPath($line) } catch { } }
     return $null
 }
+# 因為安全理由沒有執行的查詢指令（Name、Path、Reason：relative-path = 不是從 PATH 裡的完整路徑項目找到的）
+$script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
 # 先把所有查詢一起啟動，下面建清單時才收結果
 $queries = @{
     npm = Start-PccToolQuery 'npm' @('config', 'get', 'cache'); pip = Start-PccToolQuery 'pip' @('cache', 'dir'); uv = Start-PccToolQuery 'uv' @('cache', 'dir')
@@ -129,7 +164,11 @@ Add-Target 'miniconda-pkgs' (Msg 'miniconda 套件快取' 'miniconda package cac
 # 套件管理器：快取位置可以被設定到別處，先用官方指令查實際位置；指令不存在或失敗時用預設位置。
 # 這些都用官方指令清理（桌面版不會自動清），指令會自行處理檔案鎖定，所以不另外列使用中程式。
 $where = { param($q, $def) if ($q) { $q } else { $def } }
-$viaCmd = { param($q, $cmd) if ($q) { Msg "（依 $cmd）" " (from $cmd)" } else { Msg '（預設位置）' ' (default location)' } }
+$viaCmd = { param($q, $cmd)
+    if ($q) { Msg "（依 $cmd）" " (from $cmd)" }
+    elseif (@($script:PccToolQuerySkipped | Where-Object { $_.Name -eq ($cmd -split ' ')[0] }).Count) { Msg '（預設位置；查詢指令沒有執行）' ' (default location; query not run)' }
+    else { Msg '（預設位置）' ' (default location)' }
+}
 $q = Get-PccToolQuery $queries.npm
 Add-Target 'npm-cache' ((Msg 'npm 快取' 'npm cache') + (& $viaCmd $q 'npm config get cache')) (& $where $q "$L\npm-cache") 'A' 'npm cache clean --force'
 $q = Get-PccToolQuery $queries.pip
@@ -202,8 +241,10 @@ $recycle = [pscustomobject]@{ Count = $rb.Count; Bytes = [int64](($rb | Measure-
 
 # Docker（有安裝才查）
 $docker = $null
-if (Get-Command docker -ErrorAction SilentlyContinue) {
-    $df = docker system df --format '{{.Type}}|{{.Size}}|{{.Reclaimable}}' 2>$null
+# 和查快取位置的指令用同一條規則：只執行從 PATH 裡的完整路徑項目找到的 docker
+$dockerExe = Resolve-PccToolQuery 'docker'
+if ($dockerExe) {
+    $df = & $dockerExe system df --format '{{.Type}}|{{.Size}}|{{.Reclaimable}}' 2>$null
     if ($LASTEXITCODE -eq 0) { $docker = @($df | ForEach-Object { $p = $_ -split '\|'; [pscustomobject]@{ Type = $p[0]; Size = $p[1]; Reclaimable = $p[2] } }) }
 }
 
@@ -215,6 +256,8 @@ $result = [ordered]@{
     tempTop = $tempTop
     recycleBin = $recycle
     docker = $docker
+    # 沒有執行的查詢指令：不是從 PATH 裡的完整路徑項目找到的（對應的項目改用預設位置）
+    toolQueriesSkipped = $script:PccToolQuerySkipped.ToArray()
     isAdmin = (Test-PccIsAdmin)
 }
 Save-PccJson $result (Join-Path $SessionDir 'cleanup-targets.json')
@@ -228,4 +271,5 @@ foreach ($i in $result.targets) {
 }
 Msg "資源回收筒: $($recycle.Count) 項，$(Format-PccSize $recycle.Bytes)" "Recycle Bin: $($recycle.Count) items, $(Format-PccSize $recycle.Bytes)"
 if ($links.Count) { Msg "使用者資料夾中的連結（大小會算在目標磁碟）:" "Links in the user profile (size counts toward the target drive):"; $links | ForEach-Object { "  $($_.Path) -> $($_.Target)" } }
+foreach ($sk in $result.toolQueriesSkipped) { Msg "沒有執行 $($sk.Name)（$($sk.Path)）：它不是從 PATH 裡的完整路徑項目找到的，可能是目前資料夾裡的同名程式，不是你安裝的工具；對應的項目改用預設位置。請檢查 PATH 是否含「.」、相對路徑或不完整的項目。" "Did not run $($sk.Name) ($($sk.Path)): it was not found through a full-path entry of PATH, so it may be a same-named program in the current folder rather than the tool you installed; the default location is used instead. Check whether PATH contains `".`", a relative entry or an incomplete entry." }
 if ($docker) { 'Docker:'; $docker | ForEach-Object { (Msg "  {0,-14} {1,10} 可回收 {2}" "  {0,-14} {1,10} reclaimable {2}") -f $_.Type, $_.Size, $_.Reclaimable } }

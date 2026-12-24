@@ -94,14 +94,15 @@
 | `Path` | 專案資料夾 |
 | `GitKind` | `dir`：`.git` 是資料夾（一般專案）。`file`：`.git` 是檔案（另外建立的 worktree 或子模組；沒有讀這個檔案，所以不知道屬於哪個專案）。`link`：`.git` 是 junction 或符號連結，標成「連結，未展開」 |
 | `Bytes` | 總大小：`WorkBytes`（`.git` 與產物以外的檔案）＋`GitBytes`（`.git` 是一般資料夾時的大小）＋`ArtifactBytes` |
-| `Artifacts` | 至少 `-MinArtifactMB`（10 MB）的專案產物：資料夾、種類、大小與重新產生的方式。只依資料夾名稱與同層的專案檔判斷，沒有檢查 `.gitignore` |
+| `Artifacts` | 至少 `-MinArtifactMB`（10 MB）的專案產物：資料夾、種類、大小與重新產生的方式。只依資料夾名稱與同層的專案檔判斷，沒有檢查 `.gitignore`。名稱相符但旁邊沒有對應專案檔的資料夾（例如不是 Gradle 專案的 `build`）不算產物，會繼續往裡面找；`node_modules`、`venv`、`__pycache__` 與 `.` 開頭的名稱例外，旁邊沒有專案檔時不往裡面找 |
 | `LastWrite`、`Recent` | `.git`、產物與巢狀專案以外的檔案中最新的修改時間，以及是否在 `-RecentDays`（30）天內。這是檔案系統的時間，不是最後一次提交的時間 |
-| `Links` | 裡面有幾個 junction／符號連結；不跟進，也不計入它們指向的內容 |
+| `Links` | 專案裡 `.git` 與產物以外的部分，資料夾型的 junction／符號連結有幾個；不跟進，也不計入它們指向的內容。`.git` 或產物裡面的連結、檔案符號連結不算在這個數字裡（同樣不跟進） |
+| `ArtifactsTruncated` | 專案的資料夾太多、產物沒有找完時是 `true`；沒找到的產物仍算在 `WorkBytes` 裡 |
 | `Nested` | 放在這個資料夾裡的其他專案（例如 `.claude\worktrees\<名稱>`、子模組）；各自另外列出，不重複計算 |
 
-沒有 `keep`／`removable` 的判斷。專案有沒有未提交、未追蹤、stash 的修改，或沒有推送的提交，本工具都不知道，文字與 HTML 輸出都會寫明「本工具不對 repo 執行 git，是否已推送請自行確認」。由使用者自己在專案裡確認，例如 `git status`、`git stash list`、`git log --branches --not --remotes`（信任這個專案時可先 `git fetch`），產物用 `git status --ignored`。這一版沒有腳本會刪除專案、worktree 或產物；由使用者自己刪除決定要刪的（worktree 用 `git worktree remove`，整個專案送資源回收筒）。
+沒有 `keep`／`removable` 的判斷。專案有沒有未提交、未追蹤、stash 的修改，或沒有推送的提交，本工具都不知道，文字與 HTML 輸出都會寫明「本工具不對 repo 執行 git，是否已推送請自行確認」。由使用者自己在專案裡確認，例如 `git status`、`git stash list`、`git log --branches --not --remotes`（信任這個專案時可先 `git fetch`），產物用 `git status --ignored`。來路不明的專案先不要在裡面執行 git：專案的設定可以讓 git 執行它指定的程式（例如 `core.fsmonitor`）。這一版沒有腳本會刪除專案、worktree 或產物；由使用者自己刪除決定要刪的（worktree 用 `git worktree remove`，整個專案送資源回收筒）。
 
-**掃描的範圍。** 預設只找常見的開發資料夾：使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及每顆本機固定磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`（往下最多 `-MaxDepth` 層）。不論在哪一層，都不進入 `Downloads`（下載）、`Desktop`（桌面）、OneDrive（含商用帳號的「OneDrive - 公司名」資料夾）、暫存資料夾與 `AppData`。預設資料夾本身位在這些位置裡（例如「文件」被重新導向到 OneDrive）時會略過並列出。`-Roots` 可改掃其他位置（底下同名的資料夾仍然略過）；每個起點都必須在本機固定磁碟上，路徑上的 junction／符號連結也不能指到網路、抽取式或 `subst` 到網路的磁碟，否則略過（`not-local`）。不要把 `-Roots` 指到下載資料夾等放來路不明檔案的地方。JSON（`scope`）與文字輸出都會列出實際掃描與略過的資料夾。
+**掃描的範圍。** 預設只找常見的開發資料夾：使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及每顆本機固定磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`（往下最多 `-MaxDepth` 層）。找專案時，不論在哪一層，都不進入 `Downloads`（下載）、`Desktop`（桌面）、OneDrive（含商用帳號的「OneDrive - 公司名」資料夾）、暫存資料夾與 `AppData`。這只限制「找專案」：已經找到的專案，它底下的資料夾（即使名稱是這幾個）仍然計入專案大小。預設資料夾本身位在這些位置裡（例如「文件」被重新導向到 OneDrive）時會略過並列出。`-Roots` 可改掃其他位置（底下同名的資料夾仍然略過）；每個起點都必須在本機固定磁碟上，路徑上的 junction／符號連結也不能指到網路、抽取式或 `subst` 到網路的磁碟，否則略過（`not-local`）。不要把 `-Roots` 指到下載資料夾等放來路不明檔案的地方。JSON（`scope`）與文字輸出都會列出實際掃描與略過的資料夾。
 
 ## 已安裝程式（`scan-installed-apps.ps1`）
 
@@ -111,7 +112,7 @@
 
 ## 開發產物與 AI 工作區（`scan-dev-artifacts.ps1`）
 
-一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。git 專案裡的建置產物也會列出（`InGitRepo`、`GitRepo`）；`scan-git-projects.ps1` 也列出同一路徑時，`build-report.ps1` 只顯示一次（在 Git 專案表格）、大小只算一次。程式自己管理的位置（暫存以外的 `AppData`、`~\.vscode`、`~\.codex`、`~\go` 等）不列出；但裡面若有 git 專案（例如 Codex worktree），專案裡的產物會列出，標 `Extra.toolManagedLocation`、風險至少 B，可能仍由該程式管理，刪除前要確認程式沒有在用。兩支腳本都不執行 git、也不開啟 `.git` 裡的檔案；是否已推送由使用者自己確認。
+一律不自動清理（不在 `clear-folder`／`clean-old-files` 的白名單裡）。標示 `InUse` 的項目不能動。`dev-artifacts.json` 每一項都有 `Method`（建議做法）與 `CheckBefore`（刪除前要確認的事）。git 專案裡的建置產物也會列出（`InGitRepo`、`GitRepo`）；`scan-git-projects.ps1` 也列出同一路徑時，`build-report.ps1` 只顯示一次（在 Git 專案表格）、大小只算一次。程式自己管理的位置（暫存以外的 `AppData`、`~\.vscode`、`~\.codex`、`~\go` 等）不列出；但裡面若有 git 專案（例如 Codex worktree），專案裡的產物會列出，標 `Extra.toolManagedLocation`、風險至少 B。這可能是其他程式或外掛自己的 git clone，刪除後該程式可能要重新安裝；刪除前要確認程式沒有在用。`-Roots` 指到不存在的資料夾時，會記在 `skippedPaths`（`Code` 是 `missing`）。兩支腳本都不執行 git、也不開啟 `.git` 裡的檔案；是否已推送由使用者自己確認。
 
 | 項目 | 等級 | 建議做法 | 注意事項 |
 |---|---|---|---|
@@ -122,6 +123,7 @@
 | `.next`、`.nuxt`、`.turbo`（旁邊有 `package.json`）、專案的 `.gradle` | A | 停止 dev server／Gradle daemon（`gradlew --stop`）後刪除 | 下次建置比較慢 |
 | 其他標記為快取的資料夾（內含 `CACHEDIR.TAG`，例如共用的 `CARGO_TARGET_DIR`） | B | 關閉產生它的工具後刪除 | `CACHEDIR.TAG` 只表示可以重新產生；可能由多個專案共用，先確認是哪個工具在用 |
 | `build`、`dist`（旁邊有專案檔） | B | 確認沒有要保留的發行檔或安裝檔後刪除 | 沒有專案檔佐證的同名資料夾一律不列出 |
+| 其他專案產物（`Kind` 是 `project-artifact`，種類在 `Extra.artifactKind`）：.NET 的 `bin`／`obj`、Maven 的 `target`、Unity 的 `Library`／`Temp`、Flutter 的 `build`、`.dart_tool`、`.svelte-kit`、`.angular`、`.parcel-cache`、`.tox`、Zig、Elixir、Haskell、PHP 的 `vendor`、Unreal、`.terraform` | B | 確認是工具產生的資料夾後刪除；之後用 `Method` 列的指令重新產生 | 和 `scan-git-projects.ps1` 用同一份規則（`common.ps1` 的 `PccArtifactRules`）：資料夾名稱加上同層的專案檔。沒有檢查 `.gitignore`，先確認裡面沒有手動放進去或已提交的檔案（PHP 的 `vendor` 有時會提交） |
 | Claude Code 暫存 session（`%TEMP%\claude\<專案>\<session id>`） | B | 一次刪一個已結束的 session 資料夾 | 標題與專案取自 `~\.claude\projects\<專案>\<session id>.jsonl` 的 `customTitle`／`aiTitle` 與 `cwd`。有程序指向它，或暫存、對話紀錄最近有寫入，就視為使用中。`Extra.containsGitRepos` 不是空的（一般專案、worktree、bare repo 或 `.git` 是連結），刪除前由使用者確認每個專案都已推送（只在本機的提交刪掉就沒了；掃描不執行 git）；worktree 由使用者先用 `git worktree remove` 移除（未提交的變更會遺失）。`Extra.unreadableDirs` 大於 0 時，不能確定裡面沒有 git 專案 |
 | Codex 任務（`文件\Codex\<日期>\<任務>`） | B | 把 `outputs` 裡要用的成果搬走後刪除任務資料夾 | `work` 常有大型的中間映像檔。大小是實際佔用（稀疏映像只算實際配置的空間）。`Extra.containsGitRepos` 的規則同上 |
 | Claude／ChatGPT／Codex 的 Microsoft Store 版快取（`Packages\<程式>\LocalCache\...\Cache`、`Code Cache`、`GPUCache` 等） | A | 關閉程式後刪除快取內容 | 只列實際存在且至少 50 MB 的資料夾。有 `scan-app-data.ps1` 時，`AppData\Roaming`／`AppData\Local` 裡的同類快取由它找出；沒有時這支腳本也會看 `AppData\Roaming\Claude`、`ChatGPT`、`Cursor` |

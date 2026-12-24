@@ -54,6 +54,9 @@ try {
     if (-not $fresh) {
         & "$PSScriptRoot\scan-memory.ps1" -SessionDir $SessionDir -SampleSeconds 0 -CounterTimeoutSeconds 5 -Lang $script:PccLang | Out-Null
         $mem = Read-PccJson $memJson
+        # 剛補跑的 scan-memory 用 GetPerformanceInfo 算已認可比例，這裡用的是 Win32_OperatingSystem，兩個來源在 90% 邊界可能差零點幾；
+        # 改用同一次量測的數字，避免同時列出 scan-memory 的 warn 與下面通用的 critical。沿用舊的 memory.json 時維持這裡自己量的（要反映現在的狀況）
+        if ($mem -and $mem.PSObject.Properties['system'] -and $null -ne $mem.system.commitPercent) { $commitPct = [double]$mem.system.commitPercent }
     }
     if (-not $mem) { throw (Msg '沒有產生 memory.json' 'memory.json was not produced') }
     $memFindings = @($mem.findings | Where-Object { $_ -and $_.Title })

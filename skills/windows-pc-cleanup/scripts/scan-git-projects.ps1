@@ -15,6 +15,8 @@ param(
     [int]$RecentDays = 30,
     # 專案產物小於這個大小就不逐一列出（仍計入產物總計）
     [int]$MinArtifactMB = 10,
+    # 每個專案找產物時最多列舉幾個資料夾；超過就停止，並在該專案標 ArtifactsTruncated
+    [int64]$MaxDirsPerProject = 200000,
     [ValidateSet('zh-TW', 'en')][string]$Lang
 )
 . "$PSScriptRoot\common.ps1"
@@ -76,14 +78,31 @@ foreach ($h in $hitList) {
     # 放在這個專案裡的其他專案（例如 .claude\worktrees\<名稱>、子模組）另外列出，不重複計算
     $nested = @($allPaths | Where-Object { $_ -ne $p -and (Test-PccUnder $_ $p) })
     $dotGit = Join-Path $p '.git'
-    # 產物：依資料夾名稱與同層的專案檔判斷（不問 git），不進入 .git、其他專案與連結
-    $cand = Find-PccNamedItems -Root $p -MaxDepth $MaxDepth -Match $artifactNames -SkipNames @('.git') -SkipPaths $nested
+    # 產物：依資料夾名稱與同層的專案檔判斷（不問 git），不進入 .git、其他專案與連結。
+    # 名稱相符的資料夾走訪器不會再往下找；它不是產物時（例如不是 Gradle 專案的 build 資料夾）就是一般資料夾，裡面可能還有產物
+    # （build\node_modules），所以從它再找一次，深度接著算。node_modules、venv、__pycache__ 與「.」開頭的名稱例外：
+    # 旁邊沒有專案檔時也不往裡面找（裡面是套件自己的檔案，會找到一大堆套件裡的 node_modules、__pycache__）。
+    # 每個專案列舉的資料夾總數以 $MaxDirsPerProject 為限，沒找完時記在 ArtifactsTruncated
     $arts = New-Object System.Collections.Generic.List[object]
-    foreach ($c in @($cand.Hits | Where-Object { $_.IsDir -and -not $_.IsLink })) {
-        $kind = Get-PccArtifactKind $c.Path
-        if (-not $kind) { continue }
-        $aw = Invoke-PccWalk -Root $c.Path -Skip $nested
-        $arts.Add([pscustomobject]@{ Path = $c.Path; Kind = $kind; Bytes = [int64]$aw.Bytes; Rebuild = $script:PccArtifactRebuild[$kind] })
+    $artTruncated = $false; $dirsLeft = [int64]$MaxDirsPerProject
+    $pending = New-Object System.Collections.Generic.Queue[object]
+    $pending.Enqueue(@($p, 0))
+    while ($pending.Count) {
+        $qi = $pending.Dequeue(); $left = $MaxDepth - [int]$qi[1]
+        if ($left -lt 1) { continue }
+        if ($dirsLeft -lt 1) { $artTruncated = $true; break }
+        $cand = Find-PccNamedItems -Root $qi[0] -MaxDepth $left -Match $artifactNames -SkipNames @('.git') -SkipPaths $nested -MaxDirs $dirsLeft
+        $dirsLeft -= [int64]$cand.Dirs
+        if ($cand.Truncated) { $artTruncated = $true }
+        foreach ($c in @($cand.Hits | Where-Object { $_.IsDir -and -not $_.IsLink })) {
+            $kind = Get-PccArtifactKind $c.Path
+            if (-not $kind) {
+                if ($c.Name -notmatch '^(\.|node_modules$|venv$|__pycache__$)') { $pending.Enqueue(@($c.Path, ([int]$qi[1] + $c.Depth))) }
+                continue
+            }
+            $aw = Invoke-PccWalk -Root $c.Path -Skip $nested
+            $arts.Add([pscustomobject]@{ Path = $c.Path; Kind = $kind; Bytes = [int64]$aw.Bytes; Rebuild = $script:PccArtifactRebuild[$kind] })
+        }
     }
     # 其餘的檔案（不含 .git、產物與其他專案）：大小與最後修改時間
     $walk = Invoke-PccWalk -Root $p -Skip (@($nested) + $dotGit + @($arts | ForEach-Object Path))
@@ -101,11 +120,13 @@ foreach ($h in $hitList) {
         ArtifactBytes = $artBytes; Artifacts = @($arts | Where-Object { $_.Bytes -ge ([int64]$MinArtifactMB * 1MB) } | Sort-Object Bytes -Descending)
         LastWrite = $lastWrite; Recent = $recent; Links = [int]$walk.SkippedLinks; CloudOnlyFiles = [int64]$walk.CloudOnlyFiles
         Unreadable = [int]$walk.Errors; Nested = @($nested)
+        # 資料夾太多，產物沒有找完（沒找到的產物仍算在 WorkBytes 裡，總大小不受影響）
+        ArtifactsTruncated = $artTruncated
     })
 }
 
 $sumOf = { param($list, $prop) $s = [int64]0; foreach ($x in $list) { $s += [int64]$x.$prop }; $s }
-$noGitNote = Msg '本工具不對 repo 執行 git，也不讀 .git 裡的檔案內容，所以不知道有沒有未提交的修改、有沒有推送。是否已推送、能不能刪，請自己在專案裡用 git 確認（例如 git status、git stash list、git log --branches --not --remotes）。' 'This tool does not run git in any repository or read any file inside .git, so it does not know about uncommitted changes or unpushed commits. Check whether a repository is pushed and safe to delete yourself with git in that repository (for example git status, git stash list, git log --branches --not --remotes).'
+$noGitNote = Msg '本工具不對 repo 執行 git，也不讀 .git 裡的檔案內容，所以不知道有沒有未提交的修改、有沒有推送。是否已推送、能不能刪，請自己在專案裡用 git 確認（例如 git status、git stash list、git log --branches --not --remotes）。來路不明的專案先不要在裡面執行 git：專案的設定可以讓 git 執行它指定的程式（例如 core.fsmonitor）。' 'This tool does not run git in any repository or read any file inside .git, so it does not know about uncommitted changes or unpushed commits. Check whether a repository is pushed and safe to delete yourself with git in that repository (for example git status, git stash list, git log --branches --not --remotes). Do not run git inside a repository of unknown origin: its settings can make git run a program it names (for example core.fsmonitor).'
 $result = [ordered]@{
     collectedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     gitRun = $false
@@ -146,6 +167,7 @@ foreach ($pr in $projects) {
     if ($pr.CloudOnlyFiles) { $extra += (Msg "$($pr.CloudOnlyFiles) 個只在雲端的檔案沒有計入" "$($pr.CloudOnlyFiles) cloud-only files not counted") }
     '            ' + ($extra -join (Msg '；' '; '))
     foreach ($a in $pr.Artifacts) { "            {0} {1,10}  {2}  ({3})" -f (Msg '產物' 'artifact'), (Format-PccSize $a.Bytes), $a.Path, $a.Kind }
+    if ($pr.ArtifactsTruncated) { '            ' + (Msg '注意：這個專案的資料夾太多，產物只找了一部分（沒列出的仍算在專案大小裡）。' 'Note: this repository has too many folders, so only some artifacts were found (the rest still count toward its size).') }
 }
 foreach ($ri in $rootInfo) { if ($ri.Truncated) { Msg "注意：$($ri.Path) 的資料夾太多，只掃了一部分。可用 -Roots 指定專案所在位置。" "Note: $($ri.Path) has too many folders and was only partly scanned. Use -Roots to point at where your projects are." } }
 $s = $result.summary

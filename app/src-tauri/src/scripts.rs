@@ -149,6 +149,12 @@ pub fn run(root: &Path, script: &str, args: &[PsArg]) -> Result<RunOutput, Strin
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
     let out = Command::new(powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+        // 不把這個行程的 PSModulePath 傳給 Windows PowerShell 5.1，讓它自己算預設值。
+        // 從 PowerShell 7（或從它啟動的 agent、終端機）執行本程式時，繼承到的是 PS 7 的模組路徑，
+        // 5.1 會先找到 PS 7 那份 Microsoft.PowerShell.Utility（裡面沒有 5.1 用指令碼定義的函式），
+        // Get-FileHash 等指令就變成「找不到」：報告少了 SHA256、整理計畫找不到重複檔，腳本卻照樣結束在 0。
+        // 沒有這個變數時，5.1 會自己組出預設的模組路徑（內嵌腳本只用 Windows 內建的模組）
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()

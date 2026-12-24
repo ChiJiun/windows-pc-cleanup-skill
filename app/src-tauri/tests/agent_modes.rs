@@ -299,6 +299,53 @@ fn unsafe_roots_are_rejected_before_anything_runs() {
     assert!(!sessions.exists(), "sessions folder was created");
 }
 
+/// 從 PowerShell 7 啟動本程式時，行程帶著 PS 7 的 PSModulePath。內嵌腳本是用 Windows PowerShell 5.1 執行的，
+/// 繼承到這個值會讓它先找到 PS 7 那份 Microsoft.PowerShell.Utility，Get-FileHash 就用不了
+/// （5.1 會用自己的 DLL 把那份 7.0.0.0 的資訊清單載入成功，但 Get-FileHash 在 5.1 是 psm1 裡的函式，不在 DLL 裡）。
+/// 這裡只在啟動的子行程上設定 PSModulePath（不改這個測試行程、使用者或系統的環境變數），
+/// 用 fixtures 裡形狀相同的假模組重現同樣的情況，所以不需要真的安裝 PowerShell 7
+#[test]
+fn embedded_scripts_do_not_inherit_the_callers_ps_module_path() {
+    let base = std::env::temp_dir().join(format!("pcc-agent-modpath-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // 排在 Windows PowerShell 自己的模組前面、形狀和 PowerShell 7 那份相同的 Microsoft.PowerShell.Utility
+    let fake = base.join("modules");
+    let module = fake.join("Microsoft.PowerShell.Utility");
+    std::fs::create_dir_all(&module).unwrap();
+    std::fs::write(module.join("Microsoft.PowerShell.Utility.psd1"), include_str!("fixtures/ps7-like-utility.psd1")).unwrap();
+    let ps_home = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\WindowsPowerShell\v1.0");
+    let module_path = std::env::join_paths([fake.clone(), ps_home.join("Modules")]).unwrap();
+
+    // 前提：直接用這個 PSModulePath 啟動 Windows PowerShell，Get-FileHash 真的用不了（否則後面的檢查沒有意義）。
+    // 先用一個一般的指令（ConvertTo-Json）讓模組載入，和腳本實際執行時的情況相同
+    let probe = Command::new(ps_home.join("powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$null = ConvertTo-Json 1; [bool](Get-Command Get-FileHash -ErrorAction SilentlyContinue)"])
+        .env("PSModulePath", &module_path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "False", "這個 PSModulePath 沒有重現問題：{}", String::from_utf8_lossy(&probe.stderr));
+
+    let sessions = base.join("sessions");
+    let run = |args: &[&str]| -> (Value, i32) {
+        let out = Command::new(CLI_EXE).args(args).args(["--lang", "en"]).env("PCC_SESSIONS_ROOT", &sessions).env("PSModulePath", &module_path).stdin(Stdio::null()).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (serde_json::from_str(&text).unwrap_or_else(|e| panic!("CLI stdout is not JSON ({e}): {text}")), out.status.code().unwrap())
+    };
+    let (v, code) = run(&["start_session"]);
+    assert_eq!(code, 0, "{v}");
+    let session = v["sessionDir"].as_str().unwrap().to_string();
+    // build_report 會替工作階段資料夾裡的每個檔案算 SHA256（Get-FileHash）
+    let (v, code) = run(&["build_report", "--session", &session]);
+    assert_eq!(code, 0, "{v}");
+    let output = v["output"].as_str().unwrap();
+    assert!(!output.lines().any(|l| l.starts_with("ERROR:")), "{output}");
+    let report = std::fs::read_to_string(std::path::Path::new(&session).join("report.html")).unwrap();
+    let has_sha256 = report.split("<code>").any(|part| part.split("</code>").next().is_some_and(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())));
+    assert!(has_sha256, "報告裡沒有 SHA256");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// clear_folder／clean_old_files／organize_apply 只能處理目前工作階段裡已有的清單或計畫：
 /// 還沒有工作階段時直接拒絕，不建立新的工作階段（也就不執行 PowerShell），不留下空的工作階段資料夾
 #[test]

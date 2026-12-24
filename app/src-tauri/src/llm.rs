@@ -7,6 +7,7 @@ use crate::tools;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 #[derive(Serialize, Clone)]
@@ -142,9 +143,25 @@ fn is_cjk(c: char) -> bool {
         | 0xFF66..=0xFFDC | 0x20000..=0x3FFFF)
 }
 
-fn is_word(c: char) -> bool {
-    (c.is_alphanumeric() || c == '_') && !is_cjk(c)
+/// 十進位數字（Unicode Nd 類別，含全形數字）。上標、圈號、分數這類「其他數字」（No，例如 ²、①、½）不算：
+/// char::is_alphanumeric 會把它們當成字，使用者名稱後面緊接這些字元（alice²）時就不會被遮蔽
+fn is_decimal_digit(c: char) -> bool {
+    static ND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Nd}$").expect("valid regex"));
+    c.is_ascii_digit() || (!c.is_ascii() && ND.is_match(c.encode_utf8(&mut [0; 4])))
 }
+
+fn is_word(c: char) -> bool {
+    (c.is_alphabetic() || is_decimal_digit(c) || c == '_') && !is_cjk(c)
+}
+
+/// 電子郵件地址 @ 之前可以出現的字元（和 email_tail 開頭的字元集相同）
+fn is_email_local(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+/// 還原用的代稱（不分大小寫）；只編譯一次
+static USER_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)<user>").expect("valid regex"));
+static COMPUTER_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)<computer>").expect("valid regex"));
 
 /// 太短的名稱會誤遮一般文字：拉丁字母等至少 3 個字；含中日韓文字的名稱 2 個字就遮（例如「小明」）
 fn long_enough(n: &str) -> bool {
@@ -153,6 +170,12 @@ fn long_enough(n: &str) -> bool {
 }
 
 impl Redactor {
+    /// 整個程式共用的一份（使用者名稱與電腦名稱在程式執行期間不會變）：工具參數每次還原代稱時不必重新編譯 regex
+    pub fn shared() -> &'static Redactor {
+        static SHARED: LazyLock<Redactor> = LazyLock::new(Redactor::new);
+        &SHARED
+    }
+
     pub fn new() -> Self {
         let home = dirs::home_dir().and_then(|h| h.file_name().map(|n| n.to_string_lossy().into_owned()));
         Self::with(std::env::var("USERNAME").ok().into_iter().chain(home).collect(), std::env::var("COMPUTERNAME").ok())
@@ -208,8 +231,9 @@ impl Redactor {
         while let Some(m) = any.find_at(s, pos) {
             let start = m.start();
             match self.match_at(s, start) {
-                Some((end, mark)) => {
-                    out.push_str(&s[last..start]);
+                Some((from, end, mark)) => {
+                    // 電子郵件會往前涵蓋 @ 之前的其餘部分，但不能吃回已經輸出的內容（例如前一個代稱）
+                    out.push_str(&s[last..from.max(last)]);
                     out.push_str(mark);
                     (last, pos) = (end, end);
                 }
@@ -220,8 +244,9 @@ impl Redactor {
         out
     }
 
-    /// start 位置是否是某個名稱的完整出現；是的話回傳結束位置與要換上的代稱
-    fn match_at(&self, s: &str, start: usize) -> Option<(usize, &'static str)> {
+    /// start 位置是否是某個名稱的完整出現；是的話回傳要換掉的範圍（開始、結束位置）與要換上的代稱。
+    /// 名稱是電子郵件地址的一部分時，範圍是整個地址：往前涵蓋 @ 之前的其餘字元（wang.alice@example.com 的 wang.）
+    fn match_at(&self, s: &str, start: usize) -> Option<(usize, usize, &'static str)> {
         let prev = s[..start].chars().next_back();
         let rest = &s[start..];
         self.names.iter().find_map(|n| {
@@ -236,12 +261,13 @@ impl Redactor {
             if n.kind == Kind::User
                 && let Some(t) = self.email_tail.find(&s[end..])
             {
-                return Some((end + t.end(), "<email>"));
+                let from = s[..start].char_indices().rev().take_while(|(_, c)| is_email_local(*c)).last().map_or(start, |(i, _)| i);
+                return Some((from, end + t.end(), "<email>"));
             }
             if n.last_word && s[end..].chars().next().is_some_and(is_word) {
                 return None;
             }
-            Some((end, if n.kind == Kind::Computer { "<computer>" } else { "<user>" }))
+            Some((start, end, if n.kind == Kind::Computer { "<computer>" } else { "<user>" }))
         })
     }
 
@@ -251,16 +277,14 @@ impl Redactor {
     /// 是否存在只對本機磁碟區上、路徑中沒有連結的候選查（tools::local_path_exists）：這時路徑參數還沒經過檢查，
     /// UNC、網路磁碟機或經由連結的路徑如果在這裡開啟，可能經 SMB 連到外部主機。
     pub fn restore(&self, s: &str) -> String {
-        let user_mark = Regex::new("(?i)<user>").expect("valid regex");
-        let computer_mark = Regex::new("(?i)<computer>").expect("valid regex");
         let base = match &self.computer {
-            Some(c) => computer_mark.replace_all(s, regex::NoExpand(c)).into_owned(),
+            Some(c) => COMPUTER_MARK.replace_all(s, regex::NoExpand(c)).into_owned(),
             None => s.to_string(),
         };
-        if !user_mark.is_match(&base) {
+        if !USER_MARK.is_match(&base) {
             return base;
         }
-        let candidates: Vec<String> = self.users.iter().map(|u| user_mark.replace_all(&base, regex::NoExpand(u)).into_owned()).collect();
+        let candidates: Vec<String> = self.users.iter().map(|u| USER_MARK.replace_all(&base, regex::NoExpand(u)).into_owned()).collect();
         if candidates.len() < 2 {
             return candidates.into_iter().next().unwrap_or(base);
         }
@@ -530,6 +554,47 @@ mod tests {
         assert_eq!(r.apply("Author: MicrosoftAccount\\alicewang@example.com.tw"), "Author: MicrosoftAccount\\<email>");
         assert_eq!(r.apply("alicewang 的資料"), "alicewang 的資料");
         assert_eq!(r.apply("icon@2x.png"), "icon@2x.png");
+    }
+
+    #[test]
+    fn other_number_characters_do_not_hide_the_user_name() {
+        // ²、①、½ 是 Unicode「其他數字」（No）：不算字的一部分，前後緊接時名稱仍要遮蔽
+        let r = Redactor::with(vec!["alice".into()], None);
+        assert_eq!(r.apply("alice²"), "<user>²");
+        assert_eq!(r.apply("alice①.docx"), "<user>①.docx");
+        assert_eq!(r.apply("報告alice²"), "報告<user>²");
+        assert_eq!(r.apply("½alice"), "½<user>");
+        // 十進位數字（含全形，Nd）與底線仍然是字的一部分：alice2 是另一個字，不遮
+        assert_eq!(r.apply("alice2 alice２ alice_x 2alice"), "alice2 alice２ alice_x 2alice");
+        assert!(!is_word('²') && !is_word('①') && !is_word('½'));
+        assert!(is_word('2') && is_word('２') && is_word('a') && is_word('é') && is_word('_'));
+        assert!(!is_word('王') && !is_word('-') && !is_word(' '));
+    }
+
+    #[test]
+    fn whole_email_address_is_redacted() {
+        let r = Redactor::with(vec!["alice".into()], Some("ALICE-PC7X".into()));
+        // 名稱在 @ 之前的中間或結尾：整個地址一起遮，不留下前綴
+        assert_eq!(r.apply("wang.alice@example.com"), "<email>");
+        assert_eq!(r.apply("owner: a+b-c.alice.w@mail.example.com.tw, x"), "owner: <email>, x");
+        assert_eq!(r.apply("<wang.alice@example.com>"), "<<email>>");
+        assert_eq!(r.apply("alice.alice@example.com"), "<email>");
+        // 往前只涵蓋地址字元：空白、\ 等分隔符號之前的內容不動
+        assert_eq!(r.apply(r"MicrosoftAccount\wang.alice@example.com"), r"MicrosoftAccount\<email>");
+        assert_eq!(r.apply("寄給 wang.alice@example.com 了"), "寄給 <email> 了");
+        // 不會吃回前一個已經換上的代稱
+        assert_eq!(r.apply("ALICE-PC7X.alice@example.com"), "<computer><email>");
+        // 不是電子郵件時照舊只遮名稱
+        assert_eq!(r.apply("wang.alice 的資料"), "wang.<user> 的資料");
+        // 名稱只是另一個字的一部分（xalice）時不是這個使用者，不遮
+        assert_eq!(r.apply("xalice@example.com"), "xalice@example.com");
+    }
+
+    #[test]
+    fn shared_redactor_is_built_once() {
+        assert!(std::ptr::eq(Redactor::shared(), Redactor::shared()));
+        // 代稱的 regex 是靜態的，不分大小寫
+        assert!(USER_MARK.is_match("<USER>") && COMPUTER_MARK.is_match("<Computer>") && !USER_MARK.is_match("<users>"));
     }
 
     #[test]

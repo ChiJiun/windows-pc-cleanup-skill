@@ -205,37 +205,75 @@ const MAX_ACCEPTS_PER_LISTENER: usize = 32;
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// 判讀請求時最多保留的位元組數（只需要第一行，但要容得下一般大小的標頭，例如 localhost 共用的 cookie）
 const MAX_REQUEST_BYTES: usize = 8192;
+/// 標頭超過 MAX_REQUEST_BYTES 還沒結束時，最多再讀掉（不保留）的位元組數；超過就直接判讀
+const MAX_HEADER_DISCARD_BYTES: usize = 256 * 1024;
+/// 一條連線每一輪最多讀取的位元組數：對方持續高速送資料時，迴圈仍會回頭檢查取消、逾時與其他連線
+const MAX_READ_PER_POLL: usize = 64 * 1024;
 /// 回應前最多再讀掉（丟棄）的位元組數。Windows 關閉「還有沒讀完的資料」的連線時會送 RST，
 /// 瀏覽器會顯示連線重設而看不到結果頁，所以回應前要把已送達的資料讀完
 const MAX_DRAIN_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// 一條連線目前收到的請求標頭：只保留開頭 MAX_REQUEST_BYTES（判讀只需要第一行），其餘讀掉不保留，
+/// 所以標頭再大，佔用的記憶體也不會增加
+#[derive(Default)]
+struct RequestHead {
+    buf: Vec<u8>,
+    /// buf 滿了之後讀掉、沒有保留的位元組數
+    discarded: usize,
+    /// 目前為止收到的最後 3 個位元組，用來找出跨越兩次讀取（或跨越 buf 結尾）的 \r\n\r\n
+    tail: Vec<u8>,
+}
+
+impl RequestHead {
+    /// 收下剛讀到的資料；回傳 true 代表可以判讀了：看到標頭結尾，或讀掉的量達到上限
+    fn absorb(&mut self, data: &[u8]) -> bool {
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(data);
+        let ended = window.windows(4).any(|w| w == b"\r\n\r\n");
+        self.tail = window[window.len().saturating_sub(3)..].to_vec();
+        let keep = data.len().min(MAX_REQUEST_BYTES - self.buf.len());
+        self.buf.extend_from_slice(&data[..keep]);
+        self.discarded += data.len() - keep;
+        ended || self.discarded >= MAX_HEADER_DISCARD_BYTES
+    }
+
+    /// buf 已滿、標頭還沒結束：之後的資料只讀掉不保留
+    fn overflowing(&self) -> bool {
+        self.buf.len() >= MAX_REQUEST_BYTES
+    }
+}
+
 /// 一條還在等請求內容的連線（非阻塞）
 struct PendingConn {
     stream: TcpStream,
-    buf: Vec<u8>,
+    head: RequestHead,
     since: Instant,
 }
 
 enum ConnPoll {
     /// 還沒收到完整的請求標頭，繼續等
     Waiting,
-    /// 已收到完整的標頭（或達到上限、對方關閉連線），可以判讀
+    /// 已收到完整的標頭（或讀掉的量達到上限、對方關閉連線），可以判讀
     Ready,
     /// 讀取錯誤，直接關掉
     Failed,
 }
 
-/// 非阻塞地讀出目前已到的資料；不會等待，所以閒置連線不會擋住其他連線
+/// 非阻塞地讀出目前已到的資料；不會等待，所以閒置連線不會擋住其他連線。
+/// 標頭超過 MAX_REQUEST_BYTES 還沒結束時不馬上判讀，而是繼續讀掉（不保留）到標頭結尾：
+/// 太早回應並關閉的話，對方還在送的資料會讓 Windows 送出 RST，瀏覽器就看不到結果頁。
+/// 等待有三個上限：每輪讀取量（MAX_READ_PER_POLL）、總共讀掉的量（MAX_HEADER_DISCARD_BYTES）與連線的時間（CONNECTION_READ_TIMEOUT）。
 fn poll_conn(c: &mut PendingConn) -> ConnPoll {
     let mut tmp = [0u8; 4096];
-    loop {
-        let room = (MAX_REQUEST_BYTES - c.buf.len()).min(tmp.len());
+    let mut budget = MAX_READ_PER_POLL;
+    while budget > 0 {
+        let room = tmp.len().min(budget);
         match c.stream.read(&mut tmp[..room]) {
             Ok(0) => return ConnPoll::Ready,
             Ok(n) => {
-                c.buf.extend_from_slice(&tmp[..n]);
-                if c.buf.windows(4).any(|w| w == b"\r\n\r\n") || c.buf.len() >= MAX_REQUEST_BYTES {
+                budget -= n;
+                if c.head.absorb(&tmp[..n]) {
                     return ConnPoll::Ready;
                 }
             }
@@ -244,6 +282,8 @@ fn poll_conn(c: &mut PendingConn) -> ConnPoll {
             Err(_) => return ConnPoll::Failed,
         }
     }
+    // 這一輪的額度用完，剩下的下一輪再讀
+    ConnPoll::Waiting
 }
 
 /// 把已送達、還沒讀的資料讀掉（非阻塞，有上限），避免關閉連線時送出 RST
@@ -267,7 +307,7 @@ fn finish_conn(c: PendingConn, expected_state: &str, zh: bool) -> CallbackResult
     // 回應只有幾百 bytes，一般會立刻寫完；加上逾時，避免對方不讀資料時卡住
     let _ = s.set_nonblocking(false);
     let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-    let req = String::from_utf8_lossy(&c.buf);
+    let req = String::from_utf8_lossy(&c.head.buf);
     let Some(params) = req.lines().next().and_then(parse_callback) else {
         let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return CallbackResult::Ignore;
@@ -277,10 +317,11 @@ fn finish_conn(c: PendingConn, expected_state: &str, zh: bool) -> CallbackResult
     r
 }
 
-/// 從一個 listener 接受目前排隊中的連線，最多 max 條（其餘留到下一輪）
-fn accept_batch(l: &TcpListener, max: usize) -> Vec<TcpStream> {
+/// 從一個 listener 接受目前排隊中的連線，最多 MAX_ACCEPTS_PER_LISTENER 條（其餘留到下一輪）。
+/// 上限寫在這裡而不是由呼叫端傳入，呼叫端就不可能不小心拿掉它
+fn accept_batch(l: &TcpListener) -> Vec<TcpStream> {
     let mut out = Vec::new();
-    while out.len() < max {
+    while out.len() < MAX_ACCEPTS_PER_LISTENER {
         match l.accept() {
             Ok((s, _)) => out.push(s),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -314,11 +355,11 @@ pub fn wait_for_code(p: &PendingLogin, zh: bool) -> Result<String, String> {
             return Err(msg(zh, "等候登入逾時（5 分鐘），請重新嘗試。", "Timed out waiting for sign-in (5 minutes). Please try again."));
         }
         for l in &p.listeners {
-            for s in accept_batch(l, MAX_ACCEPTS_PER_LISTENER) {
+            for s in accept_batch(l) {
                 if s.set_nonblocking(true).is_err() {
                     continue;
                 }
-                let mut c = PendingConn { stream: s, buf: Vec::new(), since: Instant::now() };
+                let mut c = PendingConn { stream: s, head: RequestHead::default(), since: Instant::now() };
                 // 接受後馬上讀一次：瀏覽器通常已經送出請求，不必等到下一輪，也不會在同一輪被後來的連線擠掉
                 match poll_conn(&mut c) {
                     ConnPoll::Ready => {
@@ -344,7 +385,15 @@ pub fn wait_for_code(p: &PendingLogin, zh: bool) -> Result<String, String> {
                     }
                 }
                 ConnPoll::Failed => {}
-                ConnPoll::Waiting if c.since.elapsed() > CONNECTION_READ_TIMEOUT => {}
+                // 時間到：標頭太大還沒送完的連線，請求第一行早就收到了，照樣判讀並回應（和讀掉的量達到上限時相同）；
+                // 其他還沒送完標頭的連線直接關掉
+                ConnPoll::Waiting if c.since.elapsed() > CONNECTION_READ_TIMEOUT => {
+                    if c.head.overflowing()
+                        && let Some(done) = decide(finish_conn(c, &p.state, zh))
+                    {
+                        return done;
+                    }
+                }
                 ConnPoll::Waiting => pending.push_back(c),
             }
         }
@@ -408,13 +457,13 @@ pub fn claude_config_path() -> Option<PathBuf> {
         return Some(d.join(CONFIG_FILE));
     }
     let mut candidates = Vec::new();
-    if let Some(local) = dirs::data_local_dir() {
-        if let Ok(rd) = std::fs::read_dir(local.join("Packages")) {
-            for e in rd.flatten() {
-                // 只比對 Claude Desktop 的完整套件名稱（名稱後半是發行者雜湊），不會誤選其他以 Claude_ 開頭的套件
-                if e.file_name().to_string_lossy().eq_ignore_ascii_case(MSIX_PACKAGE) && e.path().is_dir() {
-                    candidates.push(e.path().join(r"LocalCache\Roaming\Claude"));
-                }
+    if let Some(local) = dirs::data_local_dir()
+        && let Ok(rd) = std::fs::read_dir(local.join("Packages"))
+    {
+        for e in rd.flatten() {
+            // 只比對 Claude Desktop 的完整套件名稱（名稱後半是發行者雜湊），不會誤選其他以 Claude_ 開頭的套件
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case(MSIX_PACKAGE) && e.path().is_dir() {
+                candidates.push(e.path().join(r"LocalCache\Roaming\Claude"));
             }
         }
     }
@@ -567,8 +616,16 @@ fn backup_path(path: &Path, n: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// preferred 已存在時，最多再試幾個流水號
+const MAX_BACKUP_SUFFIX: u32 = 100;
+
 /// 寫備份，絕不覆寫已有的檔案：preferred 已存在時改用新的時間與流水號。回傳實際寫入的路徑。
 fn write_backup(path: &Path, preferred: &Path, bytes: &[u8], zh: bool) -> Result<PathBuf, String> {
+    write_backup_with(path, preferred, bytes, zh, |n| backup_path(path, n))
+}
+
+/// numbered(n) 給出第 n 個流水號（1 到 MAX_BACKUP_SUFFIX）的候選檔名；每個候選都會實際嘗試
+fn write_backup_with(path: &Path, preferred: &Path, bytes: &[u8], zh: bool, numbered: impl Fn(u32) -> PathBuf) -> Result<PathBuf, String> {
     let failed = |e: &dyn std::fmt::Display| {
         msg(
             zh,
@@ -577,7 +634,8 @@ fn write_backup(path: &Path, preferred: &Path, bytes: &[u8], zh: bool) -> Result
         )
     };
     let mut target = preferred.to_path_buf();
-    for n in 1..=100 {
+    let mut n = 0;
+    loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
@@ -587,11 +645,14 @@ fn write_backup(path: &Path, preferred: &Path, bytes: &[u8], zh: bool) -> Result
                 }
                 return Ok(target);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => target = backup_path(path, n),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < MAX_BACKUP_SUFFIX => {
+                n += 1;
+                target = numbered(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(failed(&msg(zh, "找不到可用的備份檔名", "no unused backup file name"))),
             Err(e) => return Err(failed(&e)),
         }
     }
-    Err(failed(&msg(zh, "找不到可用的備份檔名", "no unused backup file name")))
 }
 
 /// 使用者按確定之後的步驟：確認期間檔案若被改過就不寫入；否則先備份原檔（有的話），再寫入新設定。
@@ -848,11 +909,172 @@ mod tests {
         let total = MAX_ACCEPTS_PER_LISTENER + 8;
         let clients: Vec<TcpStream> = (0..total).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(accept_batch(&l, MAX_ACCEPTS_PER_LISTENER).len(), MAX_ACCEPTS_PER_LISTENER);
+        // 這就是 wait_for_code 每一輪對每個 listener 的呼叫（上限不由呼叫端傳入）
+        assert_eq!(accept_batch(&l).len(), MAX_ACCEPTS_PER_LISTENER);
         // 剩下的留到下一輪
-        assert_eq!(accept_batch(&l, MAX_ACCEPTS_PER_LISTENER).len(), 8);
-        assert!(accept_batch(&l, MAX_ACCEPTS_PER_LISTENER).is_empty());
+        assert_eq!(accept_batch(&l).len(), 8);
+        assert!(accept_batch(&l).is_empty());
         drop(clients);
+    }
+
+    #[test]
+    fn request_head_keeps_a_bounded_prefix_and_finds_the_end_across_reads() {
+        // 一般大小：看到 \r\n\r\n 就可以判讀，結尾被切在兩次讀取之間也找得到
+        let mut h = RequestHead::default();
+        assert!(!h.absorb(b"GET /callback?code=c&state=s HTTP/1.1\r\nHost: x\r"));
+        assert!(!h.absorb(b"\n\r"));
+        assert!(h.absorb(b"\n"));
+        assert!(!h.overflowing() && h.discarded == 0);
+        assert!(h.buf.starts_with(b"GET /callback?code=c&state=s HTTP/1.1\r\n"));
+
+        // 超過上限：只保留開頭 MAX_REQUEST_BYTES，其餘讀掉；還沒到結尾就繼續等
+        let mut h = RequestHead::default();
+        assert!(!h.absorb(b"GET /callback?code=c&state=s HTTP/1.1\r\nCookie: a="));
+        let chunk = [b'c'; 4096];
+        for _ in 0..10 {
+            assert!(!h.absorb(&chunk));
+            assert!(h.buf.len() <= MAX_REQUEST_BYTES && h.tail.len() <= 3);
+        }
+        assert!(h.overflowing());
+        assert_eq!(h.buf.len(), MAX_REQUEST_BYTES);
+        assert_eq!(h.buf.len() + h.discarded, 49 + 10 * 4096);
+        // 結尾落在被讀掉的部分，而且切成兩段
+        assert!(!h.absorb(b"\r\n\r"));
+        assert!(h.absorb(b"\n"));
+        assert_eq!(h.buf.len(), MAX_REQUEST_BYTES);
+
+        // 結尾剛好跨過 buf 的邊界
+        let mut h = RequestHead::default();
+        assert!(!h.absorb(&vec![b'x'; MAX_REQUEST_BYTES - 2]));
+        assert!(h.absorb(b"\r\n\r\n"));
+        assert_eq!(h.buf.len(), MAX_REQUEST_BYTES);
+
+        // 一直不結束：讀掉的量到上限就判讀，不會無限等下去，記憶體也不增加
+        let mut h = RequestHead::default();
+        let mut fed = 0;
+        while !h.absorb(&chunk) {
+            fed += chunk.len();
+            assert!(fed <= MAX_REQUEST_BYTES + MAX_HEADER_DISCARD_BYTES, "應該在上限內停止");
+        }
+        assert!(h.discarded >= MAX_HEADER_DISCARD_BYTES && h.buf.len() == MAX_REQUEST_BYTES && h.buf.capacity() <= 4 * MAX_REQUEST_BYTES);
+    }
+
+    /// 把 callback 請求分批送出：第一行之後接一個很大的 Cookie 標頭，每批之間停一下；回傳完整的回應
+    fn send_in_pieces(port: u16, state: &str, cookie_len: usize, piece: usize, pause: Duration) -> std::io::Result<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port))?;
+        write!(s, "GET /callback?code=ok&state={state} HTTP/1.1\r\nHost: localhost:{port}\r\nCookie: a=")?;
+        let cookie = vec![b'c'; cookie_len];
+        for part in cookie.chunks(piece) {
+            s.write_all(part)?;
+            std::thread::sleep(pause);
+        }
+        s.write_all(b"\r\nAccept: text/html\r\n\r\n")?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp)?;
+        Ok(resp)
+    }
+
+    #[test]
+    fn oversized_headers_sent_in_pieces_still_get_the_result_page() {
+        // 標頭超過 MAX_REQUEST_BYTES、而且分好幾批才送完：要等標頭結束才回應。
+        // 太早回應並關閉的話，後面幾批會被 RST，用戶端寫入失敗或讀不到結果頁
+        for (cookie_len, piece) in [(30_000, 6_000), (60_000, 10_000), (200_000, 50_000)] {
+            let _t = login_test();
+            let p = start_login().unwrap();
+            let port = p.listeners[0].local_addr().unwrap().port();
+            let state = p.state.clone();
+            let sender = std::thread::spawn(move || send_in_pieces(port, &state, cookie_len, piece, Duration::from_millis(30)));
+            assert_eq!(wait_for_code(&p, true).unwrap(), "ok", "Cookie {cookie_len} bytes");
+            let resp = sender.join().unwrap().unwrap_or_else(|e| panic!("Cookie {cookie_len} bytes：{e}"));
+            assert!(resp.contains("已連結 OpenRouter"), "Cookie {cookie_len} bytes：{resp}");
+        }
+    }
+
+    #[test]
+    fn oversized_header_that_never_ends_is_answered_at_the_timeout() {
+        // 標頭已經超過 MAX_REQUEST_BYTES，之後只慢慢送、一直不結束：第一行早就收到了，時間到照樣判讀，不會一直等
+        let _t = login_test();
+        let p = start_login().unwrap();
+        let port = p.listeners[0].local_addr().unwrap().port();
+        let state = p.state.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let sender = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(s, "GET /callback?code=ok&state={state} HTTP/1.1\r\nCookie: a={}", "c".repeat(MAX_REQUEST_BYTES)).unwrap();
+            while !stop2.load(Ordering::SeqCst) && s.write_all(b"c").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t0 = Instant::now();
+        let got = wait_for_code(&p, true);
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        sender.join().unwrap();
+        // 沒有等到天荒地老（看門狗 5 秒內就有結果），也不是一超過上限就馬上判讀
+        assert_eq!(got.unwrap(), "ok");
+        assert!(elapsed >= CONNECTION_READ_TIMEOUT, "等了 {elapsed:?}");
+    }
+
+    #[test]
+    fn slow_small_request_is_dropped_at_the_timeout_without_being_used() {
+        // 標頭沒超過上限、也沒送完的連線：時間到直接關掉，裡面的授權碼不採用；之後正常的 callback 照常處理
+        let _t = login_test();
+        let p = start_login().unwrap();
+        let port = p.listeners[0].local_addr().unwrap().port();
+        let state = p.state.clone();
+        let sender = std::thread::spawn(move || {
+            let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(slow, "GET /callback?code=slow&state={state} HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+            std::thread::sleep(CONNECTION_READ_TIMEOUT + Duration::from_millis(500));
+            // 已經被 server 關掉：讀到結束或錯誤，沒有任何回應內容
+            slow.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut got = Vec::new();
+            let _ = slow.read_to_end(&mut got);
+            let resp = send(port, &format!("/callback?code=ok&state={state}"));
+            (got, resp)
+        });
+        assert_eq!(wait_for_code(&p, true).unwrap(), "ok");
+        let (got, resp) = sender.join().unwrap();
+        assert!(got.is_empty(), "{}", String::from_utf8_lossy(&got));
+        assert!(resp.contains("已連結 OpenRouter"));
+    }
+
+    #[test]
+    fn endless_header_floods_do_not_block_cancel() {
+        // 幾條連線不停高速送永遠不結束的標頭（被關掉就重連）：每輪讀取量與總量都有上限，迴圈仍然會檢查取消
+        let _t = login_test();
+        let p = start_login().unwrap();
+        let port = p.listeners[0].local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flooders: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let junk = [b'j'; 16 * 1024];
+                    while !stop.load(Ordering::SeqCst) {
+                        let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { continue };
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                        let _ = write!(s, "GET /callback?code=evil&state=wrong HTTP/1.1\r\nX: ");
+                        while !stop.load(Ordering::SeqCst) && s.write_all(&junk).is_ok() {}
+                    }
+                })
+            })
+            .collect();
+        let canceller = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel_login();
+        });
+        let t0 = Instant::now();
+        let r = wait_for_code(&p, true);
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        canceller.join().unwrap();
+        for f in flooders {
+            f.join().unwrap();
+        }
+        assert!(r.unwrap_err().contains("取消"));
+        assert!(elapsed < Duration::from_secs(3), "等了 {elapsed:?}");
     }
 
     fn send(port: u16, path: &str) -> String {
@@ -1041,6 +1263,33 @@ mod tests {
         assert_eq!(std::fs::read(&preferred).unwrap(), b"first");
         assert_eq!(std::fs::read(&second).unwrap(), b"second");
         assert!(second.file_name().unwrap().to_string_lossy().starts_with(&format!("{CONFIG_FILE}.bak-")));
+    }
+
+    #[test]
+    fn backup_tries_every_numbered_name_before_giving_up() {
+        let t = TempDir::new();
+        let path = t.0.join(CONFIG_FILE);
+        let preferred = t.0.join("b-0");
+        let numbered = |n: u32| t.0.join(format!("b-{n}"));
+        // preferred 與第 1 到 99 個流水號都已經有檔案：最後一個（第 100 個）也要試，不能提早放棄
+        for n in 0..MAX_BACKUP_SUFFIX {
+            std::fs::write(numbered(n), b"old").unwrap();
+        }
+        let got = write_backup_with(&path, &preferred, b"new", true, numbered).unwrap();
+        assert_eq!(got, numbered(MAX_BACKUP_SUFFIX));
+        assert_eq!(std::fs::read(&got).unwrap(), b"new");
+        // 全部用完：回報錯誤，不覆寫任何已有的備份，也不會試超過上限的流水號
+        let asked = std::cell::Cell::new(0);
+        let err = write_backup_with(&path, &preferred, b"newer", true, |n| {
+            asked.set(asked.get().max(n));
+            numbered(n)
+        })
+        .unwrap_err();
+        assert!(err.contains("找不到可用的備份檔名"), "{err}");
+        assert_eq!(asked.get(), MAX_BACKUP_SUFFIX);
+        assert_eq!(std::fs::read(numbered(MAX_BACKUP_SUFFIX)).unwrap(), b"new");
+        assert_eq!(std::fs::read(numbered(1)).unwrap(), b"old");
+        assert!(!numbered(MAX_BACKUP_SUFFIX + 1).exists());
     }
 
     #[cfg(windows)]

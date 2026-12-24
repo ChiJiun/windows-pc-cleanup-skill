@@ -299,6 +299,47 @@ fn unsafe_roots_are_rejected_before_anything_runs() {
     assert!(!sessions.exists(), "sessions folder was created");
 }
 
+/// clear_folder／clean_old_files／organize_apply 只能處理目前工作階段裡已有的清單或計畫：
+/// 還沒有工作階段時直接拒絕，不建立新的工作階段（也就不執行 PowerShell），不留下空的工作階段資料夾
+#[test]
+fn tools_that_need_session_content_do_not_create_a_session() {
+    let sessions = std::env::temp_dir().join(format!("pcc-agent-nosession-{}", std::process::id()));
+    let mut m = Mcp::start_in(&sessions);
+    m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+    let cases = [
+        ("clear_folder", json!({ "path": r"C:\PROGRA~1" }), "Run scan_cleanup_targets first"),
+        ("clean_old_files", json!({ "path": r"C:\Windows\Temp" }), "Run scan_cleanup_targets first"),
+        // 本機、但不在工作階段裡的計畫檔：先用字串拒絕，不會為了檢查而建立工作階段
+        ("organize_apply", json!({ "plan": r"C:\Windows\organize-plan-1.csv" }), "Only organize-plan-*.csv files in the current session"),
+        ("organize_apply", json!({ "quarantineDir": r"C:\Windows\Temp\_q" }), "Run organize_plan first"),
+        ("organize_apply", json!({}), "Run organize_plan first"),
+    ];
+    for (i, (tool, args, expect)) in cases.iter().enumerate() {
+        let t = Instant::now();
+        let r = m.request(2 + i as i64, "tools/call", json!({ "name": tool, "arguments": args }));
+        assert_eq!(r["result"]["isError"], true, "{tool} {args}: {r}");
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains(expect), "{tool} {args}: {r}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{tool} {args}: {:?}", t.elapsed());
+    }
+    // log_action 不標唯讀（會把呼叫端的文字寫進報告），其他沒有 apply 的工具仍是唯讀；工具總數不變
+    let r = m.request(20, "tools/list", json!({}));
+    let tools = r["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 20);
+    let log_action = tools.iter().find(|t| t["name"] == "log_action").unwrap();
+    assert_eq!(log_action["annotations"], json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }));
+    assert_eq!(tools.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count(), 15);
+    m.close();
+    assert!(!sessions.exists(), "sessions folder was created");
+
+    // 命令列也一樣；沒有工作階段，所以輸出的 sessionDir 是 null
+    let out = Command::new(CLI_EXE).args(["clear_folder", "--arg", r"path=C:\PROGRA~1", "--lang", "en"]).env("PCC_SESSIONS_ROOT", &sessions).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Run scan_cleanup_targets first"), "{v}");
+    assert!(v["sessionDir"].is_null(), "{v}");
+    assert!(!sessions.exists(), "sessions folder was created");
+}
+
 #[test]
 fn session_root_with_tilde_is_not_rejected_as_short_name() {
     // 使用者名稱含 ~ 時，工作階段根資料夾本身就含 ~；這段前綴裡的 ~ 不能讓 plan／log 被拒

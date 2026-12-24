@@ -15,6 +15,14 @@ describe("i18n", () => {
       expect(placeholders(translate("en", k)), k).toEqual(placeholders(translate("zh-TW", k)));
     }
   });
+  it("非本機 http 的地端模型位址：說明除了 https 以外的做法（Ollama／LM Studio 本身沒有 https）", () => {
+    for (const lang of ["zh-TW", "en"] as const) {
+      const s = translate(lang, "connect.local.unsupported");
+      expect(s, lang).toContain("https");
+      expect(s, lang).toContain("SSH");
+      expect(s, lang).toContain("http://localhost:");
+    }
+  });
   it("translate 代入變數，未提供的佔位符保持原樣", () => {
     expect(translate("en", "cleanup.methodOld", { days: 7 })).toContain("7");
     expect(translate("zh-TW", "summary.uptime", {})).toContain("{h}");

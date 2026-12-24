@@ -45,6 +45,12 @@ pub(crate) fn is_mutating(schema: &Value) -> bool {
     schema.get("properties").and_then(|p| p.get("apply")).is_some()
 }
 
+/// 沒有 apply、但會把呼叫端給的文字寫進工作階段報告的工具。不刪除也不搬移任何檔案（destructiveHint: false），
+/// 但不標成唯讀：用戶端可能不經詢問就呼叫唯讀工具，而這裡寫入的文字會出現在使用者之後看的報告裡。
+pub(crate) fn writes_caller_text(name: &str) -> bool {
+    name == "log_action"
+}
+
 pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
     tools::specs()
         .iter()
@@ -52,6 +58,8 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
             // 沒有 apply 參數的工具不會刪除或搬移使用者檔案（只讀取，或寫入本程式自己的工作階段資料夾）
             let annotations = if is_mutating(&t.schema) {
                 json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false })
+            } else if writes_caller_text(t.name) {
+                json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false })
             } else {
                 json!({ "readOnlyHint": true, "openWorldHint": false })
             };
@@ -62,6 +70,10 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
 
 /// 執行工具，回傳 MCP 的 CallToolResult。工具本身的錯誤用 isError 表示（不是 JSON-RPC 錯誤）。
 fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
+    // 注意：這個 catch_unwind 只在 debug／測試建置有效。release 版是 panic = "abort"（見 Cargo.toml），
+    // 工具 panic 時攔不到，程式會直接結束，用戶端看到的是 server 斷線，不會收到下面的 internal error。
+    // 保留它是為了開發時不讓一次 panic 把背景執行緒弄掉（之後的 tools/call 就都不會有回應）；
+    // 不能把它當成發布版的保護，工具程式碼本身不可以 panic。
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run_tool(core, name, args, &Origin::Mcp)));
     match run {
         Ok(Ok(r)) => {
@@ -460,5 +472,25 @@ mod tests {
             assert!(get(n)["annotations"].get("destructiveHint").is_none(), "{n}");
             assert!(get(n)["inputSchema"]["properties"].get("apply").is_none(), "{n}");
         }
+        // log_action 會把呼叫端給的文字寫進報告：不標唯讀，但也不是破壞性的動作
+        assert_eq!(get("log_action")["annotations"], json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }));
+        // 其餘沒有 apply 的工具都還是唯讀；有 apply 的都是破壞性
+        for t in &list {
+            let (name, a) = (t["name"].as_str().unwrap(), &t["annotations"]);
+            let mutating = t["inputSchema"]["properties"].get("apply").is_some();
+            assert_eq!(a["readOnlyHint"], !mutating && name != "log_action", "{name}");
+            assert_eq!(a.get("destructiveHint").and_then(Value::as_bool), if mutating { Some(true) } else if name == "log_action" { Some(false) } else { None }, "{name}");
+        }
+        assert_eq!(list.len(), 20);
+    }
+
+    #[test]
+    fn tool_errors_are_reported_as_is_error_results() {
+        // 路徑參數在字串檢查就被拒絕（不建立工作階段、不執行任何東西）：回 isError，不是 JSON-RPC 錯誤
+        let core = Core::new();
+        let r = call_tool(&core, "organize_undo", &json!({ "log": r"\\127.0.0.1\nosuchshare\organize-log-x.csv" }));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("路徑參數不合格") || r["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{r}");
+        assert!(core.session.lock().unwrap().is_none());
     }
 }

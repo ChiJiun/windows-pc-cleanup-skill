@@ -179,7 +179,8 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 
 - `--arg 鍵=值` 設定一個參數；值能解析成 JSON 就用 JSON（`true`、`5`、`["D:\\"]`），否則當成字串（方便傳 Windows 路徑）。`--arg` 會覆蓋 `--json` 裡同名的參數。
 - 輸出：`{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`；工具沒有執行就回錯誤時（例如路徑參數不合格、還沒有可用的清單或計畫）是 `{"ok": false, "tool", "cancelled": false, "error", "sessionDir"}`；命令列參數錯誤時是 `{"ok": false, "error", "usage"}`。`data` 不會截斷，大型掃描的輸出可能很長。
-- `sessionDir` 是這次執行使用或建立的工作階段資料夾；沒有的時候是 `null`：`measure_free`、`organize_undo` 不使用工作階段，呼叫在建立工作階段之前就被拒絕時也沒有（路徑參數不合格，或 `clear_folder`／`clean_old_files`／`organize_apply` 沒有帶 `--session`）。
+- `sessionDir` 是這次執行使用或建立的工作階段資料夾；沒有的時候是 `null`。`measure_free`、`organize_undo` 不使用工作階段：沒帶 `--session` 時是 `null`，有帶時回傳帶入的那個資料夾（工具本身還是不會用到它）。呼叫在建立工作階段之前就被拒絕時也是 `null`（路徑參數不合格，或 `clear_folder`／`clean_old_files`／`organize_apply` 沒有帶 `--session`）。
+- 回錯誤不代表 `sessionDir` 一定是 `null`：有些檢查在工作階段建立之後才做。例如 `log_action` 沒帶 `--session`、又缺少必填的 `category` 或 `action` 時，會回錯誤（結束代碼 `1`），`sessionDir` 是剛建立的資料夾，磁碟上也會留下這個只有 `baseline.json` 的工作階段資料夾。
 - 結束代碼：`0` 成功、`1` 工具執行失敗、`2` 參數錯誤、`3` 使用者在確認視窗按了取消。
 - 會改動電腦的工具一樣會跳確認視窗，沒有任何旗標可以略過；`pc-cleanup-cli.exe` 會等到有人回應才結束。
 
@@ -187,7 +188,7 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 
 - `start_session`、各種掃描（`measure_free` 除外）、`health_check`、`organize_plan`、`build_report`、`log_action`：**每次執行都會在 `%USERPROFILE%\PCCleanup` 底下建立新的工作階段資料夾**，結果中的 `sessionDir` 就是它。
 - `measure_free`、`organize_undo`：不使用工作階段，不會建立資料夾。
-- `clear_folder`、`clean_old_files`、`organize_apply`：只能處理既有工作階段裡的清單或計畫，所以**不會建立工作階段**，直接回錯誤（結束代碼 `1`，`"sessionDir": null`，訊息是 `Run scan_cleanup_targets first.`、`Run organize_plan first.` 或 `Only organize-plan-*.csv files in the current session ...`）。
+- `clear_folder`、`clean_old_files`、`organize_apply`：只能處理既有工作階段裡的清單或計畫，所以**不會建立工作階段**，直接回錯誤（結束代碼 `1`，`"sessionDir": null`，訊息是 `Run scan_cleanup_targets first.`、`Run organize_plan first.` 或 `Only organize-plan-*.csv files in the current session ...`）。這裡列的是 `--lang en` 時的文字；訊息的語言跟著 `--lang`，沒有指定時依桌面版設定或 Windows 顯示語言，文字也可能隨版本調整。要判斷結果請看結束代碼、`ok` 與 `sessionDir`，不要比對訊息字串。
 
 `clear_folder`／`clean_old_files` 只接受**同一個工作階段**中 `scan_cleanup_targets` 列出的資料夾，`organize_apply` 只接受同一個工作階段中 `organize_plan` 產生的計畫，所以前後兩次呼叫要帶同一個 `--session`。`--session latest` 只依資料夾名稱選最新的一個工作階段資料夾（要有 `baseline.json`），可能是桌面版留下的；選到的那一個如果不能用（例如它是指到工作階段資料夾外面的連結），會回錯誤，**不會**退回較舊的工作階段。建議用明確路徑。明確指定的 `--session` 必須是工作階段資料夾內的完整路徑，`--json-file` 必須是本機磁碟區上已存在的檔案（相對路徑以目前資料夾為準），不能是 UNC、`\\?\`／`\\.\` 路徑、網路磁碟機，或經過 junction、符號連結的路徑；兩者都在開啟檔案前先檢查。
 

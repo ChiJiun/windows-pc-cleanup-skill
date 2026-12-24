@@ -331,10 +331,15 @@ fn row_str<'a>(r: &'a Value, k: &str) -> &'a str {
     r.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("")
 }
 
+/// 計畫或紀錄裡的路徑本身就不合法（不是完整路徑、含 . 或 .. 區段、控制字元、替代資料流的 : 等）時的訊息
+fn invalid_plan_path(s: &str, zh: bool) -> String {
+    msg(zh, &format!("計畫或紀錄中的路徑不合法：{s}"), &format!("Invalid path in the plan or log: {s}"))
+}
+
 /// 從每一列的 Source 推出整理根目錄：organize-plan 產生的來源一定都是同一個資料夾的直接子項目，
 /// 有任何一列不是就拒絕（例如被竄改或不是本程式產生的計畫／紀錄）。
 fn common_root<'a>(sources: impl Iterator<Item = &'a str>, zh: bool) -> Result<PathBuf, String> {
-    let bad = |s: &str| msg(zh, &format!("計畫或紀錄中的路徑不合法：{s}"), &format!("Invalid path in the plan or log: {s}"));
+    let bad = |s: &str| invalid_plan_path(s, zh);
     let mut root: Option<PathBuf> = None;
     for s in sources {
         let p = Path::new(s);
@@ -384,6 +389,11 @@ pub(crate) fn summarize_plan(rows: &[Value], zh: bool) -> Result<PlanSummary, St
             "Move" => {
                 let dest = Path::new(row_str(r, "Dest"));
                 let dir = dest.parent().unwrap_or(dest);
+                // 磁碟代號以外有 :（替代資料流）：下面的 plain_abs 本來就會拒絕，這裡只是先回報真正的原因，
+                // 和 Source 含 : 時的訊息一致，而不是說成「不在整理資料夾內」
+                if has_stream_colon(row_str(r, "Dest")) {
+                    return Err(invalid_plan_path(row_str(r, "Dest"), zh));
+                }
                 if !plain_abs(dest) || (!is_inside(dir, &root) && !same_path(dir, &root)) {
                     return Err(msg(zh, &format!("搬移目的地不在整理資料夾內：{}", dest.display()), &format!("A move destination is outside the organized folder: {}", dest.display())));
                 }
@@ -1046,6 +1056,22 @@ mod tests {
         assert!(summarize_plan(&plan(src, r"C:\U\a\Downloads\文件\x.pdf:ads"), true).is_err());
         assert!(summarize_plan(&plan(src, r"C:\U\a\Downloads\文件:ads\x.pdf"), true).is_err());
         assert!(summarize_plan(&plan(r"C:\U\a\Downloads\x.pdf:ads", r"C:\U\a\Downloads\文件\x.pdf"), true).is_err());
+        // 來源或目的地含 : 時回報的原因相同（路徑不合法），不會把目的地說成「不在整理資料夾內」
+        let reason = |source: &str, dest: &str, zh: bool| summarize_plan(&plan(source, dest), zh).err().unwrap_or_default();
+        for (source, dest) in [
+            (r"C:\U\a\Downloads\x.pdf::$DATA", r"C:\U\a\Downloads\文件\x.pdf"),
+            (src, r"C:\U\a\Downloads\文件\x.pdf:ads"),
+            (src, r"C:\U\a\Downloads\文件\x.pdf::$DATA"),
+            (src, r"C:\U\a\Downloads\文件:ads\x.pdf"),
+            (src, r"C:\U\a\Other\x.pdf:ads"),
+        ] {
+            let (zh, en) = (reason(source, dest, true), reason(source, dest, false));
+            assert!(zh.contains("計畫或紀錄中的路徑不合法") && !zh.contains("不在整理資料夾內"), "{source} → {dest}：{zh}");
+            assert!(en.contains("Invalid path in the plan or log") && !en.contains("outside the organized folder"), "{source} → {dest}：{en}");
+        }
+        // 沒有 : 的目的地在整理資料夾外：原因照舊
+        assert!(reason(src, r"C:\U\a\Other\x.pdf", true).contains("不在整理資料夾內"));
+        assert!(reason(src, r"C:\U\a\Other\x.pdf", false).contains("outside the organized folder"));
         let log = |fin: &str| rows(json!([{ "Source": src, "Action": "Move", "Final": fin, "Status": "OK" }]));
         assert!(summarize_log(&log(r"C:\U\a\Downloads\文件\x.pdf"), None, true).is_ok());
         assert!(summarize_log(&log(r"C:\U\a\Downloads\文件\x.pdf::$DATA"), None, true).is_err());

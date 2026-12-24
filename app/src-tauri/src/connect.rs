@@ -265,15 +265,20 @@ enum ConnPoll {
 /// 太早回應並關閉的話，對方還在送的資料會讓 Windows 送出 RST，瀏覽器就看不到結果頁。
 /// 等待有三個上限：每輪讀取量（MAX_READ_PER_POLL）、總共讀掉的量（MAX_HEADER_DISCARD_BYTES）與連線的時間（CONNECTION_READ_TIMEOUT）。
 fn poll_conn(c: &mut PendingConn) -> ConnPoll {
+    read_head(&mut c.stream, &mut c.head)
+}
+
+/// poll_conn 的讀取迴圈。和連線分開，測試才能用固定的資料來源（不靠 socket 的時序）確認每輪讀取量與讀掉總量這兩個上限
+fn read_head(stream: &mut impl Read, head: &mut RequestHead) -> ConnPoll {
     let mut tmp = [0u8; 4096];
     let mut budget = MAX_READ_PER_POLL;
     while budget > 0 {
         let room = tmp.len().min(budget);
-        match c.stream.read(&mut tmp[..room]) {
+        match stream.read(&mut tmp[..room]) {
             Ok(0) => return ConnPoll::Ready,
             Ok(n) => {
                 budget -= n;
-                if c.head.absorb(&tmp[..n]) {
+                if head.absorb(&tmp[..n]) {
                     return ConnPoll::Ready;
                 }
             }
@@ -817,8 +822,13 @@ mod tests {
 
     /// 登入流程用到全域的 RUNNING／CANCEL，相關測試要依序執行
     static LOGIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    /// 看門狗：登入測試超過這個時間就自動取消，退化時快速失敗，不會卡到 5 分鐘逾時
-    const WATCHDOG: Duration = Duration::from_secs(5);
+    /// 看門狗：登入測試超過這個時間就自動取消，退化時不會卡到 5 分鐘逾時。
+    /// 有的測試本身就要等 CONNECTION_READ_TIMEOUT（2 秒），電腦很忙時整個測試可能要好幾秒，所以留很大的餘裕；
+    /// 它只決定「壞掉時多久會失敗」，正常情況下不會等到這個時間
+    const WATCHDOG: Duration = Duration::from_secs(30);
+    /// 「沒有被卡住」的門檻：正常情況下這些測試在 1 秒內結束；真的被卡住時會等到看門狗或 5 分鐘逾時。
+    /// 訂得寬鬆是因為電腦很忙時（CI、同時在編譯）實際量到過 3 秒以上
+    const NOT_STUCK: Duration = Duration::from_secs(10);
 
     /// 時間到就呼叫 cancel_login；提前被 drop（測試結束）時什麼都不做
     struct Watchdog(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
@@ -959,6 +969,63 @@ mod tests {
         assert!(h.discarded >= MAX_HEADER_DISCARD_BYTES && h.buf.len() == MAX_REQUEST_BYTES && h.buf.capacity() <= 4 * MAX_REQUEST_BYTES);
     }
 
+    /// 測試用的資料來源：一直有資料可讀（都是同一個位元組、沒有標頭結尾），給完 left 個位元組後回 WouldBlock；
+    /// 記下每次 read 要了多少，用來確認 read_head 一輪最多讀多少
+    struct Endless {
+        left: usize,
+        given: usize,
+    }
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.left);
+            buf[..n].fill(b'j');
+            self.left -= n;
+            self.given += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn one_poll_reads_at_most_max_read_per_poll() {
+        // 對方的資料多到讀不完：一輪只讀 MAX_READ_PER_POLL 就先回去（Waiting），讓迴圈檢查取消、逾時與其他連線。
+        // 兩輪加起來還沒碰到讀掉總量的上限，所以這個測試只看每輪上限：拿掉它的話，第一輪會一路讀到總量上限才停
+        const { assert!(2 * MAX_READ_PER_POLL < MAX_HEADER_DISCARD_BYTES) };
+        let mut src = Endless { left: 16 * 1024 * 1024, given: 0 };
+        let mut head = RequestHead::default();
+        assert!(matches!(read_head(&mut src, &mut head), ConnPoll::Waiting));
+        assert_eq!(src.given, MAX_READ_PER_POLL);
+        // 下一輪也一樣，從上次停下的地方接著讀
+        assert!(matches!(read_head(&mut src, &mut head), ConnPoll::Waiting));
+        assert_eq!(src.given, 2 * MAX_READ_PER_POLL);
+        assert_eq!(head.buf.len() + head.discarded, 2 * MAX_READ_PER_POLL);
+    }
+
+    #[test]
+    fn endless_header_is_judged_once_max_header_discard_bytes_were_dropped() {
+        // 標頭永遠不結束：讀掉（不保留）的量到 MAX_HEADER_DISCARD_BYTES 就判讀（Ready），不會一輪一輪無止境地讀下去。
+        // 這個測試只看總量上限（和一輪讀多少無關）。測試自己的輪數有上限，所以拿掉總量上限時不會卡住，
+        // 而是在下面「應該已經判讀」的斷言失敗
+        let mut src = Endless { left: 16 * 1024 * 1024, given: 0 };
+        let mut head = RequestHead::default();
+        let limit = MAX_REQUEST_BYTES + MAX_HEADER_DISCARD_BYTES;
+        let mut polls = 0;
+        let ready = loop {
+            polls += 1;
+            match read_head(&mut src, &mut head) {
+                ConnPoll::Ready => break true,
+                ConnPoll::Waiting if polls < 4 * limit.div_ceil(MAX_READ_PER_POLL) => {}
+                _ => break false,
+            }
+        };
+        assert!(ready, "讀了 {} bytes、{polls} 輪還沒判讀", src.given);
+        // 剛好在上限停下（每次讀 4096，兩個上限都是它的倍數），之後不再多讀；保留的只有開頭 MAX_REQUEST_BYTES
+        assert_eq!(src.given, limit);
+        assert_eq!((head.buf.len(), head.discarded), (MAX_REQUEST_BYTES, MAX_HEADER_DISCARD_BYTES));
+    }
+
     /// 把 callback 請求分批送出：第一行之後接一個很大的 Cookie 標頭，每批之間停一下；回傳完整的回應
     fn send_in_pieces(port: u16, state: &str, cookie_len: usize, piece: usize, pause: Duration) -> std::io::Result<String> {
         let mut s = TcpStream::connect(("127.0.0.1", port))?;
@@ -1011,7 +1078,7 @@ mod tests {
         let elapsed = t0.elapsed();
         stop.store(true, Ordering::SeqCst);
         sender.join().unwrap();
-        // 沒有等到天荒地老（看門狗 5 秒內就有結果），也不是一超過上限就馬上判讀
+        // 沒有等到天荒地老（看門狗時間內就有結果），也不是一超過上限就馬上判讀
         assert_eq!(got.unwrap(), "ok");
         assert!(elapsed >= CONNECTION_READ_TIMEOUT, "等了 {elapsed:?}");
     }
@@ -1074,7 +1141,7 @@ mod tests {
             f.join().unwrap();
         }
         assert!(r.unwrap_err().contains("取消"));
-        assert!(elapsed < Duration::from_secs(3), "等了 {elapsed:?}");
+        assert!(elapsed < NOT_STUCK, "等了 {elapsed:?}");
     }
 
     fn send(port: u16, path: &str) -> String {
@@ -1100,7 +1167,7 @@ mod tests {
         });
         let t0 = Instant::now();
         assert_eq!(wait_for_code(&p, true).unwrap(), "ok");
-        assert!(t0.elapsed() < Duration::from_secs(3), "等了 {:?}", t0.elapsed());
+        assert!(t0.elapsed() < NOT_STUCK, "等了 {:?}", t0.elapsed());
         sender.join().unwrap();
     }
 
@@ -1112,7 +1179,7 @@ mod tests {
         let sender = std::thread::spawn(move || send(port, "/callback?error=access_denied"));
         let t0 = Instant::now();
         assert!(wait_for_code(&p, true).unwrap_err().contains("拒絕"));
-        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert!(t0.elapsed() < NOT_STUCK, "等了 {:?}", t0.elapsed());
         assert!(sender.join().unwrap().contains("連結失敗"));
     }
 
@@ -1132,7 +1199,7 @@ mod tests {
         });
         let t0 = Instant::now();
         assert_eq!(wait_for_code(&p, true).unwrap(), "ok");
-        assert!(t0.elapsed() < Duration::from_secs(3), "等了 {:?}", t0.elapsed());
+        assert!(t0.elapsed() < NOT_STUCK, "等了 {:?}", t0.elapsed());
         assert!(sender.join().unwrap().contains("已連結 OpenRouter"));
     }
 
@@ -1172,7 +1239,7 @@ mod tests {
             f.join().unwrap();
         }
         assert!(r.unwrap_err().contains("取消"));
-        assert!(elapsed < Duration::from_secs(3), "等了 {elapsed:?}");
+        assert!(elapsed < NOT_STUCK, "等了 {elapsed:?}");
     }
 
     /// 測試用的暫存資料夾（結束時刪除）；不會碰到使用者真正的 Claude Desktop 設定

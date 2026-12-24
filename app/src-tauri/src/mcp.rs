@@ -69,11 +69,14 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
 }
 
 /// 執行工具，回傳 MCP 的 CallToolResult。工具本身的錯誤用 isError 表示（不是 JSON-RPC 錯誤）。
-/// 這裡不攔截 panic：release 版是 panic = "abort"（見 Cargo.toml），catch_unwind 攔不到，程式會直接結束，
-/// 用戶端看到的是 server 斷線；debug 版也維持同樣的結果，不另外回「internal error」。
 fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
-    match tools::run_tool(core, name, args, &Origin::Mcp) {
-        Ok(r) => {
+    // 注意：這個 catch_unwind 只在 debug／測試建置有效。release 版是 panic = "abort"（見 Cargo.toml），
+    // 工具 panic 時攔不到，程式會直接結束，用戶端看到的是 server 斷線，不會收到下面的 internal error。
+    // 保留它是為了開發時不讓一次 panic 把背景執行緒弄掉（之後的 tools/call 就都不會有回應）；
+    // 不能把它當成發布版的保護，工具程式碼本身不可以 panic。
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run_tool(core, name, args, &Origin::Mcp)));
+    match run {
+        Ok(Ok(r)) => {
             let mut text = r.output.clone();
             if !r.data.is_null() {
                 let full = r.data.to_string();
@@ -86,7 +89,8 @@ fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
             }
             json!({ "content": [{ "type": "text", "text": text }], "isError": !r.ok })
         }
-        Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+        Ok(Err(e)) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+        Err(_) => json!({ "content": [{ "type": "text", "text": format!("internal error while running {name}") }], "isError": true }),
     }
 }
 

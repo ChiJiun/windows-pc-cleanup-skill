@@ -80,7 +80,12 @@ foreach ($root in @($L, $R, $LL) | Where-Object { $_ -and (Test-Path -LiteralPat
         $p = $h.Path
         if ($seen.ContainsKey($p.ToLowerInvariant()) -or (Test-Known $p)) { continue }
         # Service Worker 只取裡面的 CacheStorage
-        if ($h.Name -eq 'Service Worker') { $p = Join-Path $p 'CacheStorage'; if (-not (Test-Path -LiteralPath $p)) { continue } }
+        if ($h.Name -eq 'Service Worker') {
+            $p = Join-Path $p 'CacheStorage'
+            # CacheStorage 本身是 junction／符號連結時略過：從連結開始走訪會量到連結指向的其他位置，之後清理也會清到那裡
+            $cs = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+            if (-not $cs -or -not $cs.PSIsContainer -or (Test-PccReparsePoint $cs)) { continue }
+        }
         $seen[$p.ToLowerInvariant()] = $true
         $w = Invoke-PccWalk -Root $p
         if ($w.Bytes -lt ([int64]$MinCacheMB * 1MB)) { continue }

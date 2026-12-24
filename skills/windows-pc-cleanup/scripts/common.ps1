@@ -783,6 +783,20 @@ public static class PccDosDevice {
 }
 '@
 }
+function Get-PccDeviceTargetProblem([string]$Letter, [string[]]$Targets, [int]$Depth = 0) {
+    # 只看 QueryDosDevice 回傳的字串：必須是本機的磁碟區（\Device\HarddiskVolumeN），或 subst 到另一個也通過檢查的本機路徑（\??\D:\資料夾）。
+    # 其他對應（\??\UNC\主機\分享、\Device\LanmanRedirector\…、\Device\Mup\… 等）一律不接受。沒問題回傳 $null。
+    foreach ($t in $Targets) {
+        if ($t -match '^\\Device\\HarddiskVolume\d+$') { continue }
+        if ($t -match '^\\\?\?\\([A-Za-z]:\\.*)$' -and $Depth -lt 4) {
+            $r = Get-PccUnsafePathReason $Matches[1] ($Depth + 1)
+            if ($r) { return "drive ${Letter}: is substituted for $t ($r)" }
+            continue
+        }
+        return "drive ${Letter}: maps to $t"
+    }
+    $null
+}
 function Get-PccDriveProblem([string]$Letter, [int]$Depth = 0) {
     # 磁碟必須是本機固定磁碟（DriveType Fixed），且對應到本機的磁碟區（\Device\HarddiskVolumeN），
     # 或 subst 到另一個也符合條件的本機路徑。沒問題回傳 $null。結果在同一個程序裡快取。
@@ -798,17 +812,7 @@ function Get-PccDriveProblem([string]$Letter, [int]$Depth = 0) {
         Initialize-PccDosDevice
         $targets = [PccDosDevice]::Query("${L}:")
         if (-not $targets) { $why = "drive ${L}: could not be queried" }
-        else {
-            foreach ($t in $targets) {
-                if ($t -match '^\\Device\\HarddiskVolume\d+$') { continue }
-                if ($t -match '^\\\?\?\\([A-Za-z]:\\.*)$' -and $Depth -lt 4) {
-                    $r = Get-PccUnsafePathReason $Matches[1] ($Depth + 1)
-                    if ($r) { $why = "drive ${L}: is substituted for $t ($r)"; break }
-                    continue
-                }
-                $why = "drive ${L}: maps to $t"; break
-            }
-        }
+        else { $why = Get-PccDeviceTargetProblem $L $targets $Depth }
     }
     $script:PccDriveCheck[$L] = $why
     $why

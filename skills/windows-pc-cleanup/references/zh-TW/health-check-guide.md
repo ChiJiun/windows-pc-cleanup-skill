@@ -45,7 +45,7 @@
 | 各應用程式用量 | `apps`（子程序歸到最上層的非 shell 程序，往上遇到 explorer、services 等系統程序就停）、`appInstances`、`byName` | Private Bytes ≥ max(2 GB, 實體記憶體 8%) 的應用程式列出結論（最多 5 個） | 瀏覽器與 Electron 程式（Claude Desktop、VS Code、Slack）本來就是多程序，要看總量不是程序數。`Service` 代表 Session 0 的 Windows 服務（例如 `vmcompute.exe` 服務 WSL／Docker／沙箱、`MsMpEng.exe` 是防毒）：不要結束它們，要找出背後是哪個功能 |
 | Private Bytes 與 Working Set | `PrivateBytes`、`WorkingSetBytes` | — | Private Bytes 是只有該程序能用、計入已認可的記憶體；Working Set 是目前在實體記憶體裡的部分，含共用 DLL 頁面，所以加總會重複計算；記憶體被換出或壓縮時 Working Set 可能比 Private Bytes 小。找元兇要依 Private Bytes 排序 |
 | 殘留程序 | `orphans`：父程序已結束的 bash、conhost、node、python、cargo 等，附啟動時間與依命令列推測的 `LikelyTool` | ≥ 10 個或 ≥ 1 GB 列為注意 | 有些是刻意脫離父程序在背景執行的（背景伺服器、`Start-Process`）。`LikelyTool` 是從命令列與路徑文字推測的 |
-| 持續成長 | `growing`：三次取樣 Private Bytes（≥ 32 MB）或 Handle（≥ 300）都在增加 | ≥ 200 MB/分 或 ≥ 2000 個 Handle 列為注意 | 載入、編譯、建索引、虛擬機填快取都會成長一陣子；下結論前用較長的 `-SampleSeconds` 再跑一次 |
+| 持續成長 | `growing`：三次取樣 Private Bytes（≥ 32 MB）或 Handle（≥ 300）都在增加 | ≥ 200 MB/分 或 ≥ 2000 個 Handle/分 列為注意 | 載入、編譯、建索引、虛擬機填快取都會成長一陣子；下結論前用較長的 `-SampleSeconds` 再跑一次 |
 | 核心集區 | `pagedPoolBytes`、`nonPagedPoolBytes` | 非分頁 ≥ max(1 GB, 實體 4%) 資訊、≥ max(3 GB, 10%) 注意；分頁 ≥ max(3 GB, 10%) 資訊、≥ max(6 GB, 20%) 注意（推論：經驗門檻，不是微軟公布的數字） | Hyper-V／WSL、VPN、大量網路流量都會讓集區變大；重新開機後仍持續成長才比較像驅動程式洩漏 |
 | WSL | `wsl.wslVmBytes`（`vmmemWSL`）、`wsl.wslconfig.memory` | ≥ max(2 GB, 實體 10%) 列出結論 | 沒有設定 `memory=` 時 WSL 2 最多可用實體記憶體的 50%（[Microsoft Learn](https://learn.microsoft.com/en-us/windows/wsl/wsl-config)）。`wsl --shutdown` 會關閉所有發行版與虛擬機，Docker 容器與裡面正在跑的程式都會結束 |
 | 分頁檔 | `pageFiles`（配置、使用中、尖峰、是否系統管理、所在磁碟剩餘空間） | 沒有分頁檔，或已認可 ≥ 80% 時系統管理的分頁檔所在磁碟剩不到 10 GB，列為注意 | 分頁檔在別的磁碟沒有問題：已認可上限＝實體記憶體＋所有分頁檔，與位置無關。要注意的是那顆磁碟的空間（滿了系統管理的分頁檔就長不大）、速度，以及不能是可移除的磁碟 |

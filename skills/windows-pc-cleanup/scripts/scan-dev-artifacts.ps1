@@ -42,7 +42,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using FT = System.Runtime.InteropServices.ComTypes.FILETIME;
-public class PccDevHit { public string Path; public string Kind; public int ParentFlags; public int OwnFlags; public bool InRepo; public string RepoRoot; public bool ToolZone; }
+public class PccDevHit { public string Path; public string Kind; public string Rule; public int ParentFlags; public int OwnFlags; public bool InRepo; public string RepoRoot; public bool ToolZone; }
 public class PccDevFile { public string Path; public long Bytes; public long Allocated = -1; public DateTime LastWrite; public uint Attr; }
 public class PccDevWs {
     public string Path; public long Bytes; public long Files; public long RecentBytes; public long SparseSaved; public int Errors; public DateTime NewestWrite = DateTime.MinValue;
@@ -128,6 +128,43 @@ public static class PccDevWalker {
             case "build": return (pf & (F_PKG | F_PYPROJ | F_SETUP | F_GRADLE | F_CMAKE)) != 0 ? "build-output" : null;
             case "dist": return (pf & (F_PKG | F_PYPROJ | F_SETUP)) != 0 ? "build-output" : null;
         }
+        return null;
+    }
+    // common.ps1 的 PccArtifactRules（和 scan-git-projects.ps1 共用）：資料夾名稱 + 同層必須有的標記檔或資料夾，標記可用萬用字元。
+    // 上面幾個函式認不得的名稱才用這份規則判斷（Kind = project-artifact，Rule = 規則的種類，例如 .NET、Maven、Unity）
+    class Rule { public string Kind; public string[] Markers; }
+    static Dictionary<string, List<Rule>> ParseRules(string[] rules) {
+        // 每一項是「名稱|種類|標記1|標記2…」（| 不能出現在檔名裡）
+        Dictionary<string, List<Rule>> map = new Dictionary<string, List<Rule>>(StringComparer.OrdinalIgnoreCase);
+        if (rules == null) return map;
+        foreach (string line in rules) {
+            if (String.IsNullOrEmpty(line)) continue;
+            string[] parts = line.Split('|');
+            if (parts.Length < 3 || parts[0].Length == 0) continue;
+            Rule r = new Rule(); r.Kind = parts[1]; r.Markers = new string[parts.Length - 2];
+            Array.Copy(parts, 2, r.Markers, 0, r.Markers.Length);
+            List<Rule> l;
+            if (!map.TryGetValue(parts[0], out l)) { l = new List<Rule>(); map[parts[0]] = l; }
+            l.Add(r);
+        }
+        return map;
+    }
+    // 萬用字元比對（* 與 ?，不分大小寫）
+    static bool Like(string name, string pat) {
+        int n = 0, p = 0, star = -1, mark = 0;
+        while (n < name.Length) {
+            if (p < pat.Length && (pat[p] == '?' || Char.ToUpperInvariant(pat[p]) == Char.ToUpperInvariant(name[n]))) { n++; p++; }
+            else if (p < pat.Length && pat[p] == '*') { star = p++; mark = n; }
+            else if (star >= 0) { p = star + 1; n = ++mark; }
+            else return false;
+        }
+        while (p < pat.Length && pat[p] == '*') p++;
+        return p == pat.Length;
+    }
+    static string RuleKind(Dictionary<string, List<Rule>> rules, string sub, List<string> siblings) {
+        List<Rule> l;
+        if (!rules.TryGetValue(sub, out l)) return null;
+        foreach (Rule r in l) foreach (string m in r.Markers) foreach (string s in siblings) if (Like(s, m)) return r.Kind;
         return null;
     }
     // 要看資料夾本身內容才能判斷的產物
@@ -291,15 +328,16 @@ public static class PccDevWalker {
         return w;
     }
 
-    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; public string RepoRoot; public bool ZoneRepo; }
+    class Item { public string Path; public int Depth; public int ParentFlags; public bool Zone; public bool Repo; public string RepoRoot; public bool ZoneRepo; public string Rule; }
 
     // skip：完全不進入的資料夾。zone：工具或程式自己管理的位置（AppData、~\.vscode 等），裡面的 node_modules、venv 是程式的一部分，
     // 不列為建置產物，也不進入名稱就能判斷的產物資料夾；zoneExit：在 zone 裡面但要恢復判斷的位置（例如 Temp）。
     // git 專案（含 worktree）裡的建置產物也記下來，標 InRepo 與最外層的專案資料夾；程式自管位置裡的 git 專案標 ToolZone。
-    public static PccDevScan Walk(string root, int maxDepth, long minImage, long minArchive, string[] skip, string[] zone, string[] zoneExit, int threads) {
+    // rules：common.ps1 的 PccArtifactRules，每一項是「名稱|種類|標記…」。
+    public static PccDevScan Walk(string root, int maxDepth, long minImage, long minArchive, string[] skip, string[] zone, string[] zoneExit, string[] rules, int threads) {
         DateTime t0 = DateTime.UtcNow;
         PccDevScan res = new PccDevScan(); res.Root = root;
-        Walker w = new Walker(res, maxDepth, minImage, minArchive, Set(skip), Set(zone), Set(zoneExit));
+        Walker w = new Walker(res, maxDepth, minImage, minArchive, Set(skip), Set(zone), Set(zoneExit), ParseRules(rules));
         Item first = new Item(); first.Path = Trim(root); first.Depth = 0; first.ParentFlags = 0;
         first.Zone = w.ZoneOf(first.Path, false);
         w.Work.Push(first); w.Pending = 1;
@@ -325,7 +363,8 @@ public static class PccDevWalker {
         readonly object gate = new object();
         readonly PccDevScan res; readonly int maxDepth; readonly long minImage, minArchive;
         readonly HashSet<string> sk, zn, zx;
-        public Walker(PccDevScan r, int md, long mi, long ma, HashSet<string> s, HashSet<string> z, HashSet<string> x) { res = r; maxDepth = md; minImage = mi; minArchive = ma; sk = s; zn = z; zx = x; }
+        readonly Dictionary<string, List<Rule>> rules;
+        public Walker(PccDevScan r, int md, long mi, long ma, HashSet<string> s, HashSet<string> z, HashSet<string> x, Dictionary<string, List<Rule>> ru) { res = r; maxDepth = md; minImage = mi; minArchive = ma; sk = s; zn = z; zx = x; rules = ru; }
         public bool ZoneOf(string path, bool inherited) {
             if (zx.Contains(path)) return false;
             if (zn.Contains(path)) return true;
@@ -333,8 +372,9 @@ public static class PccDevWalker {
         }
         // repoRoot：最外層的 git 專案資料夾（不在 git 專案裡時為 null）
         static bool IsGit(string name) { return name.Equals(".git", StringComparison.OrdinalIgnoreCase); }
-        void Hit(string path, string kind, int pf, int of, string repoRoot, bool toolZone) {
-            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.ToolZone = toolZone; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
+        void Hit(string path, string kind, int pf, int of, string repoRoot, bool toolZone) { Hit(path, kind, null, pf, of, repoRoot, toolZone); }
+        void Hit(string path, string kind, string rule, int pf, int of, string repoRoot, bool toolZone) {
+            PccDevHit h = new PccDevHit(); h.Path = Show(path); h.Kind = kind; h.Rule = rule; h.ParentFlags = pf; h.OwnFlags = of; h.InRepo = repoRoot != null; h.ToolZone = toolZone; h.RepoRoot = repoRoot == null ? null : Show(repoRoot);
             lock (res.Hits) res.Hits.Add(h);
         }
         long Threshold(string name) {
@@ -351,6 +391,8 @@ public static class PccDevWalker {
             long dirs = 0, depthLimited = 0, zoneSkipped = 0; int errors = 0, links = 0;
             List<Item> kids = new List<Item>();
             List<string> subs = new List<string>();
+            // 這個資料夾裡所有項目的名稱（檔案與資料夾，含連結）：只用來比對共用規則的標記，不開啟任何一項
+            List<string> names = new List<string>();
             List<PccDevFile> big = new List<PccDevFile>();
             while (true) {
                 Item cur;
@@ -359,7 +401,7 @@ public static class PccDevWalker {
                     if (Work.Count == 0) break;
                     cur = Work.Pop();
                 }
-                kids.Clear(); subs.Clear(); big.Clear();
+                kids.Clear(); subs.Clear(); names.Clear(); big.Clear();
                 // 任何例外都只計入錯誤，不能讓執行緒結束（否則 Pending 不會遞減，其他執行緒會永遠等待）
                 try {
                     FindData d;
@@ -375,6 +417,7 @@ public static class PccDevWalker {
                                 string name = d.Name;
                                 if (name == "." || name == "..") continue;
                                 uint a = d.Attr;
+                                names.Add(name);
                                 if ((a & DIR) != 0) {
                                     // .git 是 junction／符號連結也算 git 專案（不跟進）
                                     if ((a & REPARSE) != 0 && (d.Reserved0 & NAME_SURROGATE) != 0) { links++; if (IsGit(name)) own |= F_GITDIR; continue; }
@@ -408,6 +451,9 @@ public static class PccDevWalker {
                         // git 專案裡的產物也記下來（InRepo、RepoRoot），程式自管位置裡的 git 專案另標 ToolZone
                         if (ok != null) {
                             Hit(cur.Path, ok, cur.ParentFlags, own, cur.RepoRoot, cur.ZoneRepo);
+                        } else if (cur.Rule != null) {
+                            // 名稱與上層的標記符合共用規則、但資料夾本身不是上面認得的種類（例如沒有 pyvenv.cfg 的 .venv）：照共用規則列出，不進入
+                            Hit(cur.Path, "project-artifact", cur.Rule, cur.ParentFlags, own, cur.RepoRoot, cur.ZoneRepo);
                         } else {
                             if (big.Count > 0) lock (res.Files) res.Files.AddRange(big);
                             foreach (string sub in subs) {
@@ -420,8 +466,13 @@ public static class PccDevWalker {
                                 string nk = NameKind(sub);
                                 if (nk != null) { if (z) zoneSkipped++; else Hit(full, nk, own, 0, repoRoot, zoneRepo); continue; }
                                 if (!z) { string pk = ParentKind(sub, own); if (pk != null) { Hit(full, pk, own, 0, repoRoot, zoneRepo); continue; } }
-                                if (cur.Depth + 1 > maxDepth) { depthLimited++; continue; }
-                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo; k.RepoRoot = repoRoot; k.ZoneRepo = zoneRepo;
+                                // 共用規則（.NET bin／obj、Maven target、Unity Library、PHP vendor…）：程式自管位置裡不套用。
+                                // .venv／venv 先進去看有沒有 pyvenv.cfg（有的話列為 python-venv），沒有才照共用規則列出
+                                string rk = z ? null : RuleKind(rules, sub, names);
+                                bool venvName = sub.Equals(".venv", StringComparison.OrdinalIgnoreCase) || sub.Equals("venv", StringComparison.OrdinalIgnoreCase);
+                                if (rk != null && !venvName) { Hit(full, "project-artifact", rk, own, 0, repoRoot, zoneRepo); continue; }
+                                if (cur.Depth + 1 > maxDepth) { if (rk != null) Hit(full, "project-artifact", rk, own, 0, repoRoot, zoneRepo); else depthLimited++; continue; }
+                                Item k = new Item(); k.Path = full; k.Depth = cur.Depth + 1; k.ParentFlags = own; k.Zone = z; k.Repo = inRepo; k.RepoRoot = repoRoot; k.ZoneRepo = zoneRepo; k.Rule = venvName ? rk : null;
                                 kids.Add(k);
                             }
                         }
@@ -530,12 +581,17 @@ $skippedPaths = New-Object System.Collections.Generic.List[object]
 function Test-PccLocalArg([string]$Path, [string]$Param) {
     # 只用字串補成完整路徑再檢查；不先 GetFullPath（路徑含 ~ 時它會查檔案系統，UNC 會在檢查前就連到外部主機）
     $why = Get-PccUnsafePathReason (ConvertTo-PccArgPath $Path)
-    if ($why) { $skippedPaths.Add([pscustomobject]@{ Param = $Param; Path = $Path; Reason = $why }); return $false }
+    if ($why) { $skippedPaths.Add([pscustomobject]@{ Param = $Param; Path = $Path; Reason = $why; Code = 'not-local' }); return $false }
     $true
 }
 $Roots = @($Roots | Where-Object { Test-PccLocalArg $_ '-Roots' })
-# 和 scan-git-projects.ps1 一樣用 GetFinalPath 的路徑，報告依路徑去重時才對得上
-$resolved = @(foreach ($r in $Roots) { $real = Resolve-PccRealPath $r; if ($real) { $real = Get-PccResolved $real; $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) } })
+# 和 scan-git-projects.ps1 一樣用 GetFinalPath 的路徑，報告依路徑去重時才對得上。
+# 不存在（或不是資料夾）的 -Roots 也記在 skippedPaths，不要默默略過：否則打錯路徑時看起來像「掃過了、沒有東西」
+$resolved = @(foreach ($r in $Roots) {
+    $real = Resolve-PccRealPath $r
+    if ($real) { $real = Get-PccResolved $real; $(if ($real -match '^[A-Za-z]:$') { "$real\" } else { $real }) }
+    else { $skippedPaths.Add([pscustomobject]@{ Param = '-Roots'; Path = $r; Reason = (Msg '找不到這個資料夾' 'folder not found'); Code = 'missing' }) }
+})
 $walkRoots = @($resolved | Where-Object { $x = Get-PccNorm $_; -not ($resolved | Where-Object { $o = Get-PccNorm $_; $o -ne $x -and $x.StartsWith($o + '\') }) } | Sort-Object { Get-PccNorm $_ } -Unique)
 
 # ---- AI 工具工作區的位置（走訪時跳過，另外逐一計算） ----
@@ -629,7 +685,9 @@ Write-Verbose ("[{0:N1}s] 走訪" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 走訪 ----
 $minImage = [int64]$MinImageMB * 1MB; $minArchive = [int64]$MinArchiveMB * 1MB
 $scans = New-Object System.Collections.Generic.List[object]
-foreach ($w in $walkRoots) { $scans.Add([PccDevWalker]::Walk($w, $MaxDepth, $minImage, $minArchive, [string[]]$skip.ToArray(), [string[]]@($zone), [string[]]@($zoneExit), $Threads)) }
+# 和 scan-git-projects.ps1 共用的產物規則（common.ps1 的 PccArtifactRules），轉成「名稱|種類|標記…」交給走訪器
+$ruleLines = [string[]]@($script:PccArtifactRules | ForEach-Object { (@($_.name, $_.kind) + @($_.markers)) -join '|' })
+foreach ($w in $walkRoots) { $scans.Add([PccDevWalker]::Walk($w, $MaxDepth, $minImage, $minArchive, [string[]]$skip.ToArray(), [string[]]@($zone), [string[]]@($zoneExit), $ruleLines, $Threads)) }
 
 # ---- 各類項目的說明 ----
 $kindInfo = @{
@@ -651,6 +709,14 @@ $kindInfo = @{
     'cachedir-tag'         = @{ Label = (Msg '標記為快取的資料夾（CACHEDIR.TAG）' 'Folder marked as a cache (CACHEDIR.TAG)'); Risk = 'B'; Method = (Msg '產生它的工具把它標記成可重建的快取；先確認是哪個工具建立的，再用該工具的清除指令或關閉工具後刪除' 'The tool that created it marked it as a rebuildable cache; find out which tool it is, then use its clean command or delete it with the tool closed')
         Check = @((Msg '知道是哪個工具建立的，以及它是否正在使用' 'You know which tool created it and whether it is in use')) }
 }
+function Get-PccRuleInfo([string]$RuleKind, [string]$Leaf) {
+    # 共用規則（PccArtifactRules）認得、上面沒有專屬說明的產物：.NET bin／obj、Maven target、Unity Library、PHP vendor 等。
+    # 只依資料夾名稱與同層的專案檔判斷（和 scan-git-projects.ps1 相同），所以一律列為 B
+    $rebuild = $script:PccArtifactRebuild[$RuleKind]
+    @{ Label = (Msg "$RuleKind 專案產物（$Leaf）" "$RuleKind project artifact ($Leaf)"); Risk = 'B'
+        Method = (Msg "確認是工具產生、可以重新產生的資料夾後刪除；之後重新產生：$rebuild" "Delete it once you are sure it is generated and can be recreated; recreate it later with: $rebuild")
+        Check = @((Msg '只依資料夾名稱與同層的專案檔判斷，沒有檢查 .gitignore：先確認裡面沒有手動放進去或已提交的檔案' 'Identified only by the folder name and the project file next to it; .gitignore is not checked, so first make sure it holds no files placed by hand or committed'), (Msg '沒有建置工具、編輯器或 IDE 正在使用這個專案' 'No build tool, editor or IDE is using this project')) }
+}
 
 Write-Verbose ("[{0:N1}s] 建置產物" -f ((Get-Date) - $t0).TotalSeconds)
 # ---- 建置產物 ----
@@ -658,14 +724,16 @@ $hits = @(@($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique)
 # git 專案（含 worktree）裡的產物也一律列出，並標出所屬專案（InGitRepo、GitRepo）。scan-git-projects.ps1 也會列出其中一部分；
 # 不預測它會列出哪些（範圍、略過的名稱、深度都可能不同），兩份結果由 build-report.ps1 依完整路徑去重，寧可重複也不遺漏
 $gitRepoArts = New-Object System.Collections.Generic.List[object]
-$toolZoneNote = Msg '位於程式自管位置（例如 Codex worktree），可能由該程式管理，刪除前請確認程式沒有在用' 'In a program-managed location (for example a Codex worktree); the program may manage it, so make sure it is not in use before deleting'
+$toolZoneNote = Msg '位於程式自管位置（例如 Codex worktree）：這可能是其他程式或外掛自己的 git clone，刪除後該程式可能要重新安裝；刪除前請確認程式沒有在用' 'In a program-managed location (for example a Codex worktree): this may be another program''s or plugin''s own git clone, and that program may need to be reinstalled after it is deleted; make sure the program is not using it before deleting'
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}
 $allForTotal = New-Object System.Collections.Generic.List[object]
 $sizes = if ($hits.Count) { [PccDevWalker]::Measure([string[]]@($hits | ForEach-Object { $_.Path }), $recentCut, $Threads) } else { @() }
 for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     $h = $hits[$hi]; $s = $sizes[$hi]
-    $info = $kindInfo[$h.Kind]
+    $info = if ($h.Kind -eq 'project-artifact') { Get-PccRuleInfo $h.Rule (Split-Path $h.Path -Leaf) } else { $kindInfo[$h.Kind] }
+    # 沒有逐項列出的小項目依種類合計；共用規則的產物再依規則的種類分開（.NET、Maven…）
+    $smallKey = if ($h.Rule) { "$($h.Kind)|$($h.Rule)" } else { $h.Kind }
     # 所屬專案：上層資料夾。只靠資料夾本身判斷的 cargo target（例如共用的 CARGO_TARGET_DIR）與 CACHEDIR.TAG 沒有對應的專案
     $project = Split-Path $h.Path -Parent
     if ($h.Kind -eq 'cachedir-tag' -or ($h.Kind -eq 'rust-target' -and -not ($h.ParentFlags -band [PccDevWalker]::F_CARGO))) { $project = $null }
@@ -674,10 +742,10 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     # 程式自管位置（例如 ~\.codex 的 worktree、~\go\src）裡的 git 專案：可能由該程式管理，風險至少 B
     if ($h.ToolZone -and $risk -eq 'A') { $risk = 'B' }
     $allForTotal.Add([pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; Category = 'dev-build'; Risk = $risk; InUse = $false })
-    $gr = $null; if ($h.InRepo) { $gr = [pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; GitRepo = $h.RepoRoot; Risk = $risk; InUse = $false }; $gitRepoArts.Add($gr) }
+    $gr = $null; if ($h.InRepo) { $gr = [pscustomobject]@{ Path = $h.Path; Bytes = [int64]$s.Bytes; GitRepo = $h.RepoRoot; Risk = $risk; InUse = $false; ToolManaged = [bool]$h.ToolZone }; $gitRepoArts.Add($gr) }
     if ($s.Bytes -lt $minItem) {
-        if (-not $small.ContainsKey($h.Kind)) { $small[$h.Kind] = [pscustomobject]@{ Kind = $h.Kind; Label = $info.Label; Count = 0; Bytes = [int64]0 } }
-        $small[$h.Kind].Count++; $small[$h.Kind].Bytes += [int64]$s.Bytes
+        if (-not $small.ContainsKey($smallKey)) { $small[$smallKey] = [pscustomobject]@{ Kind = $h.Kind; Label = $info.Label; Count = 0; Bytes = [int64]0 } }
+        $small[$smallKey].Count++; $small[$smallKey].Bytes += [int64]$s.Bytes
         continue
     }
     $reasons = @(Get-PccUsers -Path $h.Path -Project $project)
@@ -686,6 +754,7 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     $allForTotal[$allForTotal.Count - 1].InUse = [bool]$reasons.Count; if ($gr) { $gr.InUse = [bool]$reasons.Count }
     $extra = [ordered]@{}
     if ($h.Kind -eq 'node-modules') { $extra.hasLockfile = [bool]($h.ParentFlags -band [PccDevWalker]::F_LOCK) }
+    if ($h.Rule) { $extra.artifactKind = $h.Rule }
     if ($h.Kind -eq 'python-venv') { $extra.projectHasRequirements = [bool]($h.ParentFlags -band ([PccDevWalker]::F_PYREQ -bor [PccDevWalker]::F_PYPROJ -bor [PccDevWalker]::F_SETUP)) }
     if ([int64]$s.SparseSaved -gt 0) { $extra.sparseSavedBytes = [int64]$s.SparseSaved }
     $check = @($info.Check)
@@ -746,8 +815,9 @@ if (-not (Test-PccLocalArg $claudeProjects '-ClaudeProjectsDir')) { $claudeProje
 # 先把所有對話紀錄依 session id 建索引，不必每個 session 都到每個專案資料夾找一次
 $jsonlIndex = @{}
 if ($claudeProjects -and (Test-Path -LiteralPath $claudeProjects)) {
-    foreach ($p in @(Get-ChildItem -LiteralPath $claudeProjects -Directory -Force -ErrorAction SilentlyContinue)) {
-        foreach ($j in @(Get-ChildItem -LiteralPath $p.FullName -Filter '*.jsonl' -File -Force -ErrorAction SilentlyContinue)) { if (-not $jsonlIndex.ContainsKey($j.BaseName)) { $jsonlIndex[$j.BaseName] = $j } }
+    # junction／符號連結（資料夾或 .jsonl 檔）一律略過：列舉或開啟它會讀到連結指向的位置，可能在本機固定磁碟以外
+    foreach ($p in @(Get-ChildItem -LiteralPath $claudeProjects -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) {
+        foreach ($j in @(Get-ChildItem -LiteralPath $p.FullName -Filter '*.jsonl' -File -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-PccReparsePoint $_) })) { if (-not $jsonlIndex.ContainsKey($j.BaseName)) { $jsonlIndex[$j.BaseName] = $j } }
     }
 }
 function Read-PccSessionMeta([string]$Jsonl) {
@@ -952,7 +1022,7 @@ $result = [ordered]@{
     gitProjectsScriptFound = $hasGitProjects; appDataScriptFound = $hasAppData
     # git 專案裡的建置產物（含小於 MinItemMB、沒有逐項列出的）：build-report.ps1 用來和 git-projects.json 依路徑去重
     gitRepoArtifacts = [ordered]@{ count = $gitRepoArts.Count; bytes = (Get-PccSum $gitRepoArts); items = @($gitRepoArts | Sort-Object Bytes -Descending) }
-    # 不在本機固定磁碟上而沒有掃的位置（例如 UNC、網路磁碟機）
+    # 沒有掃的位置：Code = not-local（不在本機固定磁碟上，例如 UNC、網路磁碟機）或 missing（-Roots 指到不存在的資料夾）
     skippedPaths = $skippedPaths.ToArray()
     processesWithReadableCwd = $cwdReadable
     notes = @(
@@ -982,7 +1052,10 @@ Add-PccLine ('  ' + ((@($catNames.Keys | ForEach-Object { (Msg "$($catNames[$_])
 Add-PccLine ('  ' + (Msg "風險 A $(Format-PccSize $byRisk.A)$sep B $(Format-PccSize $byRisk.B)；看起來正在使用 $($inUseRows.Count) 項 $(Format-PccSize $result.totals.inUseBytes)（不能動，要先問使用者）" "Risk A $(Format-PccSize $byRisk.A)$sep B $(Format-PccSize $byRisk.B); looks in use: $($inUseRows.Count) items, $(Format-PccSize $result.totals.inUseBytes) (do not touch; ask the user first)")) -Force
 foreach ($s in $result.walk) { Add-PccLine ('  ' + (Msg "$($s.root)：$($s.seconds) 秒，$($s.dirs) 個資料夾，讀不到 $($s.unreadableDirs) 個，超過深度未進入 $($s.depthLimitedDirs) 個" "$($s.root): $($s.seconds) s, $($s.dirs) folders, $($s.unreadableDirs) unreadable, $($s.depthLimitedDirs) beyond depth")) -Force }
 if ($result.gitRepoArtifacts.count) { Add-PccLine ('  ' + (Msg "其中 git 專案裡的建置產物 $($result.gitRepoArtifacts.count) 項、$(Format-PccSize $result.gitRepoArtifacts.bytes)；和 scan-git-projects.ps1 重複的會在報告中合併" "of which $($result.gitRepoArtifacts.count) build artifacts, $(Format-PccSize $result.gitRepoArtifacts.bytes), are inside git repositories; ones also found by scan-git-projects.ps1 are merged in the report")) -Force }
-foreach ($sk in $result.skippedPaths) { Add-PccLine ('  ' + (Msg "略過 $($sk.Param) $($sk.Path)：不在本機固定磁碟上（$($sk.Reason)）" "skipped $($sk.Param) $($sk.Path): not on a local fixed drive ($($sk.Reason))")) -Force }
+foreach ($sk in $result.skippedPaths) {
+    if ($sk.Code -eq 'missing') { Add-PccLine ('  ' + (Msg "略過 $($sk.Param) $($sk.Path)：$($sk.Reason)，沒有掃描" "skipped $($sk.Param) $($sk.Path): $($sk.Reason), not scanned")) -Force }
+    else { Add-PccLine ('  ' + (Msg "略過 $($sk.Param) $($sk.Path)：不在本機固定磁碟上（$($sk.Reason)）" "skipped $($sk.Param) $($sk.Path): not on a local fixed drive ($($sk.Reason))")) -Force }
+}
 $inUseMark = Msg '［使用中］' '[IN USE]'
 foreach ($k in $catNames.Keys) {
     $rows = @($result.items | Where-Object Category -eq $k)

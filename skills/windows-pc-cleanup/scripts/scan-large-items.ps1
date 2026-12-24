@@ -83,26 +83,42 @@ $result = [ordered]@{
         (Msg '一般權限讀不到的資料夾（UnreadableDirs）不計入大小，數字是下限；以系統管理員執行才會完整。' 'Folders unreadable with normal rights (UnreadableDirs) are not counted, so sizes are lower bounds; run as administrator for complete numbers.'),
         (Msg 'Windows 資料夾（特別是 WinSxS）有大量硬連結，同一份資料會被算多次，大小會高估；實際用量見 scan-system-items 的元件存放區。' 'The Windows folder (especially WinSxS) has many hard links, so the same data is counted more than once and the size is overstated; see the component store in scan-system-items for the real figure.'),
         (Msg '只存在雲端（OneDrive 等「僅線上」）的檔案不占本機空間，不計入大小（CloudOnlyBytes）。' 'Cloud-only files (OneDrive "online-only" and similar) take no local space and are not counted (CloudOnlyBytes).'),
-        (Msg '資源回收筒與 System Volume Information 不走訪：前者見 scan-cleanup-targets，後者（系統還原點）見 scan-system-items。' 'The Recycle Bin and System Volume Information are not walked: see scan-cleanup-targets for the former and scan-system-items (restore points) for the latter.')
+        (Msg '資源回收筒與 System Volume Information 不走訪：前者見 scan-cleanup-targets，後者（系統還原點）見 scan-system-items。' 'The Recycle Bin and System Volume Information are not walked: see scan-cleanup-targets for the former and scan-system-items (restore points) for the latter.'),
+        (Msg 'Data Deduplication（重複資料刪除）磁碟區上的大小是邏輯大小，會高估實際佔用；以磁碟的已用空間為準。' 'Sizes on Data Deduplication volumes are logical sizes and overstate actual usage; go by the drive''s used space.')
     )
 }
 Save-PccJson $result (Join-Path $SessionDir 'large-items.json')
 
-# 總計放在最前面：桌面版只把文字輸出的前段交給模型，清單太長時後面會被截掉
+# 文字輸出：總計放在最前面，整體控制在約 5800 字內（桌面版只把前 6000 字交給模型）。
+# 超過時不是從最後面截掉，而是每一段（大型檔案、根目錄資料夾、各上層的子資料夾）都保留最大的幾項：從項目最多的那一段開始，一次拿掉它最小的一項。
+$head = New-Object System.Collections.Generic.List[string]
 foreach ($t in $result.rootTotals) {
-    Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"
+    $head.Add((Msg "$($t.Root)：$(Format-PccSize $t.Bytes)、$($t.Files) 個檔案，耗時 $($t.Seconds) 秒；讀不到的資料夾 $($t.UnreadableDirs) 個，略過連結 $($t.SkippedLinks) 個" "$($t.Root): $(Format-PccSize $t.Bytes), $($t.Files) files in $($t.Seconds) s; $($t.UnreadableDirs) unreadable folders, $($t.SkippedLinks) links skipped"))
 }
-foreach ($sk in $skippedRoots) { Msg "略過（不在本機固定磁碟上，或路徑上的連結指到別處）：$($sk.Path)（$($sk.Reason)）" "Skipped (not on a local fixed drive, or a link on the path leads elsewhere): $($sk.Path) ($($sk.Reason))" }
-Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"
+foreach ($sk in $skippedRoots) { $head.Add((Msg "略過（不在本機固定磁碟上，或路徑上的連結指到別處）：$($sk.Path)（$($sk.Reason)）" "Skipped (not on a local fixed drive, or a link on the path leads elsewhere): $($sk.Path) ($($sk.Reason))")) }
+$head.Add((Msg "總耗時 $($result.durationSeconds) 秒" "Total time: $($result.durationSeconds) s"))
 $sysMark = Msg '（系統檔，不能直接刪）' ' (system file, do not delete directly)'
-Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):"
-$result.largeFiles | ForEach-Object { "  {0,10}  {1}  {2}{3}" -f (Format-PccSize $_.Bytes), $_.LastWrite, $_.Path, $(if ($_.SystemFile) { $sysMark } else { '' }) }
 $looseLabel = Msg '（直接放在這裡的檔案）' '(files directly in this folder)'
+$folderLine = { param($f) "  {0,10}  {1}{2}" -f (Format-PccSize $f.Bytes), $f.Path, $(if ($f.LooseFiles) { " $looseLabel" } else { '' }) }
+# 每一段：標題 + 依大小排好的各行
+$sections = New-Object System.Collections.Generic.List[object]
+$sections.Add([pscustomobject]@{ Title = (Msg "大於 $MinSizeMB MB 的檔案（前 $Top 個）:" "Files larger than $MinSizeMB MB (top $Top):")
+    Rows = [System.Collections.Generic.List[string]]@($result.largeFiles | ForEach-Object { "  {0,10}  {1}  {2}{3}" -f (Format-PccSize $_.Bytes), $_.LastWrite, $_.Path, $(if ($_.SystemFile) { $sysMark } else { '' }) }) })
 if ($result.rootFolders) {
-    Msg '根目錄資料夾大小:' 'Top-level folder sizes:'
-    $result.rootFolders | Select-Object -First 30 | ForEach-Object { "  {0,10}  {1}{2}" -f (Format-PccSize $_.Bytes), $_.Path, $(if ($_.LooseFiles) { " $looseLabel" } else { '' }) }
+    $sections.Add([pscustomobject]@{ Title = (Msg '根目錄資料夾大小:' 'Top-level folder sizes:'); Rows = [System.Collections.Generic.List[string]]@($result.rootFolders | Select-Object -First 30 | ForEach-Object { & $folderLine $_ }) })
 }
 foreach ($g in ($result.folderBreakdown | Group-Object Parent)) {
-    Msg "$($g.Name) 底下最大的資料夾:" "Largest folders under $($g.Name):"
-    $g.Group | Select-Object -First 10 | ForEach-Object { "  {0,10}  {1}{2}" -f (Format-PccSize $_.Bytes), $_.Path, $(if ($_.LooseFiles) { " $looseLabel" } else { '' }) }
+    $sections.Add([pscustomobject]@{ Title = (Msg "$($g.Name) 底下最大的資料夾:" "Largest folders under $($g.Name):"); Rows = [System.Collections.Generic.List[string]]@($g.Group | Select-Object -First 10 | ForEach-Object { & $folderLine $_ }) })
 }
+# 每行連換行符號（CRLF）一起算；「另有 N 行未顯示」那一行先保留空間
+$budget = 5800 - 90; $omitted = 0
+$used = 0; foreach ($l in $head) { $used += $l.Length + 2 }; foreach ($s in $sections) { $used += $s.Title.Length + 2; foreach ($l in $s.Rows) { $used += $l.Length + 2 } }
+while ($used -gt $budget) {
+    $longest = $null; foreach ($s in $sections) { if ($s.Rows.Count -gt 3 -and (-not $longest -or $s.Rows.Count -gt $longest.Rows.Count)) { $longest = $s } }
+    if (-not $longest) { break }
+    $last = $longest.Rows.Count - 1
+    $used -= $longest.Rows[$last].Length + 2; $longest.Rows.RemoveAt($last); $omitted++
+}
+$head
+foreach ($s in $sections) { $s.Title; $s.Rows }
+if ($omitted) { Msg "…另有 $omitted 行未顯示（每一段只留最大的幾項），完整清單見 large-items.json" "...$omitted more lines not shown (each section keeps its largest items); see large-items.json for the full list" }

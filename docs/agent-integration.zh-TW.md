@@ -142,11 +142,17 @@ tool_timeout_sec = 900
 給用戶端開發者的協定細節：
 
 - 支援協定版本 2025-11-25、2025-06-18、2025-03-26、2024-11-05（initialize 交握）。要求不支援的版本時回應最新版本。`initialize` 之前除了 `ping` 以外的要求都會以 `-32600` 拒絕。新式用戶端送 `server/discover` 探測時，不論是否已 `initialize` 都會收到 `-32601`（method not found），依規格它會改用 `initialize`。request 的 `id` 必須是字串或數字，`null` 會以 `-32600` 拒絕。
-- 工具清單和桌面版共用，新增的工具會自動出現。會改動電腦的工具（有 `apply` 參數）標成 `readOnlyHint: false, destructiveHint: true`；其他工具標成 `readOnlyHint: true`（只讀取，或只寫入本程式自己的工作階段資料夾）。
+- 工具清單和桌面版共用，新增的工具會自動出現。會改動電腦的工具（有 `apply` 參數）標成 `readOnlyHint: false, destructiveHint: true`；其他工具標成 `readOnlyHint: true`（只讀取，或只寫入本程式自己的工作階段資料夾）。`log_action` 是例外：它沒有 `apply`，不刪除也不搬移任何檔案，但會把呼叫端給的文字寫進使用者之後看的報告，所以標成 `readOnlyHint: false, destructiveHint: false`，用戶端不會把它當成可以不經詢問就呼叫的唯讀工具。
 - 目前的工具（說明與參數 schema 用 `tools/list` 或 `pc-cleanup-cli.exe list-tools` 查看）：
-  - 唯讀掃描：`scan_overview`、`scan_cleanup_targets`、`scan_large_items`、`scan_system_items`、`scan_installed_apps`、`scan_dev_artifacts`、`scan_git_projects`、`scan_app_data`、`scan_startup`、`health_check`、`scan_memory`、`measure_free`。`scan_git_projects`（git 專案、大小與可重建的專案產物；參數 `roots`、`maxDepth`、`recentDays`）不執行 git、不讀 `.git` 裡的內容，所以**不判斷專案是否已推送，要請使用者自行確認**。`scan_app_data`（用通則找 `AppData` 與使用者資料夾裡的快取、舊版本與大型資料夾；參數 `top`、`unusedDays`）對已知程式在 `Hint` 附上官方清理方式。`scan_dev_artifacts`、`scan_git_projects`、`scan_app_data` 列出的項目都不能用 `clear_folder`／`clean_old_files` 清理。路徑參數在開啟任何檔案或執行任何動作之前，會先只用字串檢查：所有路徑參數都必須是本機磁碟上的完整路徑，例如 `C:\Users\me\Code`。UNC（`\\主機\分享`、`//主機/分享`）、`\\?\`／`\\.\` 形式、相對路徑，以及含 `? * " < > |` 字元的路徑，都會讓呼叫失敗。`roots`、`root`（`organize_plan`）、`plan`、`quarantineDir`（`organize_apply`）、`log`（`organize_undo`）也不能含 `~`（8.3 短檔名）；`plan`、`quarantineDir`、`log` 中屬於工作階段資料夾本身路徑的 `~` 不算，因為這個資料夾由程式決定（使用者名稱含 `~` 時它也會含 `~`）。`clear_folder`／`clean_old_files` 的 `path` 可以含 `~`，因為它只有在字串和 `scan_cleanup_targets` 列出的項目相符時才會被開啟。`plan` 必須是目前工作階段資料夾的直接子項目，`log` 必須在工作階段資料夾內，這兩項同樣在開啟檔案前用字串確認。`<user>`、`<computer>` 代稱會先換回真實名稱；使用者名稱有兩個可能時，程式只對本機磁碟區上、路徑中沒有連結的路徑檢查哪一個存在，這一步同樣不會經網路開啟任何路徑。腳本之後還會再檢查磁碟是本機固定磁碟（網路磁碟機代號在 `scan_large_items`、`scan_dev_artifacts`、`scan_git_projects` 會略過並列出，在 `organize_plan` 會拒絕），以及路徑上的 junction 沒有指到別處。
+  - 唯讀掃描：`scan_overview`、`scan_cleanup_targets`、`scan_large_items`、`scan_system_items`、`scan_installed_apps`、`scan_dev_artifacts`、`scan_git_projects`、`scan_app_data`、`scan_startup`、`health_check`、`scan_memory`、`measure_free`。`scan_git_projects`（git 專案、大小與可重建的專案產物；參數 `roots`、`maxDepth`、`recentDays`）不執行 git、不讀 `.git` 裡的內容，所以**不判斷專案是否已推送，要請使用者自行確認**。`scan_app_data`（用通則找 `AppData` 與使用者資料夾裡的快取、舊版本與大型資料夾；參數 `top`、`unusedDays`）對已知程式在 `Hint` 附上官方清理方式。`scan_dev_artifacts`、`scan_git_projects`、`scan_app_data` 列出的項目都不能用 `clear_folder`／`clean_old_files` 清理。路徑參數在開啟任何檔案或執行任何動作之前，會先只用字串檢查：所有路徑參數都必須是本機磁碟上的完整路徑，例如 `C:\Users\me\Code`。UNC（`\\主機\分享`、`//主機/分享`）、`\\?\`／`\\.\` 形式、相對路徑，以及含 `? * " < > |` 字元或在磁碟代號以外還有 `:` 的路徑（NTFS 替代資料流，例如 `C:\x:ads`、`C:\x::$DATA`），都會讓呼叫失敗。`roots`、`root`（`organize_plan`）、`plan`、`quarantineDir`（`organize_apply`）、`log`（`organize_undo`）也不能含 `~`（8.3 短檔名）；`plan`、`quarantineDir`、`log` 中屬於工作階段資料夾本身路徑的 `~` 不算，因為這個資料夾由程式決定（使用者名稱含 `~` 時它也會含 `~`）。`clear_folder`／`clean_old_files` 的 `path` 可以含 `~`，因為它只有在字串和 `scan_cleanup_targets` 列出的項目相符時才會被開啟。`plan` 必須是目前工作階段資料夾的直接子項目，`log` 必須在工作階段資料夾內，這兩項同樣在開啟檔案前用字串確認。`<user>`、`<computer>` 代稱會先換回真實名稱；使用者名稱有兩個可能時，程式只對本機磁碟區上、路徑中沒有連結的路徑檢查哪一個存在，這一步同樣不會經網路開啟任何路徑。腳本之後還會再檢查磁碟是本機固定磁碟（網路磁碟機代號在 `scan_large_items`、`scan_dev_artifacts`、`scan_git_projects` 會略過並列出，在 `organize_plan` 會拒絕），以及路徑上的 junction 沒有指到別處。
   - 工作階段與報告（只寫入工作階段資料夾）：`start_session`、`organize_plan`、`build_report`、`log_action`。
   - 會改動電腦（有 `apply`，會跳確認視窗）：`clear_folder`、`clean_old_files`、`organize_apply`、`organize_undo`。
+  - 路徑參數的其他限制（方向都是寧可拒絕；被拒絕時不會開啟那個路徑）：
+    - `clear_folder`／`clean_old_files` 的 `path` 要用 `scan_cleanup_targets` 結果中該項目 `RealPath`（或 `Path`）的**原字串**。比對時只有大小寫與結尾的 `\` 可以不同；把 `\` 換成 `/`、改寫成 8.3 短檔名或長檔名、加上 `\\?\` 前綴，都會被當成「不在清單裡」，即使指的是同一個資料夾。
+    - `clear_folder`、`clean_old_files`、`organize_apply` 只能處理目前工作階段裡已有的清單或計畫。還沒有工作階段時（MCP：這次連線還沒執行過需要工作階段的工具；CLI：沒有帶 `--session`）會直接回錯誤，不會建立新的工作階段；請先在同一個工作階段執行 `scan_cleanup_targets` 或 `organize_plan`。
+    - `quarantineDir` 中可以含 `~` 的只有「工作階段資料夾本身的路徑」這一段。整理資料夾自己的路徑含 `~` 時（例如使用者資料夾名稱含 `~`），放在整理資料夾底下的 `quarantineDir`（如 `<root>\_quarantine`）會被拒絕；請改用工作階段資料夾底下的資料夾，或省略 `quarantineDir`（要移除的項目改送資源回收筒）。
+    - 整理計畫的來源與目的地、整理紀錄中要搬回的項目、`quarantineDir`，在磁碟代號以外都不能有 `:`。計畫的搬移目的地如果經過指向整理資料夾以外的 junction 或符號連結資料夾（例如你自己把 `<root>\圖片` 做成指到另一顆磁碟的 junction），整份計畫會被拒絕，錯誤訊息會說明是連結造成的。
+    - `<user>` 代稱有兩個可能的名稱（登入名稱與使用者資料夾名稱不同）時，程式只在下列條件都成立時檢查哪一個路徑存在：磁碟代號對應到一般的本機磁碟區，而且路徑上每一段都不是連結或 reparse point。網路磁碟機、`subst` 建立的磁碟代號、RAM disk、VeraCrypt 等非一般磁碟區的磁碟代號，以及經過 junction、符號連結或其他 reparse point（例如 OneDrive「檔案隨選」中顯示為 reparse point 的項目）的路徑都不檢查，直接用登入名稱。這種情況下如果使用者資料夾名稱和登入名稱不同，請改傳真實的完整路徑，或用 `%USERPROFILE%`。
 - 工具在背景執行；執行期間仍會回應 `ping` 與處理 `notifications/cancelled`。被取消的呼叫不會收到回應，但已經開始的 PowerShell 步驟會執行完畢。
 - 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps`、`scan_dev_artifacts`、`scan_app_data` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
 - 結果中的 `[data]` 超過 20,000 字元會截斷並加上 `[data truncated ...]` 說明；完整結果留在工作階段資料夾。
@@ -176,7 +182,15 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 - 結束代碼：`0` 成功、`1` 工具執行失敗、`2` 參數錯誤、`3` 使用者在確認視窗按了取消。
 - 會改動電腦的工具一樣會跳確認視窗，沒有任何旗標可以略過；`pc-cleanup-cli.exe` 會等到有人回應才結束。
 
-**工作階段。** 每次執行都是獨立的程序。需要工作階段的工具（除了 `start_session`、`measure_free`、`organize_undo` 以外都需要）**每次執行都會在 `%USERPROFILE%\PCCleanup` 底下建立新的工作階段資料夾**，除非加上 `--session <sessionDir>`（前一次結果中的 `sessionDir`）或 `--session latest`。`clear_folder`／`clean_old_files` 只接受**同一個工作階段**中 `scan_cleanup_targets` 列出的資料夾，所以兩次呼叫要帶同一個 `--session`。`--session latest` 會選最新的工作階段資料夾，可能是桌面版留下的；建議用明確路徑。明確指定的 `--session` 必須是工作階段資料夾內的完整路徑，`--json-file` 必須是本機磁碟區上已存在的檔案（相對路徑以目前資料夾為準），不能是 UNC、`\\?\`／`\\.\` 路徑、網路磁碟機，或經過 junction、符號連結的路徑；兩者都在開啟檔案前先檢查。
+**工作階段。** 每次執行都是獨立的程序。需要工作階段的工具（除了 `start_session`、`measure_free`、`organize_undo` 以外都需要）**每次執行都會在 `%USERPROFILE%\PCCleanup` 底下建立新的工作階段資料夾**，除非加上 `--session <sessionDir>`（前一次結果中的 `sessionDir`）或 `--session latest`。`clear_folder`／`clean_old_files` 只接受**同一個工作階段**中 `scan_cleanup_targets` 列出的資料夾，所以兩次呼叫要帶同一個 `--session`。`--session latest` 只依資料夾名稱選最新的一個工作階段資料夾（要有 `baseline.json`），可能是桌面版留下的；選到的那一個如果不能用（例如它是指到工作階段資料夾外面的連結），會回錯誤，**不會**退回較舊的工作階段。建議用明確路徑。明確指定的 `--session` 必須是工作階段資料夾內的完整路徑，`--json-file` 必須是本機磁碟區上已存在的檔案（相對路徑以目前資料夾為準），不能是 UNC、`\\?\`／`\\.\` 路徑、網路磁碟機，或經過 junction、符號連結的路徑；兩者都在開啟檔案前先檢查。
+
+`--json-file` 被拒絕的常見原因（訊息是 `--json-file must be an existing file on a local drive ...`）：
+
+- 路徑上任何一段（含檔案本身）是連結或 reparse point 就不讀：junction、符號連結，以及其他帶 reparse 屬性的項目，例如 OneDrive「檔案隨選」中顯示為 reparse point 的 placeholder。放在 OneDrive，或已經移到 OneDrive 的「文件」「桌面」底下的檔案因此可能被拒絕。
+- 磁碟代號必須對應到一般的本機磁碟區。網路磁碟機、`subst` 建立的磁碟代號、RAM disk、VeraCrypt 等掛載出來的磁碟代號都不接受（BitLocker、Dev Drive、VHD、儲存空間、USB 磁碟是一般磁碟區，可以用）。
+- 不接受 `\x`（目前磁碟的根目錄）與 `C:x`（磁碟代號後接相對路徑）這兩種寫法。
+
+遇到這些情況請改用 `--json '<JSON>'`、從 stdin 傳入（`--json -`）或 `--arg`，或把檔案放到本機磁碟的一般資料夾。這些限制不會放寬：檢查在開啟檔案之前進行，目的是不讓呼叫端給的路徑經 SMB 連到其他電腦。
 
 **從 Windows PowerShell 5.1 呼叫時。** 以下是 PowerShell 本身的行為，不是這個工具的問題：
 

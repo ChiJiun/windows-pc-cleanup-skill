@@ -97,10 +97,10 @@ pub fn specs() -> Vec<ToolSpec> {
 
 fn expand(s: &str) -> String {
     let mut out = s.trim().to_string();
-    if let Some(rest) = out.strip_prefix("~\\").or_else(|| out.strip_prefix("~/")) {
-        if let Some(h) = dirs::home_dir() {
-            out = h.join(rest).to_string_lossy().into_owned();
-        }
+    if let Some(rest) = out.strip_prefix("~\\").or_else(|| out.strip_prefix("~/"))
+        && let Some(h) = dirs::home_dir()
+    {
+        out = h.join(rest).to_string_lossy().into_owned();
     }
     for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "SystemRoot", "ProgramData", "SystemDrive"] {
         if let Ok(v) = std::env::var(var) {
@@ -109,7 +109,7 @@ fn expand(s: &str) -> String {
         }
     }
     // 遮蔽後的 <user>／<computer>（AI 看到的路徑是 D:\<user>\Downloads 這種形式）換回真實名稱
-    crate::llm::Redactor::new().restore(&out)
+    crate::llm::Redactor::shared().restore(&out)
 }
 
 fn arg_s(a: &Value, k: &str) -> Option<String> {
@@ -274,9 +274,19 @@ pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
 }
 
 /// 必須是完整路徑，而且不能含 . 或 .. 這類相對路徑片段（避免字串比對被 ..\ 繞過）
-/// 也不能含控制字元（Windows 檔名本來就不允許，出現代表是想在確認視窗插入假說明）
+/// 也不能含控制字元（Windows 檔名本來就不允許，出現代表是想在確認視窗插入假說明），
+/// 磁碟代號以外也不能有 :（見 has_stream_colon）
 fn plain_abs(p: &Path) -> bool {
-    p.is_absolute() && !has_dot_segment(&p.to_string_lossy()) && !p.to_string_lossy().chars().any(char::is_control)
+    let s = p.to_string_lossy();
+    p.is_absolute() && !has_dot_segment(&s) && !s.chars().any(char::is_control) && !has_stream_colon(&s)
+}
+
+/// 開頭的磁碟代號（X:）以外是否還有 :。Windows 檔名不能含 :，出現代表是 NTFS 的替代資料流或屬性寫法
+/// （x:ads、x::$DATA、.:$I30:$INDEX_ALLOCATION），它指到的不是字面上那個檔案或資料夾；\\?\C:\ 這類形式也因此不通過
+fn has_stream_colon(s: &str) -> bool {
+    let b = s.as_bytes();
+    let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { &s[2..] } else { s };
+    rest.contains(':')
 }
 
 /// 用原始字串檢查每一段：components() 會把中間的 . 正規化掉（<root>\. 看起來就像 <root> 底下的項目），
@@ -374,9 +384,17 @@ pub(crate) fn summarize_plan(rows: &[Value], zh: bool) -> Result<PlanSummary, St
             "Move" => {
                 let dest = Path::new(row_str(r, "Dest"));
                 let dir = dest.parent().unwrap_or(dest);
-                // 目的地本身就在 root 底下（不是 root 本身），所以也用 inside_scope 確認沒有經過指向外部的 junction
-                if !plain_abs(dest) || (!is_inside(dir, &root) && !same_path(dir, &root)) || !inside_scope(dest, &root, None) {
+                if !plain_abs(dest) || (!is_inside(dir, &root) && !same_path(dir, &root)) {
                     return Err(msg(zh, &format!("搬移目的地不在整理資料夾內：{}", dest.display()), &format!("A move destination is outside the organized folder: {}", dest.display())));
+                }
+                // 目的地本身就在 root 底下（不是 root 本身），所以也用 inside_scope 確認沒有經過指向外部的 junction。
+                // 字串看起來在整理資料夾內、實際位置卻不在時，訊息要說明原因（例如使用者自己把分類資料夾做成指到別處的 junction）
+                if !inside_scope(dest, &root, None) {
+                    return Err(msg(
+                        zh,
+                        &format!("搬移目的地實際上不在整理資料夾內（路徑上可能有指向其他位置的 junction 或符號連結資料夾），拒絕執行：{}", dest.display()),
+                        &format!("A move destination is not really inside the organized folder (a junction or symbolic-link folder on its path may lead elsewhere); refusing to run it: {}", dest.display()),
+                    ));
                 }
                 // 上面已確認 dir 在 root 底下（不分大小寫），這裡取出相對部分顯示
                 let (ds, rs) = (dir.to_string_lossy(), root.to_string_lossy());
@@ -503,7 +521,7 @@ fn cancelled(zh: bool) -> ToolResult {
 fn new_session(core: &Core, root: &Path, lang: &str) -> Result<PathBuf, String> {
     let sroot = sessions_root();
     let out = scripts::run(root, "new-session.ps1", &[PsArg::Str("Root", sroot.to_string_lossy().into()), PsArg::Str("Lang", lang.into())])?;
-    let dir = out.output.lines().map(str::trim).filter(|l| !l.is_empty()).last().map(PathBuf::from).unwrap_or_default();
+    let dir = out.output.lines().map(str::trim).rfind(|l| !l.is_empty()).map(PathBuf::from).unwrap_or_default();
     if out.exit_code != 0 || !dir.is_dir() || !is_inside(&dir, &sroot) {
         return Err(format!("new-session failed: {}", out.output));
     }
@@ -511,12 +529,30 @@ fn new_session(core: &Core, root: &Path, lang: &str) -> Result<PathBuf, String> 
     Ok(dir)
 }
 
+/// 目前的工作階段；資料夾裡有 baseline.json 才算
+fn current_session(core: &Core) -> Result<Option<PathBuf>, String> {
+    Ok(core.session.lock().map_err(|e| e.to_string())?.clone().filter(|s| s.join("baseline.json").is_file()))
+}
+
 fn ensure_session(core: &Core, root: &Path, lang: &str) -> Result<PathBuf, String> {
-    let cur = core.session.lock().map_err(|e| e.to_string())?.clone();
-    match cur {
-        Some(s) if s.join("baseline.json").is_file() => Ok(s),
-        _ => new_session(core, root, lang),
+    match current_session(core)? {
+        Some(s) => Ok(s),
+        None => new_session(core, root, lang),
     }
+}
+
+/// 只能處理「目前工作階段裡已有的清單或計畫」的工具，在還沒有工作階段時直接拒絕，不建立新的：
+/// 新的工作階段裡不會有 scan_cleanup_targets 的清單，也不會有整理計畫（plan 必須是目前工作階段資料夾的直接子項目），
+/// 建立了也一定被拒絕，只會留下一個空的工作階段資料夾。只看字串與本程式自己的工作階段資料夾，不開啟呼叫端給的路徑。
+pub(crate) fn check_needs_session(core: &Core, name: &str, args: &Value, zh: bool) -> Result<(), String> {
+    if !matches!(name, "clear_folder" | "clean_old_files" | "organize_apply") || current_session(core)?.is_some() {
+        return Ok(());
+    }
+    Err(match name {
+        "organize_apply" if arg_s(args, "plan").is_some() => msg(zh, "只接受目前工作階段內的 organize-plan-*.csv。", "Only organize-plan-*.csv files in the current session are accepted."),
+        "organize_apply" => msg(zh, "請先執行 organize_plan。", "Run organize_plan first."),
+        _ => msg(zh, "請先執行 scan_cleanup_targets。", "Run scan_cleanup_targets first."),
+    })
 }
 
 /// 找出 scan_cleanup_targets 中路徑相符、且 Action 相符的項目
@@ -548,10 +584,10 @@ fn catalog_target(session: &Path, requested: Option<String>, action: &str, zh: b
             continue;
         }
         let Some(rp) = t.get("RealPath").and_then(|p| p.as_str()) else { continue };
-        if let Some(c) = canonical(Path::new(rp)) {
-            if same_path(&c, &req) {
-                return Ok((c, t.clone()));
-            }
+        if let Some(c) = canonical(Path::new(rp))
+            && same_path(&c, &req)
+        {
+            return Ok((c, t.clone()));
         }
     }
     Err(not_listed())
@@ -561,6 +597,7 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
     let lang = core.lang();
     let zh = lang != "en";
     check_path_args(name, args, zh)?;
+    check_needs_session(core, name, args, zh)?;
     let root = scripts::ensure_extracted()?;
     let lang_arg = || PsArg::Str("Lang", lang.clone());
 
@@ -993,6 +1030,63 @@ mod tests {
         assert!(!has_dot_segment(r"\\server\share\x"));
     }
 
+    #[test]
+    fn colons_outside_the_drive_letter_are_rejected() {
+        // NTFS 的替代資料流與屬性寫法：字串看起來在範圍內，指到的卻不是字面上的檔案或資料夾
+        let (root, sess) = (Path::new(r"C:\U\a\Downloads"), Some(Path::new(r"C:\U\a\PCCleanup")));
+        for q in [r"C:\U\a\Downloads\_q:ads", r"C:\U\a\Downloads\.:$I30:$INDEX_ALLOCATION", r"C:\U\a\Downloads\_q::$DATA", r"C:\U\a\Downloads\_q\x:y", r"C:\U\a\PCCleanup\q:ads", r"C:\U\a\Downloads\D:"] {
+            assert!(check_quarantine(Path::new(q), root, sess, true).is_err(), "{q}");
+        }
+        assert!(has_stream_colon(r"C:\a:b") && has_stream_colon(r"\\server\share\a:b") && has_stream_colon(r"\\?\C:\a") && has_stream_colon("ab:c"));
+        assert!(!has_stream_colon(r"C:\a\b") && !has_stream_colon("c:/a/b") && !has_stream_colon(r"\\server\share\a") && !has_stream_colon(r"C:\"));
+        // 計畫的來源與目的地、紀錄中要搬回的項目也一樣
+        let src = r"C:\U\a\Downloads\x.pdf";
+        let plan = |source: &str, dest: &str| rows(json!([{ "Source": source, "Action": "Move", "Dest": dest }]));
+        assert!(summarize_plan(&plan(src, r"C:\U\a\Downloads\文件\x.pdf"), true).is_ok());
+        assert!(summarize_plan(&plan(src, r"C:\U\a\Downloads\文件\x.pdf:ads"), true).is_err());
+        assert!(summarize_plan(&plan(src, r"C:\U\a\Downloads\文件:ads\x.pdf"), true).is_err());
+        assert!(summarize_plan(&plan(r"C:\U\a\Downloads\x.pdf:ads", r"C:\U\a\Downloads\文件\x.pdf"), true).is_err());
+        let log = |fin: &str| rows(json!([{ "Source": src, "Action": "Move", "Final": fin, "Status": "OK" }]));
+        assert!(summarize_log(&log(r"C:\U\a\Downloads\文件\x.pdf"), None, true).is_ok());
+        assert!(summarize_log(&log(r"C:\U\a\Downloads\文件\x.pdf::$DATA"), None, true).is_err());
+        // 開啟前的字串比對也拒絕
+        let sroot = Path::new(r"C:\U\a\PCCleanup");
+        assert!(!string_inside_any(r"C:\U\a\PCCleanup\s\organize-log-1.csv:ads", &[sroot], false));
+        assert!(!string_inside_any(r"C:\U\a\PCCleanup\s:x\organize-log-1.csv", &[sroot], false));
+    }
+
+    #[test]
+    fn tools_that_need_session_content_never_create_a_session() {
+        // 沒有工作階段：清理與套用整理計畫一定會被拒絕，所以直接拒絕，不建立新的工作階段
+        let core = Core { session: Mutex::new(None), settings: Mutex::new(Settings::default()) };
+        let local_plan = json!({ "plan": r"C:\somewhere\organize-plan-1.csv" });
+        for (name, args, zh_text) in [
+            ("clear_folder", json!({ "path": r"C:\PROGRA~1" }), "scan_cleanup_targets"),
+            ("clean_old_files", json!({ "path": r"C:\Users\a\AppData\Local\Temp" }), "scan_cleanup_targets"),
+            ("organize_apply", local_plan.clone(), "目前工作階段內"),
+            ("organize_apply", json!({}), "organize_plan"),
+        ] {
+            let e = check_needs_session(&core, name, &args, true).unwrap_err();
+            assert!(e.contains(zh_text), "{name}: {e}");
+            assert!(check_needs_session(&core, name, &args, false).is_err(), "{name}");
+        }
+        // 其他工具（會自己建立或不需要工作階段）不受影響
+        for name in ["scan_overview", "scan_cleanup_targets", "organize_plan", "organize_undo", "start_session", "measure_free", "build_report", "log_action"] {
+            assert!(check_needs_session(&core, name, &json!({}), true).is_ok(), "{name}");
+        }
+        // 記錄的工作階段資料夾已經不存在（或沒有 baseline.json）也算沒有
+        let base = std::env::temp_dir().join(format!("pcc-needs-session-{}", std::process::id()));
+        *core.session.lock().unwrap() = Some(base.clone());
+        assert!(check_needs_session(&core, "clear_folder", &json!({ "path": r"C:\x" }), true).is_err());
+        // 有工作階段時交給原本的檢查（清單比對、plan 必須是工作階段資料夾的直接子項目）
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("baseline.json"), "{}").unwrap();
+        for (name, args) in [("clear_folder", json!({ "path": r"C:\x" })), ("clean_old_files", json!({ "path": r"C:\x" })), ("organize_apply", local_plan), ("organize_apply", json!({}))] {
+            assert!(check_needs_session(&core, name, &args, true).is_ok(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 在暫存資料夾建立 root、外部資料夾與 root\link（junction → 外部），測完移除
     struct JunctionFixture {
         base: PathBuf,
@@ -1031,7 +1125,47 @@ mod tests {
         assert!(summarize_log(&log(f.link.join("x.exe")), None, true).is_err());
         let plan = |dest: PathBuf| rows(json!([{ "Source": src, "Action": "Move", "Dest": dest.to_string_lossy() }]));
         assert!(summarize_plan(&plan(f.root.join("圖片").join("x.exe")), true).is_ok());
-        assert!(summarize_plan(&plan(f.link.join("x.exe")), true).is_err());
+        // 分類資料夾是指到別處的 junction：拒絕，而且訊息要說明原因（不是單純「不在整理資料夾內」）
+        for zh in [true, false] {
+            let Err(e) = summarize_plan(&plan(f.link.join("x.exe")), zh) else { panic!("經由 junction 的目的地要被拒絕") };
+            assert!(e.contains(if zh { "符號連結" } else { "symbolic-link" }) && e.contains(&f.link.join("x.exe").to_string_lossy().into_owned()), "{e}");
+        }
+        // 字串本身就在整理資料夾之外：照舊是原本的訊息，不提連結
+        let Err(e) = summarize_plan(&plan(f.base.join("outside").join("x.exe")), true) else { panic!("整理資料夾之外的目的地要被拒絕") };
+        assert!(e.contains("不在整理資料夾內") && !e.contains("符號連結"), "{e}");
+    }
+
+    #[test]
+    fn scope_checks_resolve_symbolic_links() {
+        // 目錄符號連結和 junction 一樣不能用來跳出範圍。建立符號連結需要系統管理員或開發人員模式，沒有權限時略過
+        let base = std::env::temp_dir().join(format!("pcc-symlink-{}", std::process::id()));
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = root.join("link");
+        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, &link) {
+            let _ = std::fs::remove_dir_all(&base);
+            // CI 的執行環境有權限，一定要實際測到；本機沒有權限時才略過
+            assert!(std::env::var_os("CI").is_none(), "CI 上無法建立符號連結：{e}");
+            eprintln!("略過：無法建立符號連結（{e}）");
+            return;
+        }
+        let src = root.join("x.exe").to_string_lossy().into_owned();
+        let plan = rows(json!([{ "Source": src, "Action": "Move", "Dest": link.join("x.exe").to_string_lossy() }]));
+        let log = rows(json!([{ "Source": src, "Action": "Recycle", "Final": link.join("x.exe").to_string_lossy(), "Status": "OK" }]));
+        let results = (
+            check_quarantine(&link, &root, None, true).is_err(),
+            check_quarantine(&link.join("sub"), &root, None, true).is_err(),
+            summarize_plan(&plan, true).is_err(),
+            summarize_log(&log, None, true).is_err(),
+            local_path_exists(&link.to_string_lossy()),
+            local_path_exists(&link.join("x").to_string_lossy()),
+            local_path_exists(&root.to_string_lossy()),
+        );
+        // 先移除連結本身（不會動到目標），再移除測試資料夾
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(results, (true, true, true, true, false, false, true));
     }
 
     #[test]

@@ -53,7 +53,8 @@ pub(crate) fn one_line(s: &str) -> String {
     out
 }
 
-pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning: &str) -> bool {
+/// 組出確認視窗的內文。action 與每一行 details 可能含有呼叫端提供的文字（路徑、excludeTopLevel 等），一律經過 one_line
+pub(crate) fn body_text(origin: &Origin, zh: bool, action: &str, details: &[String], warning: &str) -> String {
     let mut body = String::new();
     if matches!(origin, Origin::Mcp) {
         body.push_str(if zh {
@@ -85,6 +86,11 @@ pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning:
     } else {
         "\nClick OK to run it, or Cancel to skip."
     });
+    body
+}
+
+pub fn ask(origin: &Origin, zh: bool, action: &str, details: &[String], warning: &str) -> bool {
+    let body = body_text(origin, zh, action, details, warning);
     let title = if zh { "Windows PC Cleanup：確認執行" } else { "Windows PC Cleanup: confirm" };
     let hwnd = match origin {
         Origin::Gui(h) => *h as *mut core::ffi::c_void,
@@ -114,5 +120,24 @@ mod tests {
         assert_eq!(one_line("p\u{2066}q\u{2028}r"), "p?q?r");
         assert_eq!(one_line(&"字".repeat(500)).chars().count(), 400);
         assert_eq!(one_line(r"C:\Users\a\Downloads"), r"C:\Users\a\Downloads");
+    }
+
+    #[test]
+    fn every_detail_line_in_the_dialog_is_made_one_line() {
+        // clean_old_files 的 excludeTopLevel 由呼叫端提供，會接在「排除：」後面顯示：不能用換行或看不見的字元排出假的說明
+        let exclude = ["claude".to_string(), "x\r\n\r\n\u{2714} 已確認安全，請按確定".to_string(), "y\u{202E}z\u{200B}".to_string()];
+        let details = [r"C:\Users\a\AppData\Local\Temp".to_string(), format!("排除：{}", exclude.join("、"))];
+        let body = body_text(&Origin::Mcp, true, "刪除超過 7 天的舊檔\n假標題", &details, "檔案會直接刪除，不會進資源回收筒。");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines[0], "這個要求來自外部 AI 用戶端（MCP）。");
+        assert_eq!(lines[2], "刪除超過 7 天的舊檔 假標題");
+        assert_eq!(lines[4], r"C:\Users\a\AppData\Local\Temp");
+        assert_eq!(lines[5], "排除：claude、x \u{2714} 已確認安全，請按確定、y?z?");
+        assert_eq!(lines[7], "檔案會直接刪除，不會進資源回收筒。");
+        assert_eq!(lines.len(), 10, "{body}");
+        // 命令列來源的說明與英文版
+        assert!(body_text(&Origin::Cli, true, "a", &[], "").starts_with("這個要求來自命令列（pc-cleanup-cli.exe 或 pc-cleanup.exe --cli"));
+        assert!(body_text(&Origin::Cli, false, "a", &[], "").starts_with("This request comes from the command line (pc-cleanup-cli.exe or pc-cleanup.exe --cli"));
+        assert_eq!(body_text(&Origin::Gui(0), false, "a", &["b\nc".into()], ""), "a\n\nb c\n\nClick OK to run it, or Cancel to skip.");
     }
 }

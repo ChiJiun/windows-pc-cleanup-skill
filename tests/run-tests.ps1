@@ -656,9 +656,9 @@ try {
     Assert (@($ad.caches + $ad.oldVersions + $ad.largeData | Where-Object { $_.Risk -notin 'A', 'B' }).Count -eq 0) '通則找到的項目只有 A、B 類'
 
     Write-Host '== 查快取位置的外部指令不會在專案資料夾觸發下載 =='
-    # 只取出腳本裡的兩個查詢函式來測，不執行整支腳本
+    # 只取出腳本裡的查詢函式來測，不執行整支腳本
     $ctAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'scan-cleanup-targets.ps1'), [ref]$null, [ref]$null)
-    foreach ($fn in $ctAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like '*-PccToolQuery' }, $false)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    foreach ($fn in $ctAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -like '*-PccToolQuery*' }, $false)) { . ([scriptblock]::Create($fn.Extent.Text)) }
     $proj = Join-Path $work 'proj-with-toolchain'; New-Item -ItemType Directory -Path $proj | Out-Null
     [IO.File]::WriteAllText((Join-Path $proj 'go.mod'), "module example.com/x`n`ngo 1.99.0`n")
     [IO.File]::WriteAllText((Join-Path $proj 'package.json'), '{ "name": "x", "packageManager": "pnpm@99.0.0" }')
@@ -688,54 +688,89 @@ try {
         Start-PccToolQuery 'pcc-rel-tool' @()
     }
     Assert ($null -eq $relQuery) 'Get-Command 回傳相對路徑時不執行查詢指令'
-    # 解析到目前資料夾或被掃描專案底下的程式不執行，並記下來（輸出會註明）；不在這些位置的照常執行
+    # 只執行「從 PATH 裡的完整路徑項目找到」的程式。PATH 含「.」、相對或不完整的項目時，同名的程式會從目前資料夾解析出來：
+    # 不執行，並記下來（輸出會註明）。假程式只寫一個標記檔、印一行路徑；這裡只改這個測試行程自己的 PATH
     $toolMark = Join-Path $work 'tool-ran.txt'
-    $projBin = Join-Path $proj 'node_modules\.bin'; New-Item -ItemType Directory -Path $projBin -Force | Out-Null
-    [IO.File]::WriteAllText((Join-Path $projBin 'pcc-proj-tool.cmd'), "@echo ran>>`"$toolMark`"`r`n@echo %CD%`r`n")
-    $projJ = Join-Path $work 'proj-junction'; New-Item -ItemType Junction -Path $projJ -Target $proj | Out-Null
-    $elsewhere = Join-Path $work 'elsewhere'; New-Item -ItemType Directory -Path $elsewhere | Out-Null
+    $tqX = Join-Path $work 'tq-x'; $tqRel = Join-Path $tqX 'relbin'; $tqTools = Join-Path $tqX 'tools'
+    New-Item -ItemType Directory -Path $tqRel, $tqTools | Out-Null
+    $fakeTool = "@echo ran>>`"$toolMark`"`r`n@echo %CD%`r`n"
+    foreach ($d in $tqX, $tqRel) { [IO.File]::WriteAllText((Join-Path $d 'pcc-cwd-tool.cmd'), $fakeTool) }
+    [IO.File]::WriteAllText((Join-Path $tqTools 'pcc-sub-tool.cmd'), $fakeTool)
+    $sysPath = "$env:SystemRoot\System32;$env:SystemRoot"
     $oldPath = $env:Path; $oldCwd = [Environment]::CurrentDirectory; $oldLocal = $env:LOCALAPPDATA
+    # 子程序繼承程序的工作目錄；兩個都切到 X，模擬在 X 裡執行掃描
+    Push-Location $tqX; [Environment]::CurrentDirectory = $tqX
     try {
-        $env:Path = "$projBin;$env:Path"
         $tqCases = @(
-            @{ Cwd = $proj; Projects = @(); Reason = 'in-current-folder'; Text = '程式在目前資料夾底下時不執行' }
-            @{ Cwd = $projJ; Projects = @(); Reason = 'in-current-folder'; Text = '目前資料夾是經由 junction 進來時，仍認得程式在目前資料夾底下' }
-            @{ Cwd = $elsewhere; Projects = @($proj); Reason = 'in-project'; Text = '程式在被掃描的專案底下時不執行' }
+            @{ Entry = '.'; Must = $true; Text = 'PATH 含「.」' }
+            @{ Entry = 'relbin'; Must = $true; Text = 'PATH 含相對路徑' }
+            @{ Entry = ($tqX.Substring(0, 2) + 'relbin'); Must = $false; Text = 'PATH 含只有磁碟代號的相對路徑（C:foo）' }
+            @{ Entry = ($tqX.Substring(2) + '\relbin'); Must = $false; Text = 'PATH 含沒有磁碟代號的路徑（\foo）' }
         )
         foreach ($c in $tqCases) {
-            Push-Location $c.Cwd; [Environment]::CurrentDirectory = $c.Cwd
-            try {
-                $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]; $script:PccToolQueryProjects = @($c.Projects)
-                $tq = Start-PccToolQuery 'pcc-proj-tool' @()
-                $tqSk = $script:PccToolQuerySkipped.ToArray()
-                Assert ($null -eq $tq -and $tqSk.Count -eq 1 -and $tqSk[0].Name -eq 'pcc-proj-tool' -and $tqSk[0].Reason -eq $c.Reason -and -not (Test-Path -LiteralPath $toolMark)) "$($c.Text)（$(@($tqSk | ForEach-Object Reason) -join ', ')）"
-            } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd }
+            $env:Path = "$($c.Entry);$sysPath"
+            $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
+            $found = [bool](Get-Command 'pcc-cwd-tool' -CommandType Application -ErrorAction SilentlyContinue)
+            $tq = Start-PccToolQuery 'pcc-cwd-tool' @()
+            $tqSk = $script:PccToolQuerySkipped.ToArray()
+            $recorded = $tqSk.Count -eq 1 -and $tqSk[0].Name -eq 'pcc-cwd-tool' -and $tqSk[0].Reason -eq 'relative-path'
+            # 這個版本的 PowerShell 沒有經由該項目找到程式時（只有後兩種形式可能如此），沒有東西可記
+            $okRec = if ($found) { $recorded } else { -not $c.Must -and $tqSk.Count -eq 0 }
+            Assert ($null -eq $tq -and $okRec -and -not (Test-Path -LiteralPath $toolMark)) "$($c.Text)、目前資料夾有同名程式時不執行，並記下來（Get-Command 找到：$found；記錄：$(@($tqSk | ForEach-Object Reason) -join ', ')）"
         }
-        # 對照：同一個程式，不在目前資料夾、也不在被掃描的專案底下時照常執行
-        Push-Location $elsewhere; [Environment]::CurrentDirectory = $elsewhere
-        try {
-            $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]; $script:PccToolQueryProjects = @((Join-Path $work 'no-such-project'))
-            $tq = Start-PccToolQuery 'pcc-proj-tool' @(); $tqPath = Get-PccToolQuery $tq
-            Assert ($tq -and $script:PccToolQuerySkipped.Count -eq 0 -and (Test-Path -LiteralPath $toolMark)) "對照：不在目前資料夾或被掃描專案底下的程式照常執行（$tqPath）"
-        } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd }
-        # 整支腳本：session 裡有 git-projects.json 時，位於該專案底下的 npm 不執行；JSON 與文字輸出都註明，npm 快取改用預設位置。
-        # PATH 只留假的 npm 與系統資料夾，LOCALAPPDATA 換成測試資料夾，所以不會執行這台電腦上真的工具
+        # 回歸：目前資料夾是 X，工具在 X 底下的子資料夾、而且該子資料夾以完整路徑列在 PATH → 照常執行
+        $tqForms = @(
+            @{ Entry = $tqTools; Text = '完整路徑' }
+            @{ Entry = "$tqTools\"; Text = '完整路徑，結尾有反斜線' }
+            @{ Entry = $tqTools.ToUpperInvariant(); Text = '完整路徑，大小寫不同' }
+        )
+        foreach ($c in $tqForms) {
+            if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
+            $env:Path = "$($c.Entry);$sysPath"
+            $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
+            $tq = Start-PccToolQuery 'pcc-sub-tool' @(); $tqPath = Get-PccToolQuery $tq
+            Assert ($tq -and $script:PccToolQuerySkipped.Count -eq 0 -and (Test-Path -LiteralPath $toolMark)) "工具在目前資料夾底下的子資料夾、該子資料夾以完整路徑列在 PATH 時照常執行（$($c.Text)；執行位置：$tqPath）"
+        }
+        # PATH 同時有「.」和目前資料夾的完整路徑：程式來自該資料夾時照常執行（完整路徑項目本來就會找到它）
         if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
-        [IO.File]::WriteAllText((Join-Path $projBin 'npm.cmd'), "@echo ran>>`"$toolMark`"`r`n@echo $work\npm-cache-from-fake`r`n")
+        $env:Path = ".;$tqX;$sysPath"
+        $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
+        $tq = Start-PccToolQuery 'pcc-cwd-tool' @(); [void](Get-PccToolQuery $tq)
+        Assert ($tq -and $script:PccToolQuerySkipped.Count -eq 0 -and (Test-Path -LiteralPath $toolMark)) 'PATH 同時有「.」和目前資料夾的完整路徑時，該資料夾裡的程式照常執行'
+        # 比對 PATH 項目的函式（只比對字串）：引號、前後空白、結尾反斜線、大小寫、. 與 .. 都視為同一個資料夾
+        $exeT = Join-Path $tqTools 'pcc-sub-tool.cmd'
+        $same = @("`"$tqTools`"", "`"$tqTools\`"", " $tqTools ", "$tqTools\", "$tqTools\\", $tqTools.ToUpperInvariant(), $tqTools.ToLowerInvariant(), "$tqTools\.", "$tqX\other\..\tools")
+        $bad = @($same | Where-Object { -not (Test-PccToolQueryOnPath $exeT "C:\pcc-nowhere;;$_;relbin") })
+        Assert ($bad.Count -eq 0) "PATH 項目帶引號、前後空白、結尾反斜線、大小寫不同、含 . 或 .. 時，仍視為同一個資料夾（不符：$($bad -join ' | ')）"
+        $notSame = @('', '.', 'tools', '.\tools', ($tqTools.Substring(0, 2) + 'tools'), $tqTools.Substring(2), $tqX, "$tqTools\deeper", "$tqTools-2")
+        $bad = @($notSame | Where-Object { Test-PccToolQueryOnPath $exeT $_ })
+        Assert ($bad.Count -eq 0) "相對或不完整的 PATH 項目、上層資料夾、其他資料夾都不算（誤判：$($bad -join ' | ')）"
+        # UNC 的 PATH 項目也是完整路徑（使用者自己放進 PATH 的）；這裡只比對字串，不存取網路
+        Assert ((Test-PccToolQueryOnPath '\\127.0.0.1\share\bin\t.exe' 'C:\x;\\127.0.0.1\SHARE\bin\') -and -not (Test-PccToolQueryOnPath '\\127.0.0.1\share\bin\t.exe' 'C:\x;\\127.0.0.1\share')) 'UNC 的 PATH 項目用同樣的方式比對（只比對字串）'
+        # 整支腳本：PATH 含「.」、目前資料夾有假的 npm → 不執行；JSON 與文字輸出都註明，npm 快取改用預設位置。
+        # PATH 只留「.」與系統資料夾，LOCALAPPDATA 換成測試資料夾，所以不會執行這台電腦上真的工具
+        if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
+        $tqFromFake = Join-Path $work 'npm-cache-from-fake'; New-Item -ItemType Directory -Path $tqFromFake | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $tqFromFake 'big.bin'), (New-Object byte[] (2MB)))
+        foreach ($d in $tqX, $tqTools) { [IO.File]::WriteAllText((Join-Path $d 'npm.cmd'), "@echo ran>>`"$toolMark`"`r`n@echo $tqFromFake`r`n") }
         $tqLocal = Join-Path $work 'tq-local'; New-Item -ItemType Directory -Path (Join-Path $tqLocal 'npm-cache') | Out-Null
         [IO.File]::WriteAllBytes((Join-Path $tqLocal 'npm-cache\big.bin'), (New-Object byte[] (2MB)))
         $tqSession = Join-Path $work 'tq-session'; New-Item -ItemType Directory -Path $tqSession | Out-Null
-        Save-PccJson ([ordered]@{ projects = @([ordered]@{ Name = 'proj-with-toolchain'; Path = $proj }) }) (Join-Path $tqSession 'git-projects.json')
-        $env:Path = "$projBin;$env:SystemRoot\System32;$env:SystemRoot"; $env:LOCALAPPDATA = $tqLocal
-        # 子程序繼承程序的工作目錄：換到專案以外的資料夾，結果才不會因為測試是從哪個資料夾執行而不同
-        Push-Location $elsewhere; [Environment]::CurrentDirectory = $elsewhere
-        try { $tqOut = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession) } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd }
+        $env:Path = ".;$sysPath"; $env:LOCALAPPDATA = $tqLocal
+        $tqOut = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession)
         $tqJson = Read-PccJson (Join-Path $tqSession 'cleanup-targets.json')
         $tqSkip = @($tqJson.toolQueriesSkipped | Where-Object { $_.Name -eq 'npm' })
         $tqNpm = @($tqJson.targets | Where-Object { $_.Id -eq 'npm-cache' })
-        Assert ($tqSkip.Count -eq 1 -and $tqSkip[0].Reason -eq 'in-project' -and -not (Test-Path -LiteralPath $toolMark)) "整支腳本：被掃描專案底下的 npm 沒有執行，記在 toolQueriesSkipped（$(@($tqJson.toolQueriesSkipped | ForEach-Object { "$($_.Name)=$($_.Reason)" }) -join ', ')）"
+        Assert ($tqSkip.Count -eq 1 -and $tqSkip[0].Reason -eq 'relative-path' -and -not (Test-Path -LiteralPath $toolMark)) "整支腳本：PATH 含「.」時，目前資料夾裡的 npm 沒有執行，記在 toolQueriesSkipped（$(@($tqJson.toolQueriesSkipped | ForEach-Object { "$($_.Name)=$($_.Reason)" }) -join ', ')）"
         Assert ($tqOut -match '沒有執行 npm' -and $tqNpm.Count -eq 1 -and $tqNpm[0].Name -match '查詢指令沒有執行' -and $tqNpm[0].Path -eq (Join-Path $tqLocal 'npm-cache')) "文字輸出註明沒有執行，npm 快取改用預設位置（$(@($tqNpm | ForEach-Object { "$($_.Name) $($_.Path)" }) -join ', ')）"
-    } finally { $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $script:PccToolQuerySkipped = $null; $script:PccToolQueryProjects = @() }
+        # 整支腳本（回歸）：同一個目前資料夾，npm 在底下的子資料夾、該子資料夾以完整路徑列在 PATH → 照常執行，npm 快取用查到的位置
+        $tqSession2 = Join-Path $work 'tq-session2'; New-Item -ItemType Directory -Path $tqSession2 | Out-Null
+        $env:Path = "$tqTools;$sysPath"
+        $tqOut2 = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession2)
+        $tqJson2 = Read-PccJson (Join-Path $tqSession2 'cleanup-targets.json')
+        $tqNpm2 = @($tqJson2.targets | Where-Object { $_.Id -eq 'npm-cache' })
+        Assert (@($tqJson2.toolQueriesSkipped).Count -eq 0 -and $tqOut2 -notmatch '沒有執行' -and (Test-Path -LiteralPath $toolMark) -and $tqNpm2.Count -eq 1 -and $tqNpm2[0].Name -match 'npm config get cache' -and $tqNpm2[0].Path -eq $tqFromFake) "整支腳本：工具在目前資料夾底下、但所在資料夾以完整路徑列在 PATH 時照常執行，npm 快取用查到的位置（$(@($tqNpm2 | ForEach-Object { "$($_.Name) $($_.Path)" }) -join ', ')）"
+    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $script:PccToolQuerySkipped = $null }
 
     Write-Host '== scan-dev-artifacts：AI 工作區、映像、開發產物 =='
     $dev = Join-Path $work 'dev'

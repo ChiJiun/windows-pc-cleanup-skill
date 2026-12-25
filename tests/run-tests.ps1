@@ -46,13 +46,21 @@ try {
     $nativeFound = 0
     foreach ($f in Get-ChildItem $scripts -Filter *.ps1) {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$null)
-        $blocks = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Right.Extent.Text.StartsWith('{') }, $true) | ForEach-Object { $_.Left.Extent.Text }) +
-            @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ParameterAst] -and $n.StaticType -eq [scriptblock] }, $true) | ForEach-Object { $_.Name.Extent.Text })
-        $native = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
-            $first = $_.CommandElements[0]; $cn = $_.GetCommandName()
-            if ($first -is [System.Management.Automation.Language.VariableExpressionAst]) { $blocks -notcontains $first.Extent.Text }
-            elseif ($cn) { $cn -match '\.(exe|cmd|bat|com)$' -or ($cn -notmatch '-' -and $cn -ne 'Msg' -and -not (Get-Command $cn -CommandType Function, Alias -ErrorAction SilentlyContinue) -and -not $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $cn }, $true)) }
-            else { $first.Extent.Text -notmatch '\.ps1"?$' }
+        # 只走訪語法樹一次（大型腳本的節點很多，每種節點各走一次會很慢）
+        $nodes = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -or $n -is [System.Management.Automation.Language.AssignmentStatementAst] -or $n -is [System.Management.Automation.Language.ParameterAst] -or $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $local = @{ Msg = $true }; $blocks = @{}
+        foreach ($n in $nodes) {
+            if ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $local[$n.Name] = $true }
+            elseif ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) { if ($n.Right.Extent.Text.StartsWith('{')) { $blocks[$n.Left.Extent.Text] = $true } }
+            elseif ($n -is [System.Management.Automation.Language.ParameterAst] -and $n.Extent.Text -match '^\[scriptblock\]') { $blocks[$n.Name.Extent.Text] = $true }
+        }
+        $native = @(foreach ($n in $nodes) {
+            if ($n -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+            $first = $n.CommandElements[0]; $cn = $n.GetCommandName()
+            $isNative = if ($first -is [System.Management.Automation.Language.VariableExpressionAst]) { -not $blocks.ContainsKey($first.Extent.Text) }
+                elseif ($cn) { $cn -match '\.(exe|cmd|bat|com)$' -or ($cn -notmatch '-' -and -not $local.ContainsKey($cn) -and -not (Test-Path -LiteralPath "Alias:\$cn")) }
+                else { $first.Extent.Text -notmatch '\.ps1"?$' }
+            if ($isNative) { $n }
         })
         if (-not $native.Count) { continue }
         $nativeFound++
@@ -829,7 +837,7 @@ try {
     foreach ($d in $tqX, $tqRel) { [IO.File]::WriteAllText((Join-Path $d 'pcc-cwd-tool.cmd'), $fakeTool) }
     [IO.File]::WriteAllText((Join-Path $tqTools 'pcc-sub-tool.cmd'), $fakeTool)
     $sysPath = "$env:SystemRoot\System32;$env:SystemRoot"
-    $oldPath = $env:Path; $oldCwd = [Environment]::CurrentDirectory; $oldLocal = $env:LOCALAPPDATA
+    $oldPath = $env:Path; $oldCwd = [Environment]::CurrentDirectory; $oldLocal = $env:LOCALAPPDATA; $oldTemp = $env:TEMP; $oldTmp = $env:TMP
     # 子程序繼承程序的工作目錄；兩個都切到 X，模擬在 X 裡執行掃描
     Push-Location $tqX; [Environment]::CurrentDirectory = $tqX
     try {
@@ -901,6 +909,8 @@ try {
         [IO.File]::WriteAllText((Join-Path $tqX 'docker.cmd'), "@echo ran>>`"$toolMark`"`r`n")
         $tqSession = Join-Path $work 'tq-session'; New-Item -ItemType Directory -Path $tqSession | Out-Null
         $env:Path = ".;$sysPath"; $env:LOCALAPPDATA = $tqLocal
+        # Temp 也換成空的測試資料夾：下面會跑整支腳本好幾次，不需要每次都走訪這台電腦真正的 Temp
+        $tqTemp = Join-Path $work 'tq-temp'; New-Item -ItemType Directory -Path $tqTemp | Out-Null; $env:TEMP = $tqTemp; $env:TMP = $tqTemp
         $tqOut = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession)
         $tqJson = Read-PccJson (Join-Path $tqSession 'cleanup-targets.json')
         $tqSkip = @($tqJson.toolQueriesSkipped | Where-Object { $_.Name -eq 'npm' })
@@ -934,12 +944,14 @@ try {
         $env:Path = $sysPath; $tqSession4 = Join-Path $work 'tq-session4'
         $tq4 = RunWrapped 'scan-cleanup-targets.ps1' "-SessionDir '$tqSession4' -SkipToolQueries -Lang en"
         $tqJson4 = Read-PccJson (Join-Path $tqSession4 'cleanup-targets.json')
-        Assert ($tq4.Code -eq 0 -and $tqJson4.dockerStatus -eq 'not-installed' -and $null -eq $tqJson4.docker -and $tq4.Output -match 'Docker: not installed' -and $tq4.Output -notmatch '[\u4e00-\u9fff]') "PATH 裡沒有 docker 時 dockerStatus 是 not-installed，英文輸出沒有中文（$($tqJson4.dockerStatus)）"
+        # 只看 Docker 那一行：使用者資料夾裡的連結名稱在中文系統上本來就是中文
+        $tq4Docker = "$(@($tq4.Output -split "`r?`n" | Where-Object { $_ -match '^Docker: ' })[0])"
+        Assert ($tq4.Code -eq 0 -and $tqJson4.dockerStatus -eq 'not-installed' -and $null -eq $tqJson4.docker -and $tq4Docker -match 'not installed' -and $tq4Docker -notmatch '[\u4e00-\u9fff]') "PATH 裡沒有 docker 時 dockerStatus 是 not-installed，英文說明沒有中文（$($tqJson4.dockerStatus)；$tq4Docker）"
         # docker 沒有回應：超過時限就放棄，不會一直等（假程式 8 秒後自己結束）
         [IO.File]::WriteAllText((Join-Path $tqTools 'docker.cmd'), "@`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -Command Start-Sleep 8`r`n@echo Images^|1GB^|1GB`r`n")
         $sw = [Diagnostics.Stopwatch]::StartNew(); $slow = @(Get-PccToolQueryDockerUsage (Join-Path $tqTools 'docker.cmd') -TimeoutSeconds 1); $sw.Stop()
         Assert ($slow.Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 6) "docker 沒有回應時，超過時限就當成沒有結果（$([math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒）"
-    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $script:PccToolQuerySkipped = $null }
+    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $env:TEMP = $oldTemp; $env:TMP = $oldTmp; $script:PccToolQuerySkipped = $null }
 
     Write-Host '== scan-dev-artifacts：AI 工作區、映像、開發產物 =='
     $dev = Join-Path $work 'dev'

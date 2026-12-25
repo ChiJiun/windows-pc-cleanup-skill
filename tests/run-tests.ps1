@@ -337,6 +337,7 @@ try {
     try {
         $lkOut = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'locked-s1'), '-Root', $lkRoot, '-MinAgeMinutes', '0')
         $lkOutEn = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'locked-s2'), '-Root', $lkRoot, '-MinAgeMinutes', '0', '-Lang', 'en')
+        $lkWrap = RunWrapped 'organize-plan.ps1' "-SessionDir '$(Join-Path $work 'locked-s4')' -Root '$lkRoot' -MinAgeMinutes 0"
         Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'locked-s3'), '-Plan', $lkPlan, '-QuarantineDir', $lkQ, '-Apply') | Out-Null
     } finally { foreach ($l in $locks) { $l.Close() } }
     $lkRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s1') -Filter 'organize-plan-*.csv')[0].FullName)
@@ -344,7 +345,11 @@ try {
     $lkDup = @($lkRows | Where-Object { $_.Action -eq 'Recycle' })
     Assert ($lkBad.Count -eq 0) "讀不到的檔案不列為重複，也不列入計畫（誤列：$(@($lkBad | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
     Assert ($lkDup.Count -eq 1 -and $lkDup[0].Source -like '*e (1).txt' -and $lkDup[0].Keep -like '*\e.txt' -and @($lkRows | Where-Object { $_.Source -like '*d.pdf' }).Count -eq 1) "讀得到的重複檔仍偵測得到，其他檔案照常整理（$($lkDup.Count) 筆重複）"
-    Assert ($lkOut -match '有 3 個檔案讀不到' -and $lkOut -notmatch 'a\.png|b\.pdf' -and $lkOutEn -match '3 files could not be read' -and $lkOutEn -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
+    # 說明是用錯誤寫出的，主控台會依寬度換行，所以去掉空白再比對
+    Assert (($lkOut -replace '\s') -match '有3個檔案讀不到' -and $lkOut -notmatch 'a\.png|b\.pdf' -and ($lkOutEn -replace '\s') -match '3filescouldnotberead' -and $lkOutEn -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
+    # 桌面版、CLI 與 MCP 依「ERROR: 」開頭的行數提示結果可能不完整：讀不到檔案時剛好一行，結束代碼仍是 0
+    $lkErr = @($lkWrap.Output -split "`r?`n" | Where-Object { $_ -like 'ERROR: *' })
+    Assert ($lkWrap.Code -eq 0 -and $lkErr.Count -eq 1 -and $lkErr[0] -match '有 3 個檔案讀不到') "用桌面版的方式執行：讀不到檔案時有一行錯誤、結束代碼是 0（$($lkErr.Count) 行、結束代碼 $($lkWrap.Code)）"
     $lkLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s3') -Filter 'organize-log-*.csv')[0].FullName)
     Assert ($lkLog.Count -eq 1 -and $lkLog[0].Status -like 'FAILED*' -and $lkLog[0].Status -match '讀不到檔案' -and (Test-Path -LiteralPath (Join-Path $lkApply 's.txt')) -and -not (Test-Path -LiteralPath (Join-Path $lkQ 's.txt'))) "執行時兩邊的雜湊都讀不到：記為 FAILED，檔案留在原地（$($lkLog[0].Status)）"
     # 其他程式以寫入模式開著、而且允許讀寫與搬移的檔案，內容可能還在變：整理端當成讀不到（和改用 Get-PccFileSha256 之前相同），不能移走
@@ -360,7 +365,7 @@ try {
         Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'writing-s2'), '-Plan', $wrPlan, '-QuarantineDir', $wrQ, '-Apply') | Out-Null
     } finally { foreach ($l in $locks) { $l.Close() } }
     $wrRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s1') -Filter 'organize-plan-*.csv')[0].FullName)
-    Assert (@($wrRows | Where-Object { $_.Action -eq 'Recycle' -or $_.Source -like '*w (1).txt' }).Count -eq 0 -and $wrOut -match '有 1 個檔案讀不到') "其他程式以寫入模式開著的檔案不列為重複，也不列入計畫（$(@($wrRows | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
+    Assert (@($wrRows | Where-Object { $_.Action -eq 'Recycle' -or $_.Source -like '*w (1).txt' }).Count -eq 0 -and ($wrOut -replace '\s') -match '有1個檔案讀不到') "其他程式以寫入模式開著的檔案不列為重複，也不列入計畫（$(@($wrRows | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
     $wrLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s2') -Filter 'organize-log-*.csv')[0].FullName)
     Assert ($wrLog.Count -eq 2 -and @($wrLog | Where-Object { $_.Status -like 'FAILED*' }).Count -eq 2 -and (Test-Path -LiteralPath (Join-Path $wrApply 's1.txt')) -and (Test-Path -LiteralPath (Join-Path $wrApply 's2.txt'))) "執行時其中一份正以寫入模式開著：記為 FAILED，檔案留在原地（$(@($wrLog | ForEach-Object { $_.Status.Substring(0, [math]::Min(6, $_.Status.Length)) }) -join ', ')）"
     # Windows PowerShell 5.1 繼承到 PowerShell 7 的模組路徑：用桌面版測試的假模組重現（只有資訊清單），PSModulePath 只設在子行程上

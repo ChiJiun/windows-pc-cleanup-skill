@@ -891,6 +891,8 @@ try {
             @{ Entry = ($tqTools.Replace('\', '/') + '/'); Text = '完整路徑，用正斜線寫，結尾有斜線' }
         )
         foreach ($c in $tqForms) {
+            # 查詢期限（60 秒）從第一次收結果起算、整支腳本共用；這裡連續測好幾種寫法，每次重新計時，電腦很忙時後面的才不會被當成逾時
+            $script:queryDeadline = $null
             if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
             $env:Path = "$($c.Entry);$sysPath"
             $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
@@ -901,6 +903,7 @@ try {
         if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
         $env:Path = ".;$tqX;$sysPath"
         $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
+        $script:queryDeadline = $null
         $tq = Start-PccToolQuery 'pcc-cwd-tool' @(); [void](Get-PccToolQuery $tq)
         Assert ($tq -and $script:PccToolQuerySkipped.Count -eq 0 -and (Test-Path -LiteralPath $toolMark)) 'PATH 同時有「.」和目前資料夾的完整路徑時，該資料夾裡的程式照常執行'
         # 比對 PATH 項目的函式（只比對字串）：引號、前後空白、結尾反斜線、大小寫、. 與 .. 都視為同一個資料夾

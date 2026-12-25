@@ -284,6 +284,30 @@ function Get-PccRunningProcesses {
     @(Get-Process -Name $Names -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName -Unique)
 }
 
+function Get-PccFileSha256 {
+    # 檔案的 SHA256（大寫十六進位，和 Get-FileHash 的 Hash 欄位格式相同），用來取代 Get-FileHash：
+    # Windows PowerShell 5.1 繼承到 PowerShell 7 的 PSModulePath 時會載入 PS 7 的 Microsoft.PowerShell.Utility，Get-FileHash 就變成找不到。
+    # 讀不到檔案時和 Get-FileHash 一樣寫出一筆不中斷的錯誤、不回傳值；加 -ErrorAction Stop 則丟出例外。
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    $stream = $null; $sha = $null
+    try {
+        $full = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiteralPath)
+        # 只讀；允許其他程式同時讀寫（例如正在寫入的紀錄檔）
+        $stream = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        # 5.1 的 SHA256Managed 在開啟 FIPS 原則的電腦上不能用，優先用系統提供的實作（和 Get-FileHash 相同）
+        $csp = 'System.Security.Cryptography.SHA256CryptoServiceProvider' -as [type]
+        $sha = if ($csp) { $csp::new() } else { [System.Security.Cryptography.SHA256]::Create() }
+        $hash = [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } catch {
+        $ex = $_.Exception; while ($ex.InnerException) { $ex = $ex.InnerException }
+        $msg = Msg "讀不到檔案 $LiteralPath：$($ex.Message)" "Cannot read file ${LiteralPath}: $($ex.Message)"
+        $PSCmdlet.WriteError((New-Object System.Management.Automation.ErrorRecord((New-Object System.IO.IOException($msg, $ex)), 'PccFileReadError', [System.Management.Automation.ErrorCategory]::ReadError, $LiteralPath)))
+        return
+    } finally { if ($sha) { $sha.Dispose() }; if ($stream) { $stream.Dispose() } }
+    $hash
+}
+
 function Save-PccJson {
     param($Object, [string]$Path)
     $json = $Object | ConvertTo-Json -Depth 8
@@ -762,6 +786,9 @@ function Get-PccLinkTarget([string]$Path) {
         if ($t -match '^(?:\\\\\?\\|\\\?\?\\)UNC\\(.*)$') { return ('\\' + $Matches[1]) }
         if ($t -match '^(?:\\\\\?\\|\\\?\?\\)([A-Za-z]:\\.*)$') { return $Matches[1] }
         if ($t -match '^([A-Za-z]:|\\|/)') { return $t }
+        # 前綴已經被去掉、只剩「UNC\主機\分享\…」的形式（Windows PowerShell 5.1 的 Target 可能這樣回傳）：一樣是網路位置，
+        # 不能當成相對路徑接到連結所在的資料夾後面
+        if ($t -match '^UNC\\(.*)$') { return ('\\' + $Matches[1]) }
         [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($Path), $t)
     } catch { $null }
 }

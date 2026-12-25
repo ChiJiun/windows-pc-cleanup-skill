@@ -725,6 +725,9 @@ $hits = @(@($scans | ForEach-Object { $_.Hits }) | Sort-Object Path -Unique)
 # 不預測它會列出哪些（範圍、略過的名稱、深度都可能不同），兩份結果由 build-report.ps1 依完整路徑去重，寧可重複也不遺漏
 $gitRepoArts = New-Object System.Collections.Generic.List[object]
 $toolZoneNote = Msg '位於程式自管位置（例如 Codex worktree）：這可能是其他程式或外掛自己的 git clone，刪除後該程式可能要重新安裝；刪除前請確認程式沒有在用' 'In a program-managed location (for example a Codex worktree): this may be another program''s or plugin''s own git clone, and that program may need to be reinstalled after it is deleted; make sure the program is not using it before deleting'
+# 共用規則的產物只看資料夾名稱與同層的專案檔；不在 git 專案裡時，更可能是已安裝程式自己的資料夾（例如程式內附的 vendor）
+$notInRepoMark = Msg '不在 git 專案裡，可能是已安裝程式的一部分（刪掉該程式可能會壞）' 'not in a git repository; may be part of an installed program (deleting it may break that program)'
+$notInRepoNote = $notInRepoMark + (Msg '：先確認這個資料夾是你自己的專案產生的' ': first make sure a project of your own generated this folder')
 $items = New-Object System.Collections.Generic.List[object]
 $small = @{}
 $allForTotal = New-Object System.Collections.Generic.List[object]
@@ -759,6 +762,7 @@ for ($hi = 0; $hi -lt $hits.Count; $hi++) {
     if ([int64]$s.SparseSaved -gt 0) { $extra.sparseSavedBytes = [int64]$s.SparseSaved }
     $check = @($info.Check)
     if ($h.ToolZone) { $extra.toolManagedLocation = $true; $check = @($toolZoneNote) + $check }
+    if ($h.Kind -eq 'project-artifact' -and -not $h.InRepo) { $check = @($notInRepoNote) + $check }
     $items.Add([pscustomobject]@{
         Category = 'dev-build'; Kind = $h.Kind; Name = $info.Label; Path = $h.Path; Project = $project
         Bytes = [int64]$s.Bytes; Files = [int64]$s.Files; LastWrite = (Format-PccDate $s.NewestWrite)
@@ -1067,6 +1071,7 @@ foreach ($k in $catNames.Keys) {
         if ($r.Kind -eq 'disk-image' -or $r.Kind -eq 'archive') { if ($r.Extra.nominalBytes -ne $r.Extra.allocatedBytes) { $note += (Msg "名目 $(Format-PccSize $r.Extra.nominalBytes)" "nominal $(Format-PccSize $r.Extra.nominalBytes)") } }
         elseif ($r.Kind -ne 'ai-app-cache') { $note += $r.Name }
         if ($r.Extra -and $r.Extra.Contains('containsGitRepos') -and $r.Extra.containsGitRepos.count) { $note += (Msg "含 $($r.Extra.containsGitRepos.count) 個 git 專案，先確認已推送" "contains $($r.Extra.containsGitRepos.count) git repositories; check they are pushed") }
+        if ($r.Kind -eq 'project-artifact' -and -not $r.InGitRepo) { $note += $notInRepoMark }
         if ($r.InUse) { $note = @($inUseMark + ($r.InUseReasons -join '; ')) + $note }
         Add-PccLine ("  {0,10}  {1}  {2}  {3}  {4}" -f (Format-PccSize $r.Bytes), $r.Risk, $r.LastWrite, $r.Path, ($note -join (Msg '；' '; ')))
     }

@@ -110,8 +110,9 @@ if ($result.rootFolders) {
 foreach ($g in ($result.folderBreakdown | Group-Object Parent)) {
     $sections.Add([pscustomobject]@{ Title = (Msg "$($g.Name) 底下最大的資料夾:" "Largest folders under $($g.Name):"); Rows = [System.Collections.Generic.List[string]]@($g.Group | Select-Object -First 10 | ForEach-Object { & $folderLine $_ }) })
 }
-# 每行連換行符號（CRLF）一起算；「另有 N 行未顯示」那一行先保留空間
-$budget = 5800 - 90; $omitted = 0
+# 每行連換行符號（CRLF）一起算；「另有 N 行未顯示」那一行先依實際的文字長度保留空間（N 以五位數計）
+$moreLine = { param($n) Msg "…另有 $n 行未顯示（每一段只留最大的幾項），完整清單見 large-items.json" "...$n more lines not shown (each section keeps its largest items); see large-items.json for the full list" }
+$budget = 5800 - ((& $moreLine 99999).Length + 2); $omitted = 0
 $used = 0; foreach ($l in $head) { $used += $l.Length + 2 }; foreach ($s in $sections) { $used += $s.Title.Length + 2; foreach ($l in $s.Rows) { $used += $l.Length + 2 } }
 while ($used -gt $budget) {
     $longest = $null; foreach ($s in $sections) { if ($s.Rows.Count -gt 3 -and (-not $longest -or $s.Rows.Count -gt $longest.Rows.Count)) { $longest = $s } }
@@ -121,4 +122,4 @@ while ($used -gt $budget) {
 }
 $head
 foreach ($s in $sections) { $s.Title; $s.Rows }
-if ($omitted) { Msg "…另有 $omitted 行未顯示（每一段只留最大的幾項），完整清單見 large-items.json" "...$omitted more lines not shown (each section keeps its largest items); see large-items.json for the full list" }
+if ($omitted) { & $moreLine $omitted }

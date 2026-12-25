@@ -74,7 +74,7 @@ function Add-Plan($Source, $Action, $Dest, $Reason, $Category, $Keep = '') {
 if ($rules.duplicates.recycle) {
     $score = { param($n) $s = 0.0; if ($n -match '\(\d+\)') { $s -= 10 }; if ($n -match '^(下載|download|untitled|未命名)') { $s -= 20 }; $s + $n.Length / 1000 }
     $files | Group-Object Length | Where-Object { $_.Count -gt 1 -and [int64]$_.Name -gt 0 } | ForEach-Object { $_.Group } |
-        ForEach-Object { [pscustomobject]@{ F = $_; H = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash } } |
+        ForEach-Object { [pscustomobject]@{ F = $_; H = (Get-PccFileSha256 -LiteralPath $_.FullName) } } |
         Group-Object H | Where-Object Count -gt 1 | ForEach-Object {
             $sorted = @($_.Group | Sort-Object @{ Expression = { & $score $_.F.Name }; Descending = $true }, @{ Expression = { $_.F.Name } })
             $keep = $sorted[0].F

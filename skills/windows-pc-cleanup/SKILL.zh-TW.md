@@ -29,6 +29,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 
 - 腳本在本檔所在資料夾底下的 `scripts/`，相容 Windows PowerShell 5.1 與 PowerShell 7。用 `powershell -ExecutionPolicy Bypass -File <腳本> ...` 執行。下面範例中的 `scripts/...` 都是相對於本 skill 資料夾；目前目錄不同時請改用完整路徑（例如 `%USERPROFILE%\.claude\skills\windows-pc-cleanup\scripts\...` 或 plugin 安裝的位置）。
 - 腳本檔是 **UTF-8 with BOM**（5.1 沒有 BOM 會把中文讀成亂碼）。修改後要保留 BOM。
+- 從 PowerShell 7 經由其他行程（bash、cmd、node、agent）啟動 Windows PowerShell 5.1 時，可能繼承到 PowerShell 7 的 `PSModulePath`，有些內建指令（例如 `Get-FileHash`）會變成找不到。腳本不依賴受影響的指令；自己要用這些指令時，先確認能用。
 - 大多數掃描不需要系統管理員權限。需要權限的項目（Windows Update 快取、系統 Temp、`Optimize-VHD`、WinSxS 分析、系統還原點用量、Minidump、Prefetch）就列為「請使用者自己做」，並附上步驟。腳本不會嘗試提權，沒有權限也不會失敗，而是把這些值標成 `needs-admin`。
 - 常見的 PowerShell 陷阱見 [references/zh-TW/powershell-pitfalls.md](references/zh-TW/powershell-pitfalls.md)。
 
@@ -59,7 +60,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | 腳本 | 內容 | 備註 |
 |---|---|---|
 | `scan-overview.ps1` | 硬體、磁碟、記憶體、記憶體占用前幾名 | 數秒 |
-| `scan-cleanup-targets.ps1` | 暫存、快取（Chrome／Edge／Brave 的每個設定檔、Firefox、Teams、VS Code、Slack、Spotify、Zoom、Steam 著色器快取、套件管理器含 Cargo、Go、Maven、pnpm）、資源回收筒、Docker、使用者資料夾的 junction | 會標出實際所在磁碟與「程式使用中」。npm／pip／uv／pnpm／yarn／Go 有安裝時用它們自己的指令（例如 `npm config get cache`）查實際位置；加 `-SkipToolQueries` 可略過這些指令。查詢用的程式只有從 `PATH` 裡的完整路徑項目（`X:\` 或 `\\主機\` 開頭）找到時才執行。`PATH` 含 `.`、相對路徑或不完整的項目（`node_modules\.bin`、`C:foo`、`\foo`），而程式是經由這種項目找到時，就不執行：記在 `toolQueriesSkipped`、輸出會註明，該項目改用預設位置 |
+| `scan-cleanup-targets.ps1` | 暫存、快取（Chrome／Edge／Brave 的每個設定檔、Firefox、Teams、VS Code、Slack、Spotify、Zoom、Steam 著色器快取、套件管理器含 Cargo、Go、Maven、pnpm）、資源回收筒、Docker、使用者資料夾的 junction | 會標出實際所在磁碟與「程式使用中」。npm／pip／uv／pnpm／yarn／Go 有安裝時用它們自己的指令（例如 `npm config get cache`）查實際位置；加 `-SkipToolQueries` 可略過這些指令。查詢用的程式只有從 `PATH` 裡的完整路徑項目（`X:\`、`X:/` 或 `\\主機\` 開頭）找到時才執行。`PATH` 含 `.`、相對路徑或不完整的項目（`node_modules\.bin`、`C:foo`、`\foo`、`/foo`），而程式是經由這種項目找到時，就不執行：記在 `toolQueriesSkipped`、輸出會註明，該項目改用預設位置。`dockerStatus` 說明 Docker 的查詢結果：`ok`（用量在 `docker`）、`no-result`（有安裝，但沒有啟動或查詢失敗；不是掃描錯誤）、`not-installed`（沒有安裝）、`not-run`（沒有執行，見 `toolQueriesSkipped`） |
 | `scan-startup.ps1` | 開機啟動項目（含是否已停用）、登入時執行的排程工作 | |
 | `scan-large-items.ps1` | 大型檔案；各磁碟根目錄（**含系統磁碟**）、使用者資料夾、`AppData\Local`、Windows 資料夾底下的資料夾大小 | 每顆磁碟只用快速走訪器走一次，整顆磁碟通常數分鐘。**放背景執行。** 一般權限讀不到的資料夾記在 `rootTotals.UnreadableDirs`（大小是下限） |
 | `scan-system-items.ps1` | 系統層項目：`Windows.old`、`$WINDOWS.~BT`／`~WS`、`hiberfil.sys`、`pagefile.sys`／`swapfile.sys`、系統還原點與陰影複製、WinSxS、傳遞最佳化快取、Windows 錯誤報告、Minidump／`MEMORY.DMP`、縮圖快取 | 全部是 C 類。需要管理員才能取得的值（WinSxS 分析、陰影複製用量、Minidump）標成 `needs-admin`，`AdminSteps` 附使用者自己查看的步驟；不要嘗試提權 |
@@ -68,7 +69,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 | `scan-app-data.ps1` | 用**通則**找空間，不需要逐一記住每個程式：依名稱找快取資料夾（`AppData` 裡任何位置的 `Code Cache`、`GPUCache`、`ShaderCache`、`DXCache`、`Cache`…，以及 `~\.cache` 底下每個工具的資料夾）；同一層有較新版本、而且 90 天沒有任何檔案變動的舊版本（例如 `IntelliJIdea2026.3` 旁的 `IntelliJIdea2024.1`、`chromium-1140` 旁的 `chromium-1091`）；大型資料夾（`~\.ollama`、`~\.android`、`AppData` 裡的大資料夾）與其中多少比例很久沒動 | 在 `scan-cleanup-targets.ps1` 之後執行，已列過的位置不會重複列。已知程式在 `Hint` 附上官方清理方式（Playwright、JetBrains、Ollama、DirectX 著色器快取、編輯器擴充功能、Android、Docker、LM Studio、Hugging Face）。項目是 A 類（瀏覽器核心與顯示卡快取）或 B 類 |
 | `scan-git-projects.ps1` | 常見開發資料夾（使用者資料夾底下的 `source`、`repos`、`Code`、`Projects`、`dev`、`GitHub`，`文件\GitHub`，以及各磁碟根目錄的 `Code`、`src`、`repos`、`Projects`、`dev`、`GitHub`；不找 `Downloads`、`Desktop`、OneDrive、暫存、`AppData`）底下的 git 專案，只看檔案系統：路徑、總大小、可重建的專案產物大小（`node_modules`、`target`、`.venv`、`bin`／`obj`…，依資料夾名稱與同層的專案檔判斷）、檔案的最後修改時間，以及 `.git` 是資料夾、檔案（另外建立的 worktree 或子模組）還是連結（未展開） | **完全不執行 git，也不讀 `.git` 裡任何檔案**（不讀 `HEAD`、設定、`FETCH_HEAD`、`.git` 檔的內容），只列舉名稱、大小與時間，不跟進任何 junction／符號連結。所以不知道有沒有未提交或未推送的內容，也不給保留／可移除的判斷。要告訴使用者「本工具不對 repo 執行 git，是否已推送請自行確認」（例如 `git status`、`git stash list`、`git log --branches --not --remotes`）。原因：專案可能來自別人，它的設定或指標檔可以讓 git（或讀檔的 PowerShell）經 SMB 連到其他電腦，或執行 repo 裡指定的指令。`-Roots` 可改掃本機固定磁碟上的其他位置；不要指到下載資料夾等放來路不明檔案的地方。輸出會列出實際掃描的資料夾 |
 | `health-check.ps1` | CPU 拆解、記憶體、磁碟健康與剩餘空間（系統磁碟門檻較嚴）、電池、裝置、Defender、事件紀錄、Windows Update 錯誤、重複／殘留程序、效能設定（電源計畫／電源模式、儲存空間感知、非微軟自動啟動服務、SSD TRIM、磁碟最佳化排程、背景應用程式） | 見第 5 步。設定只讀取、不修改 |
-| `scan-memory.ps1` | 記憶體元兇：已認可（commit）／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區；依應用程式彙總（子程序歸到根應用）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序、WSL 用量與 `.wslconfig` | 預設取樣 30 秒（`-SampleSeconds 0` 不取樣）。使用者說「記憶體不夠」「電腦很卡」時優先跑。只讀取，結果寫進 `memory.json` |
+| `scan-memory.ps1` | 記憶體元兇：已認可（commit）／上限、分頁檔、Standby／Modified、壓縮記憶體、核心集區；依應用程式彙總（子程序歸到根應用）、父程序已結束的殘留程序與可能來源、取樣期間持續成長的程序、WSL 用量與 `.wslconfig` | 預設取樣 30 秒（`-SampleSeconds 0` 不取樣）。使用者說「記憶體不夠」「電腦很卡」時優先跑。只讀取，結果寫進 `memory.json`。結果裡的命令列會把使用者名稱、電腦名稱與常見形式的機密（`--token x`、`PASSWORD=x`、`-u 帳號:密碼`、`Authorization:`／`Cookie:` 標頭、已知格式的 token）換掉；這是樣式比對，可能漏掉，把命令列轉給別人之前先看過 |
 
 `scan-system-items.ps1` 另外回報 Compact OS 是否開啟（`compact-os`，附系統磁碟剩餘空間）；這是可以建議的設定，不是要刪除的東西。
 

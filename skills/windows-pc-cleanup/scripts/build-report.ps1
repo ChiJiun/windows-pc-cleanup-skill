@@ -346,7 +346,7 @@ A (Msg '<li><b>確認檔案沒被改過。</b>下表列出產生報告當下每�
 A '</ol>'
 A ('<div class="tbl"><table><thead><tr><th>{0}</th><th>{1}</th><th>{2}</th><th>SHA256</th></tr></thead><tbody>' -f (Msg '檔案' 'File'), (Msg '大小' 'Size'), (Msg '修改時間' 'Modified'))
 Get-ChildItem -LiteralPath $SessionDir -File | Where-Object { $_.FullName -ne $Out } | Sort-Object Name | ForEach-Object {
-    $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    $hash = Get-PccFileSha256 -LiteralPath $_.FullName
     A ("<tr><td><code>{0}</code></td><td class=""num"">{1}</td><td>{2}</td><td><code>{3}</code></td></tr>" -f (Enc $_.Name), (Enc (Format-PccSize $_.Length)), (Enc $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')), (Enc $hash))
 }
 A '</tbody></table></div>'

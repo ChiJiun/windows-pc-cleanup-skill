@@ -1,6 +1,7 @@
 // 清理精靈用的資料整理與判斷規則。
 import type { CleanupTarget, CleanupTargets, Finding, Health, OrganizePlan, Overview, PlanRow, ToolName, ToolResult } from "./api";
 import { asArray, isObject } from "./format";
+import type { TFunc } from "./i18n";
 
 /** 清理舊檔時的天數門檻 */
 export const OLDER_THAN_DAYS = 7;
@@ -16,6 +17,11 @@ export interface ItemRun {
 export function runStatusOf(r: ToolResult): RunStatus {
   if (r.cancelled) return "cancelled";
   return r.ok ? "ok" : "failed";
+}
+
+/** 腳本有回報錯誤（ok 是 true 時也可能有）時的提示文字；沒有錯誤時是 null */
+export function errorLinesNote(t: TFunc, r: ToolResult | null | undefined): string | null {
+  return r && r.errorLines > 0 ? t("common.errorLines", { n: r.errorLines }) : null;
 }
 
 /** 只有 A 類、後端判定可自動清理、而且沒有相關程式在執行的項目可以勾選 */

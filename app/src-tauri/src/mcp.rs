@@ -8,7 +8,7 @@
 //!   這裡不論是否已 initialize 都回 -32601（method not found），依規格它們會改用 initialize。
 
 use crate::confirm::Origin;
-use crate::tools::{self, Core};
+use crate::tools::{self, Core, ToolResult};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -68,6 +68,37 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
         .collect()
 }
 
+/// 腳本有回報錯誤（output 裡有 ERROR: 開頭的行）時，放在文字結果最前面的說明；沒有時是 None
+fn error_lines_note(n: usize, zh: bool) -> Option<String> {
+    match (n, zh) {
+        (0, _) => None,
+        (_, true) => Some(format!("[注意] 腳本回報了 {n} 個錯誤，結果可能不完整；見輸出中以 ERROR: 開頭的行。")),
+        (_, false) => Some(format!("[note] The script reported {n} error(s); the result may be incomplete. See the lines starting with ERROR: in the output.")),
+    }
+}
+
+/// 把工具結果轉成 CallToolResult。isError 只看 ok，腳本的非終止錯誤不會讓它變成 true。
+/// errorLines 放在 `_meta`，不放 structuredContent：部分用戶端（例如 Claude Code）看到 structuredContent
+/// 就只把它交給模型、丟掉 content 的文字，只放一個數字會讓模型看不到工具輸出。
+fn tool_result(r: &ToolResult, zh: bool) -> Value {
+    let mut text = String::new();
+    if let Some(note) = error_lines_note(r.error_lines, zh) {
+        text.push_str(&note);
+        text.push_str("\n\n");
+    }
+    text.push_str(&r.output);
+    if !r.data.is_null() {
+        let full = r.data.to_string();
+        let data: String = full.chars().take(MAX_DATA_CHARS).collect();
+        text.push_str("\n\n[data]\n");
+        text.push_str(&data);
+        if data.len() < full.len() {
+            text.push_str(&format!("\n[data truncated: showing the first {MAX_DATA_CHARS} of {} characters; the full result is in the session folder]", full.chars().count()));
+        }
+    }
+    json!({ "content": [{ "type": "text", "text": text }], "isError": !r.ok, "_meta": { "errorLines": r.error_lines } })
+}
+
 /// 執行工具，回傳 MCP 的 CallToolResult。工具本身的錯誤用 isError 表示（不是 JSON-RPC 錯誤）。
 fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
     // 注意：這個 catch_unwind 只在 debug／測試建置有效。release 版是 panic = "abort"（見 Cargo.toml），
@@ -76,19 +107,7 @@ fn call_tool(core: &Core, name: &str, args: &Value) -> Value {
     // 不能把它當成發布版的保護，工具程式碼本身不可以 panic。
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run_tool(core, name, args, &Origin::Mcp)));
     match run {
-        Ok(Ok(r)) => {
-            let mut text = r.output.clone();
-            if !r.data.is_null() {
-                let full = r.data.to_string();
-                let data: String = full.chars().take(MAX_DATA_CHARS).collect();
-                text.push_str("\n\n[data]\n");
-                text.push_str(&data);
-                if data.len() < full.len() {
-                    text.push_str(&format!("\n[data truncated: showing the first {MAX_DATA_CHARS} of {} characters; the full result is in the session folder]", full.chars().count()));
-                }
-            }
-            json!({ "content": [{ "type": "text", "text": text }], "isError": !r.ok })
-        }
+        Ok(Ok(r)) => tool_result(&r, core.lang() != "en"),
         Ok(Err(e)) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
         Err(_) => json!({ "content": [{ "type": "text", "text": format!("internal error while running {name}") }], "isError": true }),
     }
@@ -485,12 +504,33 @@ mod tests {
     }
 
     #[test]
+    fn error_lines_are_in_meta_and_text_without_changing_is_error() {
+        let result = |ok, error_lines| ToolResult { ok, error_lines, output: "line".into(), data: json!({ "a": 1 }), ..Default::default() };
+        // 沒有錯誤：文字和以前完全一樣，只多了 _meta.errorLines = 0
+        for zh in [true, false] {
+            assert_eq!(tool_result(&result(true, 0), zh), json!({ "content": [{ "type": "text", "text": "line\n\n[data]\n{\"a\":1}" }], "isError": false, "_meta": { "errorLines": 0 } }));
+        }
+        // 有錯誤但工具回成功：isError 不變，文字最前面多一句，原本的內容都還在
+        for (zh, expect) in [(true, "腳本回報了 3 個錯誤，結果可能不完整"), (false, "The script reported 3 error(s); the result may be incomplete")] {
+            let r = tool_result(&result(true, 3), zh);
+            assert_eq!((&r["isError"], &r["_meta"]["errorLines"]), (&json!(false), &json!(3)), "{r}");
+            assert!(r.get("structuredContent").is_none(), "{r}");
+            let text = r["content"][0]["text"].as_str().unwrap();
+            assert!(text.lines().next().unwrap().contains(expect), "{text}");
+            assert!(text.ends_with("\n\nline\n\n[data]\n{\"a\":1}"), "{text}");
+        }
+        assert_eq!(tool_result(&result(false, 1), false)["isError"], true);
+    }
+
+    #[test]
     fn tool_errors_are_reported_as_is_error_results() {
         // 路徑參數在字串檢查就被拒絕（不建立工作階段、不執行任何東西）：回 isError，不是 JSON-RPC 錯誤
         let core = Core::new();
         let r = call_tool(&core, "organize_undo", &json!({ "log": r"\\127.0.0.1\nosuchshare\organize-log-x.csv" }));
         assert_eq!(r["isError"], true, "{r}");
         assert!(r["content"][0]["text"].as_str().unwrap().contains("路徑參數不合格") || r["content"][0]["text"].as_str().unwrap().contains("Path argument rejected"), "{r}");
+        // 工具沒有執行，回應維持原本的形狀，沒有 errorLines
+        assert!(r.get("_meta").is_none(), "{r}");
         assert!(core.session.lock().unwrap().is_none());
     }
 }

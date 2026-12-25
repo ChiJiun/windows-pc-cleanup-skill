@@ -26,7 +26,7 @@ const presets: ProviderPreset[] = [
 ];
 
 function ok(data: unknown, output = "（假資料）完成"): ToolResult {
-  return { ok: true, cancelled: false, exitCode: 0, output, data };
+  return { ok: true, cancelled: false, exitCode: 0, errorLines: 0, output, data };
 }
 
 const mockData: Partial<Record<ToolName, () => ToolResult>> = {
@@ -95,7 +95,7 @@ export const mockApi: Api = {
       return ok(null, `（試跑）${String(args.path)}：會刪除 ${name === "clear_folder" ? "資料夾內所有檔案" : "舊檔"}`);
     }
     if (args.apply && Math.random() < 0.3) {
-      return { ok: false, cancelled: true, exitCode: 1, output: "使用者取消", data: null };
+      return { ok: false, cancelled: true, exitCode: 1, errorLines: 0, output: "使用者取消", data: null };
     }
     const f = mockData[name];
     return f ? f() : ok(null, `（假資料）${name} ${JSON.stringify(args)}`);

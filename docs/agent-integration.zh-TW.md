@@ -156,6 +156,7 @@ tool_timeout_sec = 900
 - 工具在背景執行；執行期間仍會回應 `ping` 與處理 `notifications/cancelled`。被取消的呼叫不會收到回應，但已經開始的 PowerShell 步驟會執行完畢。
 - 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps`、`scan_dev_artifacts`、`scan_app_data` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
 - 結果中的 `[data]` 超過 20,000 字元會截斷並加上 `[data truncated ...]` 說明；完整結果留在工作階段資料夾。
+- 工具有執行時，結果的 `_meta.errorLines` 是腳本輸出的錯誤行數（整數，`0` 表示沒有；不等於受影響的項目數），意義和命令列輸出的 [`errorLines`](#pc-cleanup-cliexe命令列) 相同。大於 0 時，文字結果的最前面會多一句說明（例如「[注意] 腳本回報了 2 個錯誤，結果可能不完整……」）。`isError` 的判斷不受影響：`isError: false` 只表示腳本正常結束，`errorLines` 大於 0 時，結果可能不完整或不正確，要看輸出中以 `ERROR:` 開頭的行。工具沒有執行就回錯誤時（例如路徑參數不合格）沒有 `_meta`。這個數字放在 `_meta` 而不放 `structuredContent`，是因為有些用戶端看到 `structuredContent` 就不把文字結果交給模型。
 - stdout 只會輸出以換行分隔的 JSON-RPC 訊息。
 
 ## 不支援 MCP 的 agent
@@ -178,8 +179,12 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 ```
 
 - `--arg 鍵=值` 設定一個參數；值能解析成 JSON 就用 JSON（`true`、`5`、`["D:\\"]`），否則當成字串（方便傳 Windows 路徑）。`--arg` 會覆蓋 `--json` 裡同名的參數。
-- 輸出：`{"ok", "tool", "cancelled", "exitCode", "output", "data", "sessionDir"}`；工具沒有執行就回錯誤時（例如路徑參數不合格、還沒有可用的清單或計畫）是 `{"ok": false, "tool", "cancelled": false, "error", "sessionDir"}`；命令列參數錯誤時是 `{"ok": false, "error", "usage"}`。`data` 不會截斷，大型掃描的輸出可能很長。
-- `sessionDir` 是這次執行使用或建立的工作階段資料夾；沒有的時候是 `null`。`measure_free`、`organize_undo` 不使用工作階段：沒帶 `--session` 時是 `null`，有帶時回傳帶入的那個資料夾（工具本身還是不會用到它）。呼叫在建立工作階段之前就被拒絕時也是 `null`（路徑參數不合格，或 `clear_folder`／`clean_old_files`／`organize_apply` 沒有帶 `--session`）。
+- 輸出：`{"ok", "tool", "cancelled", "exitCode", "errorLines", "output", "data", "sessionDir"}`；工具沒有執行就回錯誤時（例如路徑參數不合格、還沒有可用的清單或計畫）是 `{"ok": false, "tool", "cancelled": false, "error", "sessionDir"}`；命令列參數錯誤時是 `{"ok": false, "error", "usage"}`。`data` 不會截斷，大型掃描的輸出可能很長。
+- `errorLines` 是 `output` 裡以 `ERROR: ` 開頭的行數，也就是腳本輸出了幾行錯誤（整數，`0` 表示沒有）。行數不等於受影響的項目數：同一個原因可能產生多行。`ok: true` 只表示腳本正常結束（結束代碼 `0`）；`errorLines` 大於 0 時，結果可能不完整或不正確，要看 `output`。它不影響 `ok` 與結束代碼。工具沒有執行就回錯誤，以及命令列參數錯誤的那兩種輸出沒有這個欄位。只看行首的標記：一般輸出中間出現「ERROR」字樣不會算進去，但 `log_action` 會照印你傳入的文字，文字中若有以 `ERROR: ` 開頭的行也會被算進去。`start_session` 的 `output` 只有資料夾路徑，所以一律是 `0`。
+- `errorLines` 是 `0` 也不代表工具真的做了事。會改動電腦的工具在沒有做任何事時也可能回 `ok: true`，例如：`clear_folder` 發現相關程式正在執行而中止、`organize_apply` 的項目全部失敗、`clean_old_files` 的檔案全部被略過。這些情況由腳本自己處理，通常不會出現 `ERROR:` 行。請讀 `output` 裡的實際數量（釋放的大小、成功／失敗／略過的個數）；`organize_apply` 還可以看 `data.logFile` 指到的紀錄檔，每一項各有 `Status`。MCP 也一樣。
+- `sessionDir` 是這次執行使用或建立的工作階段資料夾；沒有的時候是 `null`。
+  - 除了 `start_session`，只要帶了有效的 `--session`，`sessionDir` 就是那個資料夾，不論工具有沒有用到它、成功或回錯誤（包含路徑參數不合格而被拒絕）。回傳的是正規化後的路徑，大小寫與結尾的 `\` 可能和你帶入的不同，比對時請不要直接比字串。`start_session` 一律建立新的工作階段並回傳它的資料夾，不沿用 `--session` 指定的那一個。
+  - 沒帶 `--session` 時，下列情況是 `null`：`measure_free`、`organize_undo`（不使用工作階段），以及在建立工作階段之前就被拒絕的呼叫（路徑參數不合格，或 `clear_folder`／`clean_old_files`／`organize_apply` 還沒有清單或計畫可用）。
 - 回錯誤不代表 `sessionDir` 一定是 `null`：有些檢查在工作階段建立之後才做。例如 `log_action` 沒帶 `--session`、又缺少必填的 `category` 或 `action` 時，會回錯誤（結束代碼 `1`），`sessionDir` 是剛建立的資料夾，磁碟上也會留下這個只有 `baseline.json` 的工作階段資料夾。
 - 結束代碼：`0` 成功、`1` 工具執行失敗、`2` 參數錯誤、`3` 使用者在確認視窗按了取消。
 - 會改動電腦的工具一樣會跳確認視窗，沒有任何旗標可以略過；`pc-cleanup-cli.exe` 會等到有人回應才結束。

@@ -323,6 +323,29 @@ try {
         try { Get-PccFileSha256 -LiteralPath $hFile -ErrorAction Stop | Out-Null } catch { $hThrown = $_.Exception.Message }
     } finally { $hw.Close() }
     Assert ($null -eq $got -and @($hErr).Count -ge 1 -and $hThrown -match 'million-a\.bin') "獨佔鎖定的檔案：沒有值、有錯誤；-ErrorAction Stop 時丟出例外（$hThrown）"
+    # 讀不到的檔案沒有雜湊，不能互相當成「內容完全相同」。鎖住三個檔案：兩個同大小但內容不同，第三個大小不同（和另一個沒鎖的檔案同大小）。
+    # 用只允許刪除／改名的共用模式開檔：雜湊讀不到，但搬移本身會成功，所以執行端如果誤判成相同，檔案真的會被移走
+    $lkRoot = Join-Path $work 'locked-dup'; New-Item -ItemType Directory -Path $lkRoot | Out-Null
+    foreach ($p in @(@('a.png', 'AAAA'), @('b.pdf', 'BBBB'), @('c.pdf', 'CCCCCC'), @('d.pdf', 'DDDDDD'), @('e.txt', 'same-ok'), @('e (1).txt', 'same-ok'))) { [IO.File]::WriteAllText((Join-Path $lkRoot $p[0]), $p[1]) }
+    $lkNames = 'a.png', 'b.pdf', 'c.pdf'
+    $lkApply = Join-Path $work 'locked-apply'; New-Item -ItemType Directory -Path $lkApply | Out-Null
+    foreach ($n in 'k.txt', 's.txt') { [IO.File]::WriteAllText((Join-Path $lkApply $n), $n) }
+    $lkPlan = Join-Path $work 'locked-plan.csv'; $lkQ = Join-Path $work 'locked-q'
+    @([pscustomobject]@{ Source = (Join-Path $lkApply 's.txt'); Action = 'Recycle'; Dest = ''; Reason = ''; Category = ''; Keep = (Join-Path $lkApply 'k.txt') }) | Export-Csv -LiteralPath $lkPlan -NoTypeInformation -Encoding UTF8
+    $locks = @(foreach ($f in @($lkNames | ForEach-Object { Join-Path $lkRoot $_ }) + @('k.txt', 's.txt' | ForEach-Object { Join-Path $lkApply $_ })) { [IO.File]::Open($f, 'Open', 'ReadWrite', 'Delete') })
+    try {
+        $lkOut = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'locked-s1'), '-Root', $lkRoot, '-MinAgeMinutes', '0')
+        $lkOutEn = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'locked-s2'), '-Root', $lkRoot, '-MinAgeMinutes', '0', '-Lang', 'en')
+        Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'locked-s3'), '-Plan', $lkPlan, '-QuarantineDir', $lkQ, '-Apply') | Out-Null
+    } finally { foreach ($l in $locks) { $l.Close() } }
+    $lkRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s1') -Filter 'organize-plan-*.csv')[0].FullName)
+    $lkBad = @($lkRows | Where-Object { $lkNames -contains (Split-Path $_.Source -Leaf) -or ($_.Keep -and $lkNames -contains (Split-Path $_.Keep -Leaf)) })
+    $lkDup = @($lkRows | Where-Object { $_.Action -eq 'Recycle' })
+    Assert ($lkBad.Count -eq 0) "讀不到的檔案不列為重複，也不列入計畫（誤列：$(@($lkBad | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
+    Assert ($lkDup.Count -eq 1 -and $lkDup[0].Source -like '*e (1).txt' -and $lkDup[0].Keep -like '*\e.txt' -and @($lkRows | Where-Object { $_.Source -like '*d.pdf' }).Count -eq 1) "讀得到的重複檔仍偵測得到，其他檔案照常整理（$($lkDup.Count) 筆重複）"
+    Assert ($lkOut -match '有 3 個檔案讀不到' -and $lkOut -notmatch 'a\.png|b\.pdf' -and $lkOutEn -match '3 files could not be read' -and $lkOutEn -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
+    $lkLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s3') -Filter 'organize-log-*.csv')[0].FullName)
+    Assert ($lkLog.Count -eq 1 -and $lkLog[0].Status -like 'FAILED*' -and $lkLog[0].Status -match '讀不到檔案' -and (Test-Path -LiteralPath (Join-Path $lkApply 's.txt')) -and -not (Test-Path -LiteralPath (Join-Path $lkQ 's.txt'))) "執行時兩邊的雜湊都讀不到：記為 FAILED，檔案留在原地（$($lkLog[0].Status)）"
     # Windows PowerShell 5.1 繼承到 PowerShell 7 的模組路徑：用桌面版測試的假模組重現（只有資訊清單），PSModulePath 只設在子行程上
     $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $fakeMod = Join-Path $work 'fake-modules\Microsoft.PowerShell.Utility'; New-Item -ItemType Directory -Path $fakeMod -Force | Out-Null

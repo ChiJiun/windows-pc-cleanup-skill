@@ -38,8 +38,12 @@ foreach ($r in $rows) {
             $keep = if ($r.PSObject.Properties['Keep']) { $r.Keep } else { '' }
             if ($keep -and -not (Test-Path -LiteralPath $keep -PathType Leaf)) { $status = 'SKIPPED: ' + (Msg '保留的那份已不存在' 'the kept copy no longer exists'); throw [System.OperationCanceledException]::new() }
             # 讀不到檔案時讓 Get-PccFileSha256 丟出例外，記為 FAILED 並帶出真正原因
-            if ($keep -and (Get-PccFileSha256 -LiteralPath $keep -ErrorAction Stop) -ne (Get-PccFileSha256 -LiteralPath $r.Source -ErrorAction Stop)) {
-                $status = 'SKIPPED: ' + (Msg '與保留的那份內容已不同' 'content now differs from the kept copy'); throw [System.OperationCanceledException]::new()
+            if ($keep) {
+                $keepHash = Get-PccFileSha256 -LiteralPath $keep -ErrorAction Stop
+                # 兩邊都要真的算得出雜湊而且相同；空值不能當成相同
+                if (-not $keepHash -or $keepHash -ne (Get-PccFileSha256 -LiteralPath $r.Source -ErrorAction Stop)) {
+                    $status = 'SKIPPED: ' + (Msg '與保留的那份內容已不同' 'content now differs from the kept copy'); throw [System.OperationCanceledException]::new()
+                }
             }
             if ($QuarantineDir) {
                 if (-not (Test-Path -LiteralPath $QuarantineDir)) { New-Item -ItemType Directory -Path $QuarantineDir -Force | Out-Null }

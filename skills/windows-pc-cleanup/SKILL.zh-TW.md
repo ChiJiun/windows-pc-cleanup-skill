@@ -123,7 +123,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 4. 使用者同意後才執行 `organize-apply.ps1 -Plan <計畫> -Apply`。紀錄和 `organize-undo.ps1` 會複製到整理目標底下的紀錄資料夾（規則檔的 `logFolder`，中文規則為 `_整理紀錄`，英文規則為 `_organize-logs`），就算工作階段資料夾被刪也能還原。
    - 移除項目預設送資源回收筒；放不進資源回收筒的會保留原檔並記為 `FAILED`。想要每一項都能用 `organize-undo.ps1` 還原，加 `-QuarantineDir <隔離資料夾>`。
    - 送進資源回收筒的項目，在整理紀錄 CSV 的 `Final` 欄標記為語言無關的 `(RecycleBin)`。`organize-undo.ps1` 仍可讀取舊版紀錄中的 `(資源回收筒)` 標記。
-   - 重複檔在移除前會重新確認保留的那份還在、內容仍相同，否則略過。
+   - 重複檔在移除前會重新確認保留的那份還在、內容仍相同，否則略過。讀不到的檔案（例如被其他程式鎖住）不參與重複比對，也不列入計畫；輸出會說明有幾個。
 5. 驗證：最上層沒有散落的檔案、各資料夾數量和計畫相符、資源回收筒的數量相符。紀錄中有 `FAILED` 或 `SKIPPED` 的項目要逐一回報。
 6. 還原：`organize-undo.ps1 -Log <紀錄> -Apply`。有任何項目沒有回到原位（失敗、找不到、原位置已有同名項目）時結束代碼為 1，要把這些項目告訴使用者。
 

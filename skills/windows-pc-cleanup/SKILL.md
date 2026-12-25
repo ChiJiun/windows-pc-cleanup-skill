@@ -121,7 +121,7 @@ See [references/cleanup-catalog.md](references/cleanup-catalog.md) for how to cl
 4. Only after the user agrees, run `organize-apply.ps1 -Plan <plan> -Apply`. The log and `organize-undo.ps1` are copied into a log folder inside the organized folder (named by `logFolder` in the rules file; `_整理紀錄` in the Chinese rules, `_organize-logs` in the English rules), so the changes can be undone even if the session folder is deleted.
    - Removed items go to the Recycle Bin by default; anything that will not fit is left in place and logged as `FAILED`. If every item must be restorable with `organize-undo.ps1`, add `-QuarantineDir <quarantine folder>`.
    - Items sent to the Recycle Bin are marked `(RecycleBin)` in the `Final` column of the organize log CSV; this marker is the same in every language. `organize-undo.ps1` still reads the legacy `(資源回收筒)` marker in older logs.
-   - Before a duplicate is removed, the script re-checks that the copy being kept still exists and still has identical content; otherwise the duplicate is skipped.
+   - Before a duplicate is removed, the script re-checks that the copy being kept still exists and still has identical content; otherwise the duplicate is skipped. Files that cannot be read (for example locked by another program) are not compared for duplicates and are left out of the plan; the output says how many.
 5. Verify: no loose files left at the top level, folder counts match the plan, and the Recycle Bin count matches. Report every `FAILED` or `SKIPPED` entry in the log to the user.
 6. Undo: `organize-undo.ps1 -Log <log> -Apply`. If any item does not make it back to its original location (failed, not found, or something with the same name is already there), the exit code is 1; tell the user which items those are.
 

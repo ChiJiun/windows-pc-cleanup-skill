@@ -70,11 +70,14 @@ function Add-Plan($Source, $Action, $Dest, $Reason, $Category, $Keep = '') {
     $handled[$Source] = $true
 }
 
-# 1) 內容完全相同的重複檔（先比大小、再比 SHA256），每組保留檔名最清楚的一份
+# 1) 內容完全相同的重複檔（先比大小、再比 SHA256），每組保留檔名最清楚的一份。
+# 讀不到的檔案（例如被其他程式鎖住）沒有 SHA256，不能互相當成相同：不參與比對，也不列入計畫、留在原地，最後只說明有幾個（不印檔名）
+$unreadCount = 0
 if ($rules.duplicates.recycle) {
     $score = { param($n) $s = 0.0; if ($n -match '\(\d+\)') { $s -= 10 }; if ($n -match '^(下載|download|untitled|未命名)') { $s -= 20 }; $s + $n.Length / 1000 }
     $files | Group-Object Length | Where-Object { $_.Count -gt 1 -and [int64]$_.Name -gt 0 } | ForEach-Object { $_.Group } |
-        ForEach-Object { [pscustomobject]@{ F = $_; H = (Get-PccFileSha256 -LiteralPath $_.FullName) } } |
+        ForEach-Object { [pscustomobject]@{ F = $_; H = (Get-PccFileSha256 -LiteralPath $_.FullName -ErrorAction SilentlyContinue) } } |
+        Where-Object { if ($_.H) { $true } else { $unreadCount++; $handled[$_.F.FullName] = $true; $false } } |
         Group-Object H | Where-Object Count -gt 1 | ForEach-Object {
             $sorted = @($_.Group | Sort-Object @{ Expression = { & $score $_.F.Name }; Descending = $true }, @{ Expression = { $_.F.Name } })
             $keep = $sorted[0].F
@@ -116,6 +119,7 @@ $plan | Where-Object Action -eq 'Move' | Group-Object Category | Sort-Object Nam
 Msg '— 送資源回收筒 —' '— Remove (Recycle Bin) —'
 $plan | Where-Object Action -eq 'Recycle' | Group-Object Category | ForEach-Object { "  {0,-24} {1,4}" -f $_.Name, $_.Count }
 if ($busyCount) { Msg "略過 $busyCount 個下載中或 $MinAgeMinutes 分鐘內剛修改過的項目（沒有列入計畫，等它們寫完再整理）。" "Skipped $busyCount items that are still downloading or were modified in the last $MinAgeMinutes minutes (not in the plan; organize them once they are finished)." }
+if ($unreadCount) { Msg "有 $unreadCount 個檔案讀不到（可能被其他程式鎖住），沒有參與重複比對，也沒有列入計畫，會留在原地。關閉使用它們的程式後可以再產生一次計畫。" "$unreadCount files could not be read (another program may have them locked); they were not compared for duplicates, are not in the plan and stay where they are. Close the program using them and create the plan again to include them." }
 $sens = @($plan | Where-Object { $_.Category -like "*$($rules.sensitiveTopic)" })
 # 敏感檔的檔名不印出來（避免進入對話紀錄），只提示數量與去處；請使用者自己打開計畫 CSV 查看
 if ($sens.Count) { Msg "⚠ 偵測到 $($sens.Count) 個疑似敏感檔（只比對檔名，未開啟），會集中到「$(Join-Path $rules.documentType $rules.sensitiveTopic)」。檔名請使用者自己在計畫 CSV 的 Category 欄查看。" "⚠ Found $($sens.Count) possibly sensitive files (matched by name only, not opened); they will be gathered in `"$(Join-Path $rules.documentType $rules.sensitiveTopic)`". Ask the user to check the names themselves in the Category column of the plan CSV." }

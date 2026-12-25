@@ -56,6 +56,8 @@ export function Wizard() {
   const [applyRuns, setApplyRuns] = useState<Record<string, ItemRun>>({});
   const [cleanError, setCleanError] = useState<string | null>(null);
   const [rescanning, setRescanning] = useState(false);
+  // 目前清單來自「重新掃描」時的掃描結果，用來提示腳本有沒有回報錯誤；重新掃描失敗時清單不變，這個也不變
+  const [rescanResult, setRescanResult] = useState<ToolResult | null>(null);
 
   // ---- 整理下載資料夾 ----
   const [orgRoot, setOrgRoot] = useState("");
@@ -112,6 +114,7 @@ export function Wizard() {
     setOverview(null);
     setTargets(null);
     setHealth(null);
+    setRescanResult(null);
     resetCleanup();
     setPlan(null);
     setPlanResult(null);
@@ -149,6 +152,7 @@ export function Wizard() {
       const r = await api.runTool("scan_cleanup_targets");
       if (r.ok) {
         setTargets(parseTargets(r.data));
+        setRescanResult(r);
         resetCleanup();
       } else {
         setCleanError(r.output || t("common.failedNoOutput"));
@@ -394,6 +398,9 @@ export function Wizard() {
                 </p>
               )}
 
+              <ErrorLinesNote result={rescanResult} />
+              {rescanResult && rescanResult.errorLines > 0 && <OutputBox text={rescanResult.output} />}
+
               <CleanupTable
                 targets={targets.targets}
                 selected={selected}
@@ -581,6 +588,8 @@ export function Wizard() {
                 {orgPhase === "planning" && <Spinner label={t("organize.planning")} />}
               </div>
 
+              <ErrorLinesNote result={planResult} />
+              {planResult && (!plan || planResult.errorLines > 0) && <OutputBox text={planResult.output} />}
               {plan && (
                 <>
                   {plan.rows.length === 0 ? (
@@ -604,8 +613,6 @@ export function Wizard() {
                   )}
                 </>
               )}
-              <ErrorLinesNote result={planResult} />
-              {planResult && !plan && <OutputBox text={planResult.output} />}
 
               {orgApply && orgApply.status !== "running" && (
                 <div className="result-block">

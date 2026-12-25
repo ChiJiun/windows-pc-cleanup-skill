@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 const EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup");
 const CLI_EXE: &str = env!("CARGO_BIN_EXE_pc-cleanup-cli");
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// 等一次回應的上限。只用來避免卡住時永遠等下去；電腦忙碌時光啟動 PowerShell 就可能要十幾秒，
+/// 會建立工作階段的呼叫要啟動兩次，所以留得寬一點（正常時不會等到這麼久）
+const TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 工作階段根資料夾指到暫存路徑（多數測試用到的工具不建立工作階段，資料夾不必存在；會建立工作階段的測試自己移除它）
 fn temp_sessions() -> std::path::PathBuf {

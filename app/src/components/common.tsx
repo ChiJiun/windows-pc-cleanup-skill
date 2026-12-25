@@ -62,7 +62,7 @@ export function StatusPill({ status, label }: { status: RunStatus; label?: strin
 export function ErrorLinesNote({ result }: { result: ToolResult | null | undefined }) {
   const { t } = useI18n();
   const note = errorLinesNote(t, result);
-  return note && <p className="muted small">{note}</p>;
+  return note && <p className="warn-text">{note}</p>;
 }
 
 /** 可展開的文字輸出（腳本輸出、錯誤訊息）。以純文字顯示，不解析 HTML。 */

@@ -16,12 +16,14 @@ export function ToolCard({ call, run }: { call: ToolCall; run?: ItemRun }) {
   const { t } = useI18n();
   const status = run?.status ?? "pending";
   const output = run?.result?.output ?? "";
+  const errorLines = run?.result?.errorLines ?? 0;
   const summaryLine = run?.error ?? output.trim().split("\n").filter(Boolean).slice(-1)[0] ?? "";
   const max = 20000;
   return (
     <details className="tool-card">
       <summary>
         <StatusPill status={status} />
+        {errorLines > 0 && <span className="warn-text">{t("chat.toolErrorLines", { n: errorLines })}</span>}
         <span className="tool-name">{toolLabel(t, call.name)}</span>
         <code className="tool-id">{call.name}</code>
         {call.arguments && Object.keys(call.arguments).length > 0 && (

@@ -95,8 +95,9 @@ const ERROR_PREFIX: &str = "ERROR: ";
 
 /// output 裡有幾行是用 ERROR_PREFIX 標記的錯誤。只看行首，一般輸出中間含「ERROR」字樣的行不算；
 /// 一筆錯誤的訊息有多行時只有第一行有標記，算一筆。
-/// 限制：標記和一般輸出混在同一份文字裡，腳本自己印出以「ERROR: 」開頭的行會被一起算進去（寧可多算，不會漏算；
-/// 目前內嵌的腳本自己沒有這種輸出，只有 log_action 會照印呼叫端給的文字）。
+/// 限制：標記和一般輸出混在同一份文字裡，腳本自己印出以「ERROR: 」開頭的行會被一起算進去
+///（目前內嵌的腳本自己沒有這種輸出，只有 log_action 會照印呼叫端給的文字）。
+/// 腳本自己攔下或隱藏的錯誤（try/catch、-ErrorAction SilentlyContinue）不在 output 裡，算不到。
 pub fn count_error_lines(output: &str) -> usize {
     // 訊息是空白、又在輸出最後時，run 的 trim_end 會去掉標記結尾的空白，只剩「ERROR:」
     output.lines().filter(|l| l.starts_with(ERROR_PREFIX) || *l == ERROR_PREFIX.trim_end()).count()

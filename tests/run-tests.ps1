@@ -312,11 +312,12 @@ try {
         $got = Get-PccFileSha256 -LiteralPath (Join-Path $hashDir $v[0])
         Assert ($got -ceq $v[1]) "$($v[0]) 的 SHA256 正確（$got）"
     }
-    # 其他程式正在寫入（允許共用）的檔案可以讀；獨佔鎖定的檔案讀不到：不回傳值、寫出一筆錯誤，加 -ErrorAction Stop 時丟出例外並帶原因
+    # 其他程式以寫入模式開著（允許共用）的檔案：預設讀不到（和 Get-FileHash 相同），-Share ReadWrite 才讀得到。
+    # 獨佔鎖定的檔案讀不到：不回傳值、寫出一筆錯誤，加 -ErrorAction Stop 時丟出例外並帶原因
     $hFile = Join-Path $hashDir 'million-a.bin'
     $hw = [IO.File]::Open($hFile, 'Open', 'ReadWrite', 'ReadWrite')
-    try { $got = Get-PccFileSha256 -LiteralPath $hFile } finally { $hw.Close() }
-    Assert ($got -like 'CDC76E5C*') '其他程式開著（允許共用）的檔案也算得出來'
+    try { $got = Get-PccFileSha256 -LiteralPath $hFile -Share ReadWrite; $gotDef = Get-PccFileSha256 -LiteralPath $hFile -ErrorAction SilentlyContinue } finally { $hw.Close() }
+    Assert ($got -like 'CDC76E5C*' -and $null -eq $gotDef) '其他程式以寫入模式開著（允許共用）的檔案：-Share ReadWrite 算得出來，預設算讀不到'
     $hw = [IO.File]::Open($hFile, 'Open', 'Read', 'None'); $hErr = $null; $hThrown = ''
     try {
         $got = Get-PccFileSha256 -LiteralPath $hFile -ErrorAction SilentlyContinue -ErrorVariable hErr
@@ -346,6 +347,22 @@ try {
     Assert ($lkOut -match '有 3 個檔案讀不到' -and $lkOut -notmatch 'a\.png|b\.pdf' -and $lkOutEn -match '3 files could not be read' -and $lkOutEn -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
     $lkLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s3') -Filter 'organize-log-*.csv')[0].FullName)
     Assert ($lkLog.Count -eq 1 -and $lkLog[0].Status -like 'FAILED*' -and $lkLog[0].Status -match '讀不到檔案' -and (Test-Path -LiteralPath (Join-Path $lkApply 's.txt')) -and -not (Test-Path -LiteralPath (Join-Path $lkQ 's.txt'))) "執行時兩邊的雜湊都讀不到：記為 FAILED，檔案留在原地（$($lkLog[0].Status)）"
+    # 其他程式以寫入模式開著、而且允許讀寫與搬移的檔案，內容可能還在變：整理端當成讀不到（和改用 Get-PccFileSha256 之前相同），不能移走
+    $wrRoot = Join-Path $work 'writing-dup'; $wrApply = Join-Path $work 'writing-apply'; $wrQ = Join-Path $work 'writing-q'; New-Item -ItemType Directory -Path $wrRoot, $wrApply | Out-Null
+    foreach ($n in 'w.txt', 'w (1).txt') { [IO.File]::WriteAllText((Join-Path $wrRoot $n), 'same-ok') }
+    foreach ($n in 'k1.txt', 's1.txt', 'k2.txt', 's2.txt') { [IO.File]::WriteAllText((Join-Path $wrApply $n), 'same-ok') }
+    $wrPlan = Join-Path $work 'writing-plan.csv'
+    @(foreach ($n in 1, 2) { [pscustomobject]@{ Source = (Join-Path $wrApply "s$n.txt"); Action = 'Recycle'; Dest = ''; Reason = ''; Category = ''; Keep = (Join-Path $wrApply "k$n.txt") } }) | Export-Csv -LiteralPath $wrPlan -NoTypeInformation -Encoding UTF8
+    # 第 1 組開著的是要移走的那份，第 2 組開著的是保留的那份
+    $locks = @(foreach ($f in (Join-Path $wrRoot 'w (1).txt'), (Join-Path $wrApply 's1.txt'), (Join-Path $wrApply 'k2.txt')) { [IO.File]::Open($f, 'Open', 'Write', 'ReadWrite, Delete') })
+    try {
+        $wrOut = Run 'organize-plan.ps1' @('-SessionDir', (Join-Path $work 'writing-s1'), '-Root', $wrRoot, '-MinAgeMinutes', '0')
+        Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'writing-s2'), '-Plan', $wrPlan, '-QuarantineDir', $wrQ, '-Apply') | Out-Null
+    } finally { foreach ($l in $locks) { $l.Close() } }
+    $wrRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s1') -Filter 'organize-plan-*.csv')[0].FullName)
+    Assert (@($wrRows | Where-Object { $_.Action -eq 'Recycle' -or $_.Source -like '*w (1).txt' }).Count -eq 0 -and $wrOut -match '有 1 個檔案讀不到') "其他程式以寫入模式開著的檔案不列為重複，也不列入計畫（$(@($wrRows | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
+    $wrLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s2') -Filter 'organize-log-*.csv')[0].FullName)
+    Assert ($wrLog.Count -eq 2 -and @($wrLog | Where-Object { $_.Status -like 'FAILED*' }).Count -eq 2 -and (Test-Path -LiteralPath (Join-Path $wrApply 's1.txt')) -and (Test-Path -LiteralPath (Join-Path $wrApply 's2.txt'))) "執行時其中一份正以寫入模式開著：記為 FAILED，檔案留在原地（$(@($wrLog | ForEach-Object { $_.Status.Substring(0, [math]::Min(6, $_.Status.Length)) }) -join ', ')）"
     # Windows PowerShell 5.1 繼承到 PowerShell 7 的模組路徑：用桌面版測試的假模組重現（只有資訊清單），PSModulePath 只設在子行程上
     $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $fakeMod = Join-Path $work 'fake-modules\Microsoft.PowerShell.Utility'; New-Item -ItemType Directory -Path $fakeMod -Force | Out-Null
@@ -371,9 +388,11 @@ try {
     $hOut2 = & $run51 "-File `"$(Join-Path $scripts 'organize-apply.ps1')`" -SessionDir `"$hSession`" -Plan `"$hPlan`" -QuarantineDir `"$(Join-Path $work 'hash-q')`" -Apply -Lang en"
     $hLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath $hSession -Filter 'organize-log-*.csv')[0].FullName)
     Assert ($hLog.Count -eq 3 -and @($hLog | Where-Object Status -ne 'OK').Count -eq 0) "這個環境下執行計畫全部成功（$(@($hLog | ForEach-Object Status) -join ', ')）$(if ($hOut2 -match 'FAILED') { $hOut2 })"
-    $hOut3 = & $run51 "-File `"$(Join-Path $scripts 'build-report.ps1')`" -SessionDir `"$hSession`" -Lang en"
+    # 報告只列出雜湊：工作階段資料夾裡有檔案正以寫入模式開著時也要算得出來
+    [IO.File]::WriteAllText((Join-Path $hSession 'live.txt'), 'abc'); $hw = [IO.File]::Open((Join-Path $hSession 'live.txt'), 'Open', 'Write', 'ReadWrite')
+    try { $hOut3 = & $run51 "-File `"$(Join-Path $scripts 'build-report.ps1')`" -SessionDir `"$hSession`" -Lang en" } finally { $hw.Close() }
     $hHtml = [IO.File]::ReadAllText((Join-Path $hSession 'report.html'), [Text.Encoding]::UTF8)
-    Assert ([regex]::Matches($hHtml, '<td><code>[0-9A-F]{64}</code></td>').Count -ge 2 -and $hHtml -notmatch '<td><code></code></td>' -and $hOut3 -notmatch 'CommandNotFound') '這個環境下報告裡每個檔案都有 SHA256'
+    Assert ([regex]::Matches($hHtml, '<td><code>[0-9A-F]{64}</code></td>').Count -ge 3 -and $hHtml -match 'BA7816BF8F01CFEA' -and $hHtml -notmatch '<td><code></code></td>' -and $hOut3 -notmatch 'CommandNotFound') '這個環境下報告裡每個檔案都有 SHA256（包含正以寫入模式開著的檔案）'
 
     Write-Host '== 還原失敗會被計入 =='
     $u = Join-Path $work 'undo'; New-Item -ItemType Directory -Path $u | Out-Null
@@ -1251,8 +1270,9 @@ try {
     $memHits = @($memCode | Where-Object { $_ -match $danger -or $_ -match '\.Kill\(|Stop-Process|taskkill|Set-Content|Out-File|Add-Content' })
     Assert ($memHits.Count -eq 0) "scan-memory.ps1 沒有結束程序、刪除或寫檔的指令（$($memHits -join ' | ')）"
     $marker = 'pcc-mem-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）
-    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 10; `$j++) { [void]`$l.Add((New-Object System.Threading.ManualResetEvent `$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
+    # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）。
+    # 每秒約 500 個；取樣 6 秒、門檻 300 個，電腦滿載、只跑到理想速度的一成時仍超過門檻
+    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 50; `$j++) { [void]`$l.Add([System.Threading.ManualResetEvent]::new(`$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
     $orphanPidFile = Join-Path $work 'orphan-pid.txt'
     # 孤兒程序的命令列放進各種寫法的使用者資料夾與假的 token，驗證 memory.json 會遮蔽
     $up = $env:USERPROFILE
@@ -1405,15 +1425,33 @@ try {
         @("tool $tkGhp arg", $tkGhp), @("tool $tkGho", $tkGho), @("git clone https://x/$tkPat", $tkPat), @("tool --flag $tkSk", $tkSk), @("slack $tkXox", $tkXox))
     foreach ($c in $maskCases2) { $m = Protect-PccCmd $c[0]; Assert ($m -notmatch [regex]::Escape($c[1]) -and $m -match '\*\*\*') "遮蔽機密：$($c[0] -replace [regex]::Escape($c[1]), '…')（$m）" }
     Assert ((Protect-PccCmd 'curl -u bob:hunter2pw https://x') -eq 'curl -u bob:*** https://x' -and (Protect-PccCmd 'mysql -uroot -phunter2pw db') -eq 'mysql -uroot -p*** db' -and (Protect-PccCmd "tool $tkGhp arg") -eq 'tool *** arg') '只遮機密的部分：帳號、網址與後面的參數保留'
+    # 參數名稱（或帶 pass、cookie 的程式名稱）後面緊接另一個參數時，後面那個參數的值不能露出來：每一條的 SECRETX 都要遮掉。
+    # 第一組是這個規則早期版本就會遮的寫法（新關鍵字不能讓它們退步）；第二組是後來才加的
+    $chainOld = 'sshpass -p SECRETX ssh h', 'C:\cygwin\bin\sshpass -p SECRETX ssh h', 'gopass --token SECRETX', 'keepass -p SECRETX', 'x --cookie-jar --token SECRETX', 'x --cookie-jar -p SECRETX', 'x --cookie-jar x -p SECRETX',
+        'x --pass-through --token SECRETX', 'x --pass --token SECRETX', 'gopass token SECRETX', 'x --cookie-jar password SECRETX', 'x --pass /token SECRETX', 'x --pass= --token SECRETX', 'cookie=token SECRETX', 'gopass --opt=-p SECRETX', 'x --pat --api-key "SECRETX y"',
+        # - 開頭的密碼、本身含關鍵字的密碼
+        'tool --password -SECRETX', 'tool --password -SECRETX next', 'tool --token --SECRETX', 'tool --password mySECRETX foo', 'tool --secret=-SECRETX', 'mysql -p -SECRETX',
+        # 各種寫法
+        'tool --token SECRETX', 'tool --token=SECRETX', 'tool --token = SECRETX', 'tool --token: SECRETX', 'tool /password:SECRETX', 'tool -password SECRETX', 'MY_TOKEN=SECRETX node x', '{"token": "SECRETX"}', "tool --pwd 'SECRETX y'", 'tool --passwd SECRETX',
+        'tool --client-secret SECRETX', 'tool --secret-key SECRETX', 'tool --apikey SECRETX', 'tool --api_key SECRETX', 'tool --access-key SECRETX', 'tool --private-key SECRETX', 'tool --auth SECRETX', 'tool --credential SECRETX', 'tool --bearer SECRETX', 'tool --tokens SECRETX',
+        'tool --token-file SECRETX', 'tool --no-auth --token SECRETX', 'curl -H "Authorization: Bearer SECRETX"', 'curl -H "Authorization: SECRETX"', 'git clone https://u:SECRETX@h/r', 'git clone https://SECRETX@h/r', 'mysql -p SECRETX', 'mysql -p "SECRETX y"'
+    $chainNew = 'sshpass -pSECRETX ssh h', 'sshpass -e mysql -uroot -pSECRETX', 'x --cookie-jar -u bob:SECRETX', 'x --cookie-jar --user bob:SECRETX', 'curl -sSu bob:SECRETX https://x', 'curl -fsSLubob:SECRETX https://x', 'curl -su "bob:SECRETX y" https://x',
+        '//registry.npmjs.org/:_authToken=SECRETX', 'npm config set _password=SECRETX', 'npm --_password=SECRETX', 'npm config set _auth=SECRETX',
+        'curl --token Cookie: a=b; c=SECRETX', 'x --cookie-jar -P SECRETX sqlcmd', 'x --cookie-jar -a SECRETX redis-cli'
+    foreach ($g in @(@($chainOld, '原本就會遮的寫法仍然會遮'), @($chainNew, '後來補上的寫法'))) {
+        $chainBad = @($g[0] | ForEach-Object { $m = Protect-PccCmd $_; if ($m -match 'SECRETX' -or $m -notmatch '\*\*\*') { "$_ → $m" } })
+        Assert ($chainBad.Count -eq 0) "$($g[1])：$($g[0].Count) 條都沒有露出機密（露出：$($chainBad -join ' | ')）"
+    }
+    Assert ((Protect-PccCmd 'sshpass -p SECRETX ssh h') -eq 'sshpass -p *** ssh h' -and (Protect-PccCmd 'gopass --token SECRETX ls') -eq 'gopass *** *** ls' -and (Protect-PccCmd 'tool --password "a token b" --x 1') -eq 'tool --password *** --x 1' -and (Protect-PccCmd 'curl -sSu bob:SECRETX https://x') -eq 'curl -sSu bob:*** https://x') '只遮參數名稱與值，後面的參數保留'
     # 一樣明顯不是機密的不遮：別的程式裡 -p 開頭的一般旗標、沒有密碼的 -u、一般的字（pass、bypass）、編碼的第幾遍、太短的 sk-／ghp_
     $keepCases2 = 'gcc -pthread -pipe -p8080 a.c', 'tool -p8080', 'mysql -u root db', 'mysql -P3306 -h host db', 'docker run -u 1000:1000 img', 'git push -u origin main', 'tool -u https://host:8080/x', 'tool -u C:\dir\x', 'curl -u bob https://x',
         'tool -ufoo:bar', 'git commit -m "first pass at parser"', 'tool --bypass cache', 'compass run x', 'cd C:\dev\pass store', 'tool --passes 3', 'ffmpeg -i a.mp4 -pass 1 -af "highpass=f=200, lowpass=f=3000" out.mp4', 'x264 --pass 2 in.y4m',
         'pwsh -NoProfile -File x.ps1', 'tool --path C:\x --pattern abc', 'tool task-0123456789-0123456789-abc', 'tool design=abc', 'python -m pip install passlib', 'git format-patch -1', 'tool sk-short', 'tool ghp_short',
-        '7z a a.7z -mx9 path\file', 'rar a -r a.rar path', 'redis-cli -h host ping', 'tool -a value', 'tool --author bob', 'grep -P "a+b" file', 'tool -P 5432'
+        '7z a a.7z -mx9 path\file', 'rar a -r a.rar path', 'redis-cli -h host ping', 'tool -a value', 'curl -sSu bob https://x', 'curl -sSLo out.txt https://x:8080/a', 'tar -xvu a:b', 'tool --author bob', 'grep -P "a+b" file', 'tool -P 5432'
     foreach ($k in $keepCases2) { $m = Protect-PccCmd $k; Assert ($m -eq $k) "不是機密的參數保持原樣：$k（$m）" }
-    # 命令列可以長達三萬多字：重複樣式很多的極端輸入也要很快處理完（比對時間不能隨長度平方成長）
+    # 命令列可以長達三萬多字：重複樣式很多的極端輸入也要很快處理完
     $swMask = [Diagnostics.Stopwatch]::StartNew()
-    foreach ($long in ('ab-' * 10000), ('pass-' * 6000), ('sk-' * 10000), ('token_' * 5000)) { [void](Protect-PccCmd $long) }
+    foreach ($long in ('ab-' * 10000), ('pass-' * 6000), ('sk-' * 10000), ('token_' * 5000), ('pass=' * 1000), ('token ' * 1000)) { [void](Protect-PccCmd $long) }
     $swMask.Stop()
     Assert ($swMask.Elapsed.TotalSeconds -lt 10) "三萬字、重複樣式很多的命令列，遮蔽在 10 秒內做完（$([math]::Round($swMask.Elapsed.TotalSeconds, 2)) 秒）"
     # Windows 服務（Session 0）同時看起來像 agent 或開發工具時，仍要提醒「不要直接結束」

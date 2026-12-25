@@ -288,13 +288,14 @@ function Get-PccFileSha256 {
     # 檔案的 SHA256（大寫十六進位，和 Get-FileHash 的 Hash 欄位格式相同），用來取代 Get-FileHash：
     # Windows PowerShell 5.1 繼承到 PowerShell 7 的 PSModulePath 時會載入 PS 7 的 Microsoft.PowerShell.Utility，Get-FileHash 就變成找不到。
     # 讀不到檔案時和 Get-FileHash 一樣寫出一筆不中斷的錯誤、不回傳值；加 -ErrorAction Stop 則丟出例外。
+    # -Share：開檔時允許其他程式做什麼。預設 Read 和 Get-FileHash 相同：其他程式以寫入模式開著的檔案算讀不到，
+    #   整理檔案（organize-*.ps1）靠這一點避免移走還在寫入的檔案。只是列出雜湊的報告才用 ReadWrite（例如正在寫入的紀錄檔）。
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$LiteralPath)
+    param([Parameter(Mandatory)][string]$LiteralPath, [System.IO.FileShare]$Share = [System.IO.FileShare]::Read)
     $stream = $null; $sha = $null
     try {
         $full = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LiteralPath)
-        # 只讀；允許其他程式同時讀寫（例如正在寫入的紀錄檔）
-        $stream = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $stream = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $Share)
         # 5.1 的 SHA256Managed 在開啟 FIPS 原則的電腦上不能用，優先用系統提供的實作（和 Get-FileHash 相同）
         $csp = 'System.Security.Cryptography.SHA256CryptoServiceProvider' -as [type]
         $sha = if ($csp) { $csp::new() } else { [System.Security.Cryptography.SHA256]::Create() }

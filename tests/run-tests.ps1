@@ -940,8 +940,8 @@ try {
         Assert ($tq3.Code -eq 0) "docker 查詢失敗時，用桌面版的方式執行，結束代碼仍是 0（$($tq3.Code)）"
         Assert ($ids3 -and $ids3 -eq $ids2 -and $null -ne $tqJson3.recycleBin) "docker 查詢失敗時其他項目完整（$ids3）"
         Assert ($tqJson3.dockerStatus -eq 'no-result' -and $null -eq $tqJson3.docker -and $tq3.Output -match 'Docker: 有安裝，但查不到用量' -and $tq3.Output -notmatch 'ERROR:') "docker 查詢失敗時 dockerStatus 是 no-result，文字輸出說明沒有結果、不當成錯誤（$($tqJson3.dockerStatus)）"
-        # PATH 裡沒有 docker
-        $env:Path = $sysPath; $tqSession4 = Join-Path $work 'tq-session4'
+        # PATH 裡沒有 docker：PATH 只留一個空資料夾（GitHub 的 Windows runner 把 docker.exe 放在 System32，不能留系統資料夾）
+        $env:Path = $tqTemp; $tqSession4 = Join-Path $work 'tq-session4'
         $tq4 = RunWrapped 'scan-cleanup-targets.ps1' "-SessionDir '$tqSession4' -SkipToolQueries -Lang en"
         $tqJson4 = Read-PccJson (Join-Path $tqSession4 'cleanup-targets.json')
         # 只看 Docker 那一行：使用者資料夾裡的連結名稱在中文系統上本來就是中文

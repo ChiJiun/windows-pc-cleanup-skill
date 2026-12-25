@@ -90,6 +90,18 @@ pub fn ps_quote(s: &str) -> String {
     out
 }
 
+/// 錯誤記錄在 output 裡的行首標記（build_command 與 run 加上），count_error_lines 依它計數
+const ERROR_PREFIX: &str = "ERROR: ";
+
+/// output 裡有幾行是用 ERROR_PREFIX 標記的錯誤。只看行首，一般輸出中間含「ERROR」字樣的行不算；
+/// 一筆錯誤的訊息有多行時只有第一行有標記，算一筆。
+/// 限制：標記和一般輸出混在同一份文字裡，腳本自己印出以「ERROR: 」開頭的行會被一起算進去（寧可多算，不會漏算；
+/// 目前內嵌的腳本自己沒有這種輸出，只有 log_action 會照印呼叫端給的文字）。
+pub fn count_error_lines(output: &str) -> usize {
+    // 訊息是空白、又在輸出最後時，run 的 trim_end 會去掉標記結尾的空白，只剩「ERROR:」
+    output.lines().filter(|l| l.starts_with(ERROR_PREFIX) || *l == ERROR_PREFIX.trim_end()).count()
+}
+
 fn build_command(script: &Path, args: &[PsArg]) -> String {
     let mut cmd = String::from(
         "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $global:LASTEXITCODE=0; & ",
@@ -107,9 +119,9 @@ fn build_command(script: &Path, args: &[PsArg]) -> String {
         }
     }
     // 所有串流合併成文字輸出；錯誤記錄加上前綴，方便前端與模型辨識
-    cmd.push_str(
-        " *>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { 'ERROR: ' + $_.ToString() } else { $_ | Out-String -Width 300 -Stream } }; exit $global:LASTEXITCODE",
-    );
+    cmd.push_str(&format!(
+        " *>&1 | ForEach-Object {{ if ($_ -is [System.Management.Automation.ErrorRecord]) {{ '{ERROR_PREFIX}' + $_.ToString() }} else {{ $_ | Out-String -Width 300 -Stream }} }}; exit $global:LASTEXITCODE"
+    ));
     cmd
 }
 
@@ -165,7 +177,7 @@ pub fn run(root: &Path, script: &str, args: &[PsArg]) -> Result<RunOutput, Strin
         if !output.is_empty() {
             output.push('\n');
         }
-        output.push_str("ERROR: ");
+        output.push_str(ERROR_PREFIX);
         output.push_str(&err);
     }
     Ok(RunOutput { exit_code: out.status.code().unwrap_or(-1), output })
@@ -198,5 +210,35 @@ mod tests {
     fn clixml_errors_are_extracted() {
         let s = "#< CLIXML\r\n<Objs><S S=\"Error\">bad &amp; worse_x000D__x000A_</S></Objs>";
         assert_eq!(clean_stderr(s), "bad & worse");
+    }
+
+    #[test]
+    fn error_lines_are_counted_by_the_wrapper_prefix() {
+        assert_eq!(count_error_lines(""), 0);
+        assert_eq!(count_error_lines("Plan: x.csv\n  Images    2"), 0);
+        // 一般輸出剛好含 ERROR 字樣、但不是行首的標記
+        assert_eq!(count_error_lines("0 ERROR: found\n  ERROR: indented\nERRORS: 3\nERROR 5\nerror: lower case\nERROR:no space"), 0);
+        // 多筆錯誤夾在一般輸出之間；一筆錯誤的訊息有多行時算一筆
+        assert_eq!(count_error_lines("ERROR: first\nok line\nERROR: second\n  detail of second\nERROR: "), 3);
+        // 空白訊息在最後一行，結尾空白被 trim_end 去掉
+        assert_eq!(count_error_lines("ok\nERROR:"), 1);
+    }
+
+    /// 真的用 Windows PowerShell 執行：腳本寫出非終止錯誤後正常結束（結束代碼 0），錯誤有被標記與計數；
+    /// 用 throw 中止時（結束代碼不是 0）錯誤來自 stderr，也算一筆
+    #[test]
+    fn run_marks_non_terminating_errors() {
+        let root = std::env::temp_dir().join(format!("pcc-scripts-test-{}", std::process::id()));
+        fs::create_dir_all(scripts_dir(&root)).unwrap();
+        fs::write(scripts_dir(&root).join("mixed.ps1"), "'start ERROR: not an error'\r\nWrite-Error 'one'\r\n'middle'\r\nWrite-Error \"two`nsecond line\"\r\n'end'\r\n").unwrap();
+        fs::write(scripts_dir(&root).join("clean.ps1"), "'ok'\r\n").unwrap();
+        fs::write(scripts_dir(&root).join("throws.ps1"), "'ok'\r\nthrow 'stop here'\r\n").unwrap();
+        let (mixed, clean, throws) = (run(&root, "mixed.ps1", &[]).unwrap(), run(&root, "clean.ps1", &[]).unwrap(), run(&root, "throws.ps1", &[]).unwrap());
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!((mixed.exit_code, count_error_lines(&mixed.output)), (0, 2), "{}", mixed.output);
+        assert!(mixed.output.ends_with("end"), "{}", mixed.output);
+        assert_eq!((clean.exit_code, count_error_lines(&clean.output)), (0, 0), "{}", clean.output);
+        assert_ne!(throws.exit_code, 0);
+        assert_eq!(count_error_lines(&throws.output), 1, "{}", throws.output);
     }
 }

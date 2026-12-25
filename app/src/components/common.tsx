@@ -1,6 +1,7 @@
 // 小型共用元件：錯誤訊息、提示、狀態標籤、輸出區塊、讀取中圖示。
 import type { ReactNode } from "react";
-import type { RunStatus } from "../cleanup";
+import type { ToolResult } from "../api";
+import { errorLinesNote, type RunStatus } from "../cleanup";
 import { useI18n, type MsgKey } from "../i18n";
 
 export function ErrorBanner({ message, onClose }: { message: string | null; onClose?: () => void }) {
@@ -55,6 +56,13 @@ export function StatusPill({ status, label }: { status: RunStatus; label?: strin
       {label ?? t(STATUS_KEY[status])}
     </span>
   );
+}
+
+/** 腳本有回報錯誤時顯示一行提示，不影響流程；沒有錯誤時不顯示 */
+export function ErrorLinesNote({ result }: { result: ToolResult | null | undefined }) {
+  const { t } = useI18n();
+  const note = errorLinesNote(t, result);
+  return note && <p className="muted small">{note}</p>;
 }
 
 /** 可展開的文字輸出（腳本輸出、錯誤訊息）。以純文字顯示，不解析 HTML。 */

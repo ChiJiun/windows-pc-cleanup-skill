@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ChatMessage, ProviderPreset, Settings, ToolCall, ToolResult } from "../api";
 import { api } from "../backend";
-import { runStatusOf, type ItemRun } from "../cleanup";
+import { errorLinesNote, runStatusOf, type ItemRun } from "../cleanup";
 import { Markdown } from "../components/Markdown";
 import { ToolCard } from "../components/ToolCard";
 import { ErrorBanner, Notice, Spinner } from "../components/common";
@@ -60,6 +60,8 @@ export function Chat({ settings, presets, hasKey, onGoSettings }: Props) {
     const head: string[] = [];
     if (r.cancelled) head.push(t("chat.cancelledForModel"));
     head.push(`ok=${r.ok} exitCode=${r.exitCode}`);
+    const note = errorLinesNote(t, r);
+    if (note) head.push(note);
     const out = r.output ?? "";
     const body = out.length > TOOL_OUTPUT_LIMIT ? out.slice(0, TOOL_OUTPUT_LIMIT) + "\n" + t("chat.truncatedForModel") : out;
     return head.join("\n") + "\n" + body;

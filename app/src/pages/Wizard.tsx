@@ -19,7 +19,7 @@ import {
 import { CleanupTable } from "../components/CleanupTable";
 import { PlanTable } from "../components/PlanTable";
 import { DriveList, FindingList, OverviewInfo } from "../components/SystemSummary";
-import { ErrorBanner, Notice, OutputBox, Spinner, StatusPill } from "../components/common";
+import { ErrorBanner, ErrorLinesNote, Notice, OutputBox, Spinner, StatusPill } from "../components/common";
 import { dirname, errorText, formatBytes, formatSeconds, isObject } from "../format";
 import { toolLabel, useI18n } from "../i18n";
 
@@ -69,7 +69,7 @@ export function Wizard() {
   const [reportBusy, setReportBusy] = useState(false);
   const [reportPath, setReportPath] = useState<string | null>(null);
   const [sessionDir, setSessionDir] = useState<string | null>(null);
-  const [reportOutput, setReportOutput] = useState<string>("");
+  const [reportResult, setReportResult] = useState<ToolResult | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
 
   const scanning = scanState === "scanning";
@@ -118,7 +118,7 @@ export function Wizard() {
     setOrgApply(null);
     setOrgPhase("idle");
     setReportPath(null);
-    setReportOutput("");
+    setReportResult(null);
 
     let aborted = false;
     for (const tool of SCAN_ORDER) {
@@ -273,7 +273,7 @@ export function Wizard() {
     setReportBusy(true);
     try {
       const r = await api.runTool("build_report");
-      setReportOutput(r.output);
+      setReportResult(r);
       const path = isObject(r.data) && typeof r.data.reportPath === "string" ? r.data.reportPath : null;
       if (r.ok && path) {
         setReportPath(path);
@@ -341,6 +341,7 @@ export function Wizard() {
                     )}
                   </div>
                   {s.error && <div className="error-text pre-wrap">{s.error}</div>}
+                  <ErrorLinesNote result={s.result} />
                   {s.result && <OutputBox text={s.result.output} />}
                 </li>
               );
@@ -488,6 +489,7 @@ export function Wizard() {
                                   <div className="muted small">{t("cleanup.excluded")}</div>
                                 )}
                                 {run?.error && <div className="error-text small pre-wrap">{run.error}</div>}
+                                <ErrorLinesNote result={run?.result} />
                                 {run?.result && <OutputBox text={run.result.output} />}
                               </td>
                             </tr>
@@ -602,6 +604,7 @@ export function Wizard() {
                   )}
                 </>
               )}
+              <ErrorLinesNote result={planResult} />
               {planResult && !plan && <OutputBox text={planResult.output} />}
 
               {orgApply && orgApply.status !== "running" && (
@@ -616,6 +619,7 @@ export function Wizard() {
                   ) : (
                     <Notice kind="error">{orgApply.error ?? t("organize.failed")}</Notice>
                   )}
+                  <ErrorLinesNote result={orgApply.result} />
                   {orgApply.result && <OutputBox text={orgApply.result.output} open={orgApply.status === "ok"} />}
                 </div>
               )}
@@ -654,7 +658,8 @@ export function Wizard() {
               {reportPath}
             </p>
           )}
-          {reportOutput && <OutputBox text={reportOutput} />}
+          <ErrorLinesNote result={reportResult} />
+          {reportResult && <OutputBox text={reportResult.output} />}
           <ErrorBanner message={reportError} onClose={() => setReportError(null)} />
         </section>
       )}

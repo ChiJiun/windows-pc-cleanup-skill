@@ -343,6 +343,70 @@ fn embedded_scripts_do_not_inherit_the_callers_ps_module_path() {
     let report = std::fs::read_to_string(std::path::Path::new(&session).join("report.html")).unwrap();
     let has_sha256 = report.split("<code>").any(|part| part.split("</code>").next().is_some_and(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())));
     assert!(has_sha256, "報告裡沒有 SHA256");
+    // organize_plan 用同一個指令比對內容，找出重複檔（Get-FileHash 用不了時一個也找不到，工具仍回 ok: true）
+    let root = duplicate_files(&base);
+    let (v, code) = run(&["organize_plan", "--session", &session, "--json", &json!({ "root": root }).to_string()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["errorLines"], 0, "{v}");
+    assert_eq!(duplicate_rows(&v), 1, "{v}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 在 base 底下建立一個放了兩份相同內容檔案的資料夾，給 organize_plan 用。
+/// 修改時間設在一天前：organize-plan.ps1 不處理最近 10 分鐘內修改過的檔案
+fn duplicate_files(base: &std::path::Path) -> std::path::PathBuf {
+    let root = base.join("to-organize");
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["photo.jpg", "photo (1).jpg"] {
+        let mut f = std::fs::File::create(root.join(name)).unwrap();
+        f.write_all(b"same content").unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(24 * 3600)).unwrap();
+    }
+    // root 不接受含 ~ 的路徑；CI 的暫存資料夾可能是 8.3 短檔名
+    long_path(&root)
+}
+
+/// organize_plan 的結果中，因為內容重複而要移除的列數（Keep 是保留的那一份，只有重複檔才有）
+fn duplicate_rows(v: &Value) -> usize {
+    v["data"]["rows"].as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|r| r["Action"] == "Recycle" && r["Keep"].as_str().is_some_and(|k| k.ends_with("photo.jpg"))).count()
+}
+
+/// 腳本遇到非終止錯誤、但結束代碼仍是 0 時，呼叫端要看得出來：CLI 的 errorLines、MCP 的 _meta.errorLines 與文字說明；
+/// ok、isError 與結束代碼不變。
+/// 做法：用不共用的方式開著其中一個檔案，organize_plan 算雜湊時 Get-FileHash 會寫出一筆非終止錯誤
+#[test]
+fn script_errors_are_counted_when_the_tool_still_succeeds() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let base = std::env::temp_dir().join(format!("pcc-agent-errlines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = duplicate_files(&base);
+    let sessions = base.join("sessions");
+    let args = json!({ "root": root });
+    let plan = || -> (Value, i32) {
+        let out = Command::new(CLI_EXE).args(["organize_plan", "--json", &args.to_string(), "--lang", "en"]).env("PCC_SESSIONS_ROOT", &sessions).stdin(Stdio::null()).output().unwrap();
+        (serde_json::from_slice(&out.stdout).unwrap(), out.status.code().unwrap())
+    };
+    let mut m = Mcp::start_in(&sessions);
+    m.request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }));
+
+    // 沒有錯誤：找得到重複檔，errorLines 是 0，MCP 文字沒有多出說明
+    let (v, code) = plan();
+    assert_eq!((code, &v["ok"], &v["errorLines"], duplicate_rows(&v)), (0, &json!(true), &json!(0), 1), "{v}");
+    let r = m.request(2, "tools/call", json!({ "name": "organize_plan", "arguments": args }));
+    assert_eq!((&r["result"]["isError"], &r["result"]["_meta"]["errorLines"]), (&json!(false), &json!(0)), "{r}");
+    assert!(!r["result"]["content"][0]["text"].as_str().unwrap().contains("error(s)"), "{r}");
+
+    // 有一筆錯誤：工具仍然成功，但重複檔沒有被找出來
+    let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("photo (1).jpg")).unwrap();
+    let (v, code) = plan();
+    let r = m.request(3, "tools/call", json!({ "name": "organize_plan", "arguments": args }));
+    drop(locked);
+    m.close();
+    assert_eq!((code, &v["ok"], &v["exitCode"], &v["errorLines"], duplicate_rows(&v)), (0, &json!(true), &json!(0), &json!(1), 0), "{v}");
+    assert_eq!(v["output"].as_str().unwrap().lines().filter(|l| l.starts_with("ERROR: ")).count(), 1, "{v}");
+    assert_eq!((&r["result"]["isError"], &r["result"]["_meta"]["errorLines"]), (&json!(false), &json!(1)), "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("[note] The script reported 1 error(s)") && text.contains("\nERROR: ") && text.contains("[data]"), "{text}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -384,6 +448,8 @@ fn tools_that_need_session_content_do_not_create_a_session() {
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(v["error"].as_str().unwrap().contains("Run scan_cleanup_targets first"), "{v}");
     assert!(v["sessionDir"].is_null(), "{v}");
+    // 工具沒有執行：輸出形狀維持不變，沒有 errorLines
+    assert!(v.get("errorLines").is_none(), "{v}");
     assert!(!sessions.exists(), "sessions folder was created");
 }
 

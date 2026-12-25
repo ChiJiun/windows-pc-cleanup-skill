@@ -2,7 +2,7 @@
 import type { ToolCall } from "../api";
 import type { ItemRun } from "../cleanup";
 import { useI18n, toolLabel } from "../i18n";
-import { StatusPill } from "./common";
+import { ErrorLinesNote, StatusPill } from "./common";
 
 function argsSummary(args: Record<string, unknown>): string {
   const parts = Object.entries(args).map(([k, v]) => {
@@ -32,6 +32,7 @@ export function ToolCard({ call, run }: { call: ToolCall; run?: ItemRun }) {
         <div className="small muted">{t("chat.toolArgs")}</div>
         <pre>{JSON.stringify(call.arguments ?? {}, null, 2)}</pre>
         {run?.result?.cancelled && <p className="small">{t("chat.toolCancelledNote")}</p>}
+        <ErrorLinesNote result={run?.result} />
         {summaryLine && (
           <>
             <div className="small muted">{t("chat.toolResult")}</div>

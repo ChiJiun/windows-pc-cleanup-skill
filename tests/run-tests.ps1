@@ -15,6 +15,14 @@ function Run([string]$name, [string[]]$argv) {
     if ($LASTEXITCODE -ne 0) { Write-Host "  （$name 結束代碼 $LASTEXITCODE）`n$out" -ForegroundColor Yellow }
     $out
 }
+# 和桌面版（app/src-tauri/src/scripts.rs 的 build_command）相同的方式執行腳本並取得結束代碼：用 -File 執行時結束代碼一律是 0，
+# 抓不到「外部指令殘留的 $LASTEXITCODE 變成腳本的結束代碼」。$argText 是直接接在腳本後面的參數文字
+function RunWrapped([string]$name, [string]$argText) {
+    $ErrorActionPreference = 'Continue'
+    $cmd = "`$ProgressPreference='SilentlyContinue'; `$global:LASTEXITCODE=0; & '" + (Join-Path $scripts $name).Replace("'", "''") + "' $argText *>&1 | ForEach-Object { if (`$_ -is [System.Management.Automation.ErrorRecord]) { 'ERROR: ' + `$_.ToString() } else { `$_ | Out-String -Width 300 -Stream } }; exit `$global:LASTEXITCODE"
+    $o = & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))) 2>&1 | Out-String
+    [pscustomobject]@{ Code = $LASTEXITCODE; Output = $o }
+}
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("pcc-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -31,6 +39,36 @@ try {
     $rules = Read-PccJson (Join-Path $repo 'skills\windows-pc-cleanup\assets\organize-rules.default.json')
     Assert ($null -ne $rules -and $rules.topics.Count -gt 0) '預設整理規則是合法 JSON'
     foreach ($t in $rules.topics) { try { [void]('x' -match $t.pattern); $ok = $true } catch { $ok = $false }; Assert $ok "主題「$($t.name)」的 pattern 是合法正規表示式" }
+
+    Write-Host '== 外部程式的結束代碼不會變成腳本的結束代碼 =='
+    # 直接執行外部程式（程式名稱、完整路徑的 .exe、或不是 script block 的 & $變數）的腳本，必須在最後一次執行之後把 $global:LASTEXITCODE 設回 0；
+    # 否則指令失敗（例如 Docker 沒有啟動）時，腳本正常跑完也會被桌面版判成失敗。改用 Process 物件執行的不受影響
+    $nativeFound = 0
+    foreach ($f in Get-ChildItem $scripts -Filter *.ps1) {
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$null)
+        # 只走訪語法樹一次（大型腳本的節點很多，每種節點各走一次會很慢）
+        $nodes = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -or $n -is [System.Management.Automation.Language.AssignmentStatementAst] -or $n -is [System.Management.Automation.Language.ParameterAst] -or $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $local = @{ Msg = $true }; $blocks = @{}
+        foreach ($n in $nodes) {
+            if ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $local[$n.Name] = $true }
+            elseif ($n -is [System.Management.Automation.Language.AssignmentStatementAst]) { if ($n.Right.Extent.Text.StartsWith('{')) { $blocks[$n.Left.Extent.Text] = $true } }
+            elseif ($n -is [System.Management.Automation.Language.ParameterAst] -and $n.Extent.Text -match '^\[scriptblock\]') { $blocks[$n.Name.Extent.Text] = $true }
+        }
+        $native = @(foreach ($n in $nodes) {
+            if ($n -isnot [System.Management.Automation.Language.CommandAst]) { continue }
+            $first = $n.CommandElements[0]; $cn = $n.GetCommandName()
+            $isNative = if ($first -is [System.Management.Automation.Language.VariableExpressionAst]) { -not $blocks.ContainsKey($first.Extent.Text) }
+                elseif ($cn) { $cn -match '\.(exe|cmd|bat|com)$' -or ($cn -notmatch '-' -and -not $local.ContainsKey($cn) -and -not (Test-Path -LiteralPath "Alias:\$cn")) }
+                else { $first.Extent.Text -notmatch '\.ps1"?$' }
+            if ($isNative) { $n }
+        })
+        if (-not $native.Count) { continue }
+        $nativeFound++
+        $lastNative = ($native | ForEach-Object { $_.Extent.EndOffset } | Measure-Object -Maximum).Maximum
+        $reset = @($ast.EndBlock.Statements | Where-Object { $_.Extent.StartOffset -gt $lastNative -and $_.Extent.Text -match '^\$global:LASTEXITCODE\s*=\s*0$' }).Count
+        Assert ($reset -ge 1) "$($f.Name) 直接執行外部程式（$(@($native | ForEach-Object { ($_.Extent.Text -split '\s')[0..1] -join ' ' } | Select-Object -Unique) -join '、')），最後有重設 LASTEXITCODE"
+    }
+    Assert ($nativeFound -ge 2) "上面的檢查確實找得到直接執行外部程式的腳本（$nativeFound 支）"
 
     Write-Host '== 版本號一致 =='
     $versions = [ordered]@{
@@ -146,6 +184,9 @@ try {
     Run 'organize-plan.ps1' @('-SessionDir', $session, '-Root', $dl, '-MinAgeMinutes', '0') | Out-Null
     $planFile = (Get-ChildItem $session -Filter 'organize-plan-*.csv' | Select-Object -First 1).FullName
     $plan = @(Import-Csv $planFile)
+    # Windows PowerShell 5.1 的 Export-Csv 預設會在第一行寫 #TYPE；計畫與紀錄 CSV 的第一行必須是欄位列，其他工具才能直接讀
+    $planHead = "$(@(Get-Content -LiteralPath $planFile -TotalCount 1 -Encoding UTF8)[0])"
+    Assert ($planHead -notmatch '#TYPE' -and $planHead -match '^"?Source"?,"?Action"?,"?Dest"?,') "計畫 CSV 的第一行是欄位列，沒有 #TYPE（$planHead）"
     $byName = @{}; foreach ($p in $plan) { $byName[(Split-Path $p.Source -Leaf)] = $p }
     Assert ($byName['report (1).pdf'].Action -eq 'Recycle') '重複檔保留較好的檔名、移除「(1)」'
     Assert ($byName['report.pdf'].Action -eq 'Move') '重複檔的保留者被搬移'
@@ -167,6 +208,8 @@ try {
     Assert (Test-Path (Join-Path $dl '_整理紀錄\organize-undo.ps1')) '整理目標底下留有還原腳本'
     $logFile = (Get-ChildItem (Join-Path $dl '_整理紀錄') -Filter 'organize-log-*.csv' | Select-Object -First 1).FullName
     Assert (@(Import-Csv $logFile | Where-Object Status -ne 'OK').Count -eq 0) '所有項目都成功'
+    $logHead = "$(@(Get-Content -LiteralPath $logFile -TotalCount 1 -Encoding UTF8)[0])"
+    Assert ($logHead -notmatch '#TYPE' -and $logHead -match '^"?Source"?,"?Action"?,"?Final"?,"?Status"?,') "紀錄 CSV 的第一行是欄位列，沒有 #TYPE（$logHead）"
 
     & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dl '_整理紀錄\organize-undo.ps1') -Log $logFile -Apply | Out-Null
     Remove-Item -LiteralPath (Join-Path $dl '_整理紀錄') -Recurse -Force
@@ -257,6 +300,103 @@ try {
     $dupLog = Import-Csv (Get-ChildItem $dupSession -Filter 'organize-log-*.csv' | Select-Object -First 1).FullName
     Assert (($dupLog | Where-Object { $_.Source -like '*a (1).txt' }).Status -like 'SKIPPED*') '內容已不同時略過，不移除'
     Assert (Test-Path (Join-Path $dup 'a (1).txt')) '被略過的重複檔仍在原位'
+
+    Write-Host '== SHA256 不依賴 Get-FileHash =='
+    # 預期值是 FIPS 180 公開的測試向量：空字串、abc、一百萬個 a（大於讀檔的緩衝區）
+    $hashDir = Join-Path $work 'hash'; New-Item -ItemType Directory -Path $hashDir | Out-Null
+    $enc = [Text.Encoding]::ASCII
+    [IO.File]::WriteAllBytes((Join-Path $hashDir 'empty.bin'), (New-Object byte[] 0))
+    [IO.File]::WriteAllBytes((Join-Path $hashDir '測試 [1] 檔案.txt'), $enc.GetBytes('abc'))
+    [IO.File]::WriteAllBytes((Join-Path $hashDir 'million-a.bin'), $enc.GetBytes('a' * 1000000))
+    foreach ($v in @(@('empty.bin', 'E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855'), @('測試 [1] 檔案.txt', 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'), @('million-a.bin', 'CDC76E5C9914FB9281A1C7E284D73E67F1809A48A497200E046D39CCC7112CD0'))) {
+        $got = Get-PccFileSha256 -LiteralPath (Join-Path $hashDir $v[0])
+        Assert ($got -ceq $v[1]) "$($v[0]) 的 SHA256 正確（$got）"
+    }
+    # 其他程式以寫入模式開著（允許共用）的檔案：預設讀不到（和 Get-FileHash 相同），-Share ReadWrite 才讀得到。
+    # 獨佔鎖定的檔案讀不到：不回傳值、寫出一筆錯誤，加 -ErrorAction Stop 時丟出例外並帶原因
+    $hFile = Join-Path $hashDir 'million-a.bin'
+    $hw = [IO.File]::Open($hFile, 'Open', 'ReadWrite', 'ReadWrite')
+    try { $got = Get-PccFileSha256 -LiteralPath $hFile -Share ReadWrite; $gotDef = Get-PccFileSha256 -LiteralPath $hFile -ErrorAction SilentlyContinue } finally { $hw.Close() }
+    Assert ($got -like 'CDC76E5C*' -and $null -eq $gotDef) '其他程式以寫入模式開著（允許共用）的檔案：-Share ReadWrite 算得出來，預設算讀不到'
+    $hw = [IO.File]::Open($hFile, 'Open', 'Read', 'None'); $hErr = $null; $hThrown = ''
+    try {
+        $got = Get-PccFileSha256 -LiteralPath $hFile -ErrorAction SilentlyContinue -ErrorVariable hErr
+        try { Get-PccFileSha256 -LiteralPath $hFile -ErrorAction Stop | Out-Null } catch { $hThrown = $_.Exception.Message }
+    } finally { $hw.Close() }
+    Assert ($null -eq $got -and @($hErr).Count -ge 1 -and $hThrown -match 'million-a\.bin') "獨佔鎖定的檔案：沒有值、有錯誤；-ErrorAction Stop 時丟出例外（$hThrown）"
+    # 讀不到的檔案沒有雜湊，不能互相當成「內容完全相同」。鎖住三個檔案：兩個同大小但內容不同，第三個大小不同（和另一個沒鎖的檔案同大小）。
+    # 用只允許刪除／改名的共用模式開檔：雜湊讀不到，但搬移本身會成功，所以執行端如果誤判成相同，檔案真的會被移走
+    $lkRoot = Join-Path $work 'locked-dup'; New-Item -ItemType Directory -Path $lkRoot | Out-Null
+    foreach ($p in @(@('a.png', 'AAAA'), @('b.pdf', 'BBBB'), @('c.pdf', 'CCCCCC'), @('d.pdf', 'DDDDDD'), @('e.txt', 'same-ok'), @('e (1).txt', 'same-ok'))) { [IO.File]::WriteAllText((Join-Path $lkRoot $p[0]), $p[1]) }
+    $lkNames = 'a.png', 'b.pdf', 'c.pdf'
+    $lkApply = Join-Path $work 'locked-apply'; New-Item -ItemType Directory -Path $lkApply | Out-Null
+    foreach ($n in 'k.txt', 's.txt') { [IO.File]::WriteAllText((Join-Path $lkApply $n), $n) }
+    $lkPlan = Join-Path $work 'locked-plan.csv'; $lkQ = Join-Path $work 'locked-q'
+    @([pscustomobject]@{ Source = (Join-Path $lkApply 's.txt'); Action = 'Recycle'; Dest = ''; Reason = ''; Category = ''; Keep = (Join-Path $lkApply 'k.txt') }) | Export-Csv -LiteralPath $lkPlan -NoTypeInformation -Encoding UTF8
+    $locks = @(foreach ($f in @($lkNames | ForEach-Object { Join-Path $lkRoot $_ }) + @('k.txt', 's.txt' | ForEach-Object { Join-Path $lkApply $_ })) { [IO.File]::Open($f, 'Open', 'ReadWrite', 'Delete') })
+    try {
+        # 說明是用錯誤寫出的。用 Run 執行時，5.1 會把子行程的錯誤訊息切段、中間插入位置資訊（切在哪裡依腳本路徑長度而定），所以用桌面版的方式執行
+        $lkWrap = RunWrapped 'organize-plan.ps1' "-SessionDir '$(Join-Path $work 'locked-s1')' -Root '$lkRoot' -MinAgeMinutes 0"
+        $lkWrapEn = RunWrapped 'organize-plan.ps1' "-SessionDir '$(Join-Path $work 'locked-s2')' -Root '$lkRoot' -MinAgeMinutes 0 -Lang en"
+        Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'locked-s3'), '-Plan', $lkPlan, '-QuarantineDir', $lkQ, '-Apply') | Out-Null
+    } finally { foreach ($l in $locks) { $l.Close() } }
+    $lkRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s1') -Filter 'organize-plan-*.csv')[0].FullName)
+    $lkBad = @($lkRows | Where-Object { $lkNames -contains (Split-Path $_.Source -Leaf) -or ($_.Keep -and $lkNames -contains (Split-Path $_.Keep -Leaf)) })
+    $lkDup = @($lkRows | Where-Object { $_.Action -eq 'Recycle' })
+    Assert ($lkBad.Count -eq 0) "讀不到的檔案不列為重複，也不列入計畫（誤列：$(@($lkBad | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
+    Assert ($lkDup.Count -eq 1 -and $lkDup[0].Source -like '*e (1).txt' -and $lkDup[0].Keep -like '*\e.txt' -and @($lkRows | Where-Object { $_.Source -like '*d.pdf' }).Count -eq 1) "讀得到的重複檔仍偵測得到，其他檔案照常整理（$($lkDup.Count) 筆重複）"
+    Assert ($lkWrap.Output -match '有 3 個檔案讀不到' -and $lkWrap.Output -notmatch 'a\.png|b\.pdf' -and $lkWrapEn.Output -match '3 files could not be read' -and $lkWrapEn.Output -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
+    # 桌面版、CLI 與 MCP 依「ERROR: 」開頭的行數提示結果可能不完整：讀不到檔案時剛好一行，結束代碼仍是 0
+    $lkErr = @($lkWrap.Output -split "`r?`n" | Where-Object { $_ -like 'ERROR: *' })
+    Assert ($lkWrap.Code -eq 0 -and $lkErr.Count -eq 1 -and $lkErr[0] -match '有 3 個檔案讀不到') "用桌面版的方式執行：讀不到檔案時有一行錯誤、結束代碼是 0（$($lkErr.Count) 行、結束代碼 $($lkWrap.Code)）"
+    $lkLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s3') -Filter 'organize-log-*.csv')[0].FullName)
+    Assert ($lkLog.Count -eq 1 -and $lkLog[0].Status -like 'FAILED*' -and $lkLog[0].Status -match '讀不到檔案' -and (Test-Path -LiteralPath (Join-Path $lkApply 's.txt')) -and -not (Test-Path -LiteralPath (Join-Path $lkQ 's.txt'))) "執行時兩邊的雜湊都讀不到：記為 FAILED，檔案留在原地（$($lkLog[0].Status)）"
+    # 其他程式以寫入模式開著、而且允許讀寫與搬移的檔案，內容可能還在變：整理端當成讀不到（和改用 Get-PccFileSha256 之前相同），不能移走
+    $wrRoot = Join-Path $work 'writing-dup'; $wrApply = Join-Path $work 'writing-apply'; $wrQ = Join-Path $work 'writing-q'; New-Item -ItemType Directory -Path $wrRoot, $wrApply | Out-Null
+    foreach ($n in 'w.txt', 'w (1).txt') { [IO.File]::WriteAllText((Join-Path $wrRoot $n), 'same-ok') }
+    foreach ($n in 'k1.txt', 's1.txt', 'k2.txt', 's2.txt') { [IO.File]::WriteAllText((Join-Path $wrApply $n), 'same-ok') }
+    $wrPlan = Join-Path $work 'writing-plan.csv'
+    @(foreach ($n in 1, 2) { [pscustomobject]@{ Source = (Join-Path $wrApply "s$n.txt"); Action = 'Recycle'; Dest = ''; Reason = ''; Category = ''; Keep = (Join-Path $wrApply "k$n.txt") } }) | Export-Csv -LiteralPath $wrPlan -NoTypeInformation -Encoding UTF8
+    # 第 1 組開著的是要移走的那份，第 2 組開著的是保留的那份
+    $locks = @(foreach ($f in (Join-Path $wrRoot 'w (1).txt'), (Join-Path $wrApply 's1.txt'), (Join-Path $wrApply 'k2.txt')) { [IO.File]::Open($f, 'Open', 'Write', 'ReadWrite, Delete') })
+    try {
+        $wrOut = (RunWrapped 'organize-plan.ps1' "-SessionDir '$(Join-Path $work 'writing-s1')' -Root '$wrRoot' -MinAgeMinutes 0").Output
+        Run 'organize-apply.ps1' @('-SessionDir', (Join-Path $work 'writing-s2'), '-Plan', $wrPlan, '-QuarantineDir', $wrQ, '-Apply') | Out-Null
+    } finally { foreach ($l in $locks) { $l.Close() } }
+    $wrRows = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s1') -Filter 'organize-plan-*.csv')[0].FullName)
+    Assert (@($wrRows | Where-Object { $_.Action -eq 'Recycle' -or $_.Source -like '*w (1).txt' }).Count -eq 0 -and $wrOut -match '有 1 個檔案讀不到') "其他程式以寫入模式開著的檔案不列為重複，也不列入計畫（$(@($wrRows | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
+    $wrLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'writing-s2') -Filter 'organize-log-*.csv')[0].FullName)
+    Assert ($wrLog.Count -eq 2 -and @($wrLog | Where-Object { $_.Status -like 'FAILED*' }).Count -eq 2 -and (Test-Path -LiteralPath (Join-Path $wrApply 's1.txt')) -and (Test-Path -LiteralPath (Join-Path $wrApply 's2.txt'))) "執行時其中一份正以寫入模式開著：記為 FAILED，檔案留在原地（$(@($wrLog | ForEach-Object { $_.Status.Substring(0, [math]::Min(6, $_.Status.Length)) }) -join ', ')）"
+    # Windows PowerShell 5.1 繼承到 PowerShell 7 的模組路徑：用桌面版測試的假模組重現（只有資訊清單），PSModulePath 只設在子行程上
+    $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $fakeMod = Join-Path $work 'fake-modules\Microsoft.PowerShell.Utility'; New-Item -ItemType Directory -Path $fakeMod -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo 'app\src-tauri\tests\fixtures\ps7-like-utility.psd1') -Destination (Join-Path $fakeMod 'Microsoft.PowerShell.Utility.psd1')
+    $run51 = {
+        param([string]$Arguments)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ps51; $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass $Arguments"
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables['PSModulePath'] = (Split-Path $fakeMod -Parent) + ';' + (Join-Path (Split-Path $ps51 -Parent) 'Modules')
+        $p = [System.Diagnostics.Process]::Start($psi); $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync(); $p.WaitForExit()
+        $so.Result + $se.Result
+    }
+    $probe = & $run51 '-Command "$null = ConvertTo-Json 1; [bool](Get-Command Get-FileHash -ErrorAction SilentlyContinue)"'
+    Assert ($probe.Trim() -eq 'False') "前提：這個模組路徑下 Windows PowerShell 5.1 找不到 Get-FileHash（$($probe.Trim())）"
+    $hRoot = Join-Path $work 'hash-root'; New-Item -ItemType Directory -Path $hRoot | Out-Null
+    'same' | Set-Content (Join-Path $hRoot 'a.txt'); 'same' | Set-Content (Join-Path $hRoot 'a (1).txt'); 'diff' | Set-Content (Join-Path $hRoot 'b.txt')
+    $hSession = Join-Path $work 'hash-session'
+    $hOut = & $run51 "-File `"$(Join-Path $scripts 'organize-plan.ps1')`" -SessionDir `"$hSession`" -Root `"$hRoot`" -MinAgeMinutes 0 -Lang en"
+    $hPlan = @(Get-ChildItem -LiteralPath $hSession -Filter 'organize-plan-*.csv')[0].FullName
+    $hDup = @(Import-Csv -LiteralPath $hPlan | Where-Object { $_.Action -eq 'Recycle' })
+    Assert ($hDup.Count -eq 1 -and $hDup[0].Source -like '*a (1).txt' -and $hDup[0].Keep -like '*\a.txt' -and $hOut -notmatch 'Get-FileHash|CommandNotFound') "這個環境下仍偵測得到重複檔，沒有找不到指令的錯誤（$($hDup.Count) 筆）"
+    $hOut2 = & $run51 "-File `"$(Join-Path $scripts 'organize-apply.ps1')`" -SessionDir `"$hSession`" -Plan `"$hPlan`" -QuarantineDir `"$(Join-Path $work 'hash-q')`" -Apply -Lang en"
+    $hLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath $hSession -Filter 'organize-log-*.csv')[0].FullName)
+    Assert ($hLog.Count -eq 3 -and @($hLog | Where-Object Status -ne 'OK').Count -eq 0) "這個環境下執行計畫全部成功（$(@($hLog | ForEach-Object Status) -join ', ')）$(if ($hOut2 -match 'FAILED') { $hOut2 })"
+    # 報告只列出雜湊：工作階段資料夾裡有檔案正以寫入模式開著時也要算得出來
+    [IO.File]::WriteAllText((Join-Path $hSession 'live.txt'), 'abc'); $hw = [IO.File]::Open((Join-Path $hSession 'live.txt'), 'Open', 'Write', 'ReadWrite')
+    try { $hOut3 = & $run51 "-File `"$(Join-Path $scripts 'build-report.ps1')`" -SessionDir `"$hSession`" -Lang en" } finally { $hw.Close() }
+    $hHtml = [IO.File]::ReadAllText((Join-Path $hSession 'report.html'), [Text.Encoding]::UTF8)
+    Assert ([regex]::Matches($hHtml, '<td><code>[0-9A-F]{64}</code></td>').Count -ge 3 -and $hHtml -match 'BA7816BF8F01CFEA' -and $hHtml -notmatch '<td><code></code></td>' -and $hOut3 -notmatch 'CommandNotFound') '這個環境下報告裡每個檔案都有 SHA256（包含正以寫入模式開著的檔案）'
 
     Write-Host '== 還原失敗會被計入 =='
     $u = Join-Path $work 'undo'; New-Item -ItemType Directory -Path $u | Out-Null
@@ -350,6 +490,8 @@ try {
         $bd = Join-Path $lbRoot ($lbLong + ('{0:d2}' -f $bi)); New-Item -ItemType Directory -Path $bd -Force | Out-Null
         $fs = [IO.File]::Create((Join-Path $bd ($lbLong + 'file.bin'))); $fs.SetLength(1MB + $bi * 4096); $fs.Close()
     }
+    $lbAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'scan-large-items.ps1'), [ref]$null, [ref]$null)
+    $lbSet = @($lbAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and '$moreLine', '$budget' -contains $n.Left.Extent.Text }, $false))
     foreach ($bl in 'zh-TW', 'en') {
         $lbSession = Join-Path $work "lb-session-$bl"
         $lbOut = Run 'scan-large-items.ps1' @('-SessionDir', $lbSession, '-Roots', $lbRoot, '-MinSizeMB', '1', '-ExcludePattern', 'pcc-no-match', '-Lang', $bl)
@@ -357,6 +499,14 @@ try {
         $lbLines = @($lbOut -split "`r?`n" | Where-Object { $_.Trim() })
         Assert ($lb -and @($lb.largeFiles).Count -eq 40 -and @($lb.rootFolders).Count -eq 40 -and (@($lb.notes) -join ' ') -match 'Data Deduplication') "large-items.json 仍有完整清單，並註明 Data Deduplication 磁碟區的大小會高估（$bl）"
         Assert ($lbOut.Length -le 6000 -and $lbOut -match 'large-items\.json' -and $lbOut -match '(未顯示|not shown)') "長路徑很多時文字輸出不超過 6000 字，並提示其餘的在 JSON（$bl：$($lbOut.Length) 字）"
+        # 「未顯示」那一行預留的字數（腳本裡的 5800 − $budget，在該語言下算出來）不能少於實際那一行（行數以五位數計）加換行，
+        # 整份輸出才會在 5800 字的預算內
+        $lbReserve = & {
+            $oldLang = $script:PccLang; $script:PccLang = $bl
+            try { foreach ($as in $lbSet) { . ([scriptblock]::Create($as.Extent.Text)) }; 5800 - $budget } finally { $script:PccLang = $oldLang }
+        }
+        $lbMore = "$(@($lbLines | Where-Object { $_ -match '(未顯示|not shown)' })[0])"; $lbDigits = ([regex]::Match($lbMore, '\d+')).Value.Length
+        Assert ($lbMore -and $lbDigits -ge 1 -and $lbReserve -ge ($lbMore.Length + 2 + (5 - $lbDigits)) -and $lbOut.Length -le 5800) "「未顯示」那一行預留 $lbReserve 字，不少於實際的 $($lbMore.Length) 字加換行；整份輸出在 5800 字的預算內（$bl：$($lbOut.Length) 字）"
         $lbFileRows = @($lbLines | Where-Object { $_ -match 'file\.bin' }); $lbDirRows = @($lbLines | Where-Object { $_ -match [regex]::Escape($lbLong) -and $_ -notmatch 'file\.bin' })
         Assert ($lbLines[0] -match '(個檔案|files in)' -and $lbFileRows.Count -ge 3 -and $lbDirRows.Count -ge 3 -and $lbFileRows[0] -match ($lbLong + '40') -and $lbDirRows[0] -match ($lbLong + '40')) "總計在最前面，大型檔案與資料夾兩段都保留最大的幾項（$bl：檔案 $($lbFileRows.Count) 行、資料夾 $($lbDirRows.Count) 行）"
     }
@@ -497,6 +647,34 @@ try {
     $gp3Out = Run 'scan-git-projects.ps1' @('-SessionDir', $gp3Session, '-Roots', $gRoot2, '-MinArtifactMB', '0', '-MaxDirsPerProject', '1')
     $np3 = @((Read-PccJson (Join-Path $gp3Session 'git-projects.json')).projects | Where-Object { (Split-Path $_.Path -Leaf) -eq 'nestedart' })[0]
     Assert ($np3 -and $np3.ArtifactsTruncated -eq $true -and $gp3Out -match '產物只找了一部分' -and [int64]$np3.Bytes -eq [int64]$np.Bytes -and @($np3.Artifacts).Count -lt 2) "產物搜尋超過上限時標 ArtifactsTruncated 並在輸出提示，專案大小照算（$($np3.Bytes) / $($np.Bytes)）"
+    Assert ($gp3Out -match '-MaxDirsPerProject') '產物沒找完的提示說明可以用 -MaxDirsPerProject 調高上限'
+    # -MaxDirsPerProject 至少要 1：0 或負數會讓每個專案一項產物都找不到，直接拒絕，不產生結果檔
+    $gp4Session = Join-Path $work 'gp4-session'
+    $gp4Out = & { $ErrorActionPreference = 'Continue'; & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scripts 'scan-git-projects.ps1') -SessionDir $gp4Session -Roots $gRoot2 -MaxDirsPerProject 0 2>&1 | Out-String }
+    $gp4Exit = $LASTEXITCODE
+    Assert ($gp4Exit -ne 0 -and $gp4Out -match 'MaxDirsPerProject' -and -not (Test-Path -LiteralPath (Join-Path $gp4Session 'git-projects.json'))) "-MaxDirsPerProject 0 被拒絕，不產生結果檔（結束代碼 $gp4Exit）"
+    # 巢狀專案的資料夾名稱剛好是產物名稱（build、vendor、deps）：它另外列成一個專案，裡面的產物只算在它自己，
+    # 外層專案不重複計算，也不把整個巢狀專案當成產物。外層自己的產物（lib\bin\tool\target，要進名稱相符的 bin 才找得到）仍要列出
+    $gRoot3 = Join-Path $work 'gitroot3'; New-Item -ItemType Directory -Path $gRoot3 | Out-Null; $gRoot3 = Get-PccResolved $gRoot3
+    $gDup = New-FakeRepo 'dupouter' -Root $gRoot3 -Files @{ 'README.md' = 'hi'; 'mix.exs' = 'x'; 'lib\bin\tool\Cargo.toml' = '[package]'; 'lib\bin\tool\target\debug\t.bin' = 'x' }
+    [void](New-FakeRepo 'dupouter\build' -Root $gRoot3 -Files @{ 'package.json' = '{}'; 'node_modules\dep\index.js' = 'x' })
+    [void](New-FakeRepo 'dupouter\vendor' -Root $gRoot3 -Files @{ 'Cargo.toml' = '[package]'; 'target\debug\v.bin' = 'x' })
+    # deps 旁邊有 mix.exs，依規則是外層專案的 Elixir 產物；但它自己是一個專案，不能整個算成外層的產物
+    [void](New-FakeRepo 'dupouter\deps' -Root $gRoot3 -Files @{ 'package.json' = '{}'; 'node_modules\d2\i.js' = 'x' })
+    # 四項產物的大小都不同，重複計算時總和一定對不上
+    $dupArtDirs = @('lib\bin\tool\target', 'build\node_modules', 'vendor\target', 'deps\node_modules' | ForEach-Object { Join-Path $gDup $_ })
+    $dupKb = 200; foreach ($d in $dupArtDirs) { [IO.File]::WriteAllBytes((Join-Path $d 'pad.bin'), (New-Object byte[] ($dupKb * 1KB))); $dupKb += 150 }
+    $dupDisk = [int64]0; foreach ($d in $dupArtDirs) { $dupDisk += [int64](Invoke-PccWalk -Root $d).Bytes }
+    $gp5Session = Join-Path $work 'gp5-session'
+    Run 'scan-git-projects.ps1' @('-SessionDir', $gp5Session, '-Roots', $gRoot3, '-MinArtifactMB', '0') | Out-Null
+    $gp5 = Read-PccJson (Join-Path $gp5Session 'git-projects.json')
+    $dBy = @{}; foreach ($x in @($gp5.projects)) { $dBy[$x.Path.Substring($gRoot3.Length + 1)] = $x }
+    $dArts = { param($k) @(@($dBy[$k].Artifacts) | Where-Object { $_ } | ForEach-Object { $_.Path.Substring($gDup.Length + 1) + '=' + $_.Kind } | Sort-Object) -join ',' }
+    Assert ((@($dBy.Keys | Sort-Object) -join ',') -eq 'dupouter,dupouter\build,dupouter\deps,dupouter\vendor') "外層專案與三個巢狀專案各列成一個專案（$(@($dBy.Keys | Sort-Object) -join ',')）"
+    Assert ((& $dArts 'dupouter') -eq 'lib\bin\tool\target=Rust' -and [int64]$dBy['dupouter'].ArtifactBytes -eq [int64](Invoke-PccWalk -Root $dupArtDirs[0]).Bytes) "外層專案只列它自己的產物：名稱是產物名稱的巢狀專案不當成產物，裡面的產物也不算進外層（$(& $dArts 'dupouter')；$($dBy['dupouter'].ArtifactBytes)）"
+    Assert ((& $dArts 'dupouter\build') -eq 'build\node_modules=Node.js' -and (& $dArts 'dupouter\vendor') -eq 'vendor\target=Rust' -and (& $dArts 'dupouter\deps') -eq 'deps\node_modules=Node.js') "巢狀專案裡的產物列在巢狀專案自己底下（$(& $dArts 'dupouter\build')；$(& $dArts 'dupouter\vendor')；$(& $dArts 'dupouter\deps')）"
+    $dAll = @($gp5.projects | ForEach-Object { @($_.Artifacts) } | Where-Object { $_ } | ForEach-Object { $_.Path.ToLowerInvariant() })
+    Assert ($dAll.Count -eq 4 -and @($dAll | Select-Object -Unique).Count -eq 4 -and $dupDisk -gt 0 -and [int64]$gp5.summary.artifactBytes -eq $dupDisk) "沒有產物同時出現在兩個專案，summary.artifactBytes 等於磁碟上實際產物的總和（$($gp5.summary.artifactBytes) / $dupDisk；$($dAll.Count) 項）"
 
     # 掃描範圍：預設只找開發資料夾，下載、OneDrive 等排除
     $fpr = Join-Path $work 'fake-profile'
@@ -589,6 +767,14 @@ try {
     }
     $gotLocal = & $fakeLink "\??\$lnkReal"
     Assert ($gotLocal -eq $lnkReal -and $null -eq (Get-PccUnsafePathReason $gotLocal)) "連結記錄的目標是 \??\ 加本機路徑時去掉前綴並接受（實際：$gotLocal）"
+    # Windows PowerShell 5.1 的 Target 可能是去掉前綴、只剩「UNC\主機\分享\…」的形式：一樣是網路位置，要轉成 \\主機\… 再被拒絕，
+    # 不能當成相對路徑接到連結所在的資料夾後面（只用帶 Target 屬性的替身物件做字串檢查，不建立連結、不存取網路）
+    $fakeLink51 = { param($raw) function Get-Item { [pscustomobject]@{ Target = @($raw) } }; Get-PccLinkTarget 'C:\pcc-test-fake-link\j' }
+    foreach ($pair in @(@('UNC\127.0.0.1\c$\x', '\\127.0.0.1\c$\x'), @('unc\localhost\share\y', '\\localhost\share\y'))) {
+        $got = & $fakeLink51 $pair[0]
+        Assert ($got -eq $pair[1] -and [bool](Get-PccUnsafePathReason $got)) "連結的 Target 是 $($pair[0]) 時轉成 $($pair[1]) 並被拒絕，不會接成本機路徑（實際：$got）"
+    }
+    Assert ((& $fakeLink51 'sub\dir') -eq 'C:\pcc-test-fake-link\sub\dir' -and (& $fakeLink51 'UNCLE\dir') -eq 'C:\pcc-test-fake-link\UNCLE\dir') '相對的 Target（包含名稱只是以 UNC 開頭的資料夾）仍然接在連結所在的資料夾後面'
     # 磁碟代號對應的裝置（QueryDosDevice 回傳的字串）：只接受本機磁碟區，或對應到另一個通過檢查的本機路徑
     Assert ($null -eq (Get-PccDeviceTargetProblem 'Q' @('\Device\HarddiskVolume3'))) '磁碟代號對應到本機磁碟區時可以接受'
     Assert ($null -eq (Get-PccDeviceTargetProblem 'Q' @("\??\$lnkReal"))) '磁碟代號對應到本機資料夾時可以接受'
@@ -697,7 +883,7 @@ try {
     foreach ($d in $tqX, $tqRel) { [IO.File]::WriteAllText((Join-Path $d 'pcc-cwd-tool.cmd'), $fakeTool) }
     [IO.File]::WriteAllText((Join-Path $tqTools 'pcc-sub-tool.cmd'), $fakeTool)
     $sysPath = "$env:SystemRoot\System32;$env:SystemRoot"
-    $oldPath = $env:Path; $oldCwd = [Environment]::CurrentDirectory; $oldLocal = $env:LOCALAPPDATA
+    $oldPath = $env:Path; $oldCwd = [Environment]::CurrentDirectory; $oldLocal = $env:LOCALAPPDATA; $oldTemp = $env:TEMP; $oldTmp = $env:TMP
     # 子程序繼承程序的工作目錄；兩個都切到 X，模擬在 X 裡執行掃描
     Push-Location $tqX; [Environment]::CurrentDirectory = $tqX
     try {
@@ -706,6 +892,7 @@ try {
             @{ Entry = 'relbin'; Must = $true; Text = 'PATH 含相對路徑' }
             @{ Entry = ($tqX.Substring(0, 2) + 'relbin'); Must = $false; Text = 'PATH 含只有磁碟代號的相對路徑（C:foo）' }
             @{ Entry = ($tqX.Substring(2) + '\relbin'); Must = $false; Text = 'PATH 含沒有磁碟代號的路徑（\foo）' }
+            @{ Entry = ($tqX.Substring(2).Replace('\', '/') + '/relbin'); Must = $false; Text = 'PATH 含沒有磁碟代號的正斜線路徑（/foo）' }
         )
         foreach ($c in $tqCases) {
             $env:Path = "$($c.Entry);$sysPath"
@@ -723,8 +910,12 @@ try {
             @{ Entry = $tqTools; Text = '完整路徑' }
             @{ Entry = "$tqTools\"; Text = '完整路徑，結尾有反斜線' }
             @{ Entry = $tqTools.ToUpperInvariant(); Text = '完整路徑，大小寫不同' }
+            @{ Entry = $tqTools.Replace('\', '/'); Text = '完整路徑，用正斜線寫（C:/…）' }
+            @{ Entry = ($tqTools.Replace('\', '/') + '/'); Text = '完整路徑，用正斜線寫，結尾有斜線' }
         )
         foreach ($c in $tqForms) {
+            # 查詢期限（60 秒）從第一次收結果起算、整支腳本共用；這裡連續測好幾種寫法，每次重新計時，電腦很忙時後面的才不會被當成逾時
+            $script:queryDeadline = $null
             if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
             $env:Path = "$($c.Entry);$sysPath"
             $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
@@ -735,6 +926,7 @@ try {
         if (Test-Path -LiteralPath $toolMark) { Remove-Item -LiteralPath $toolMark -Force }
         $env:Path = ".;$tqX;$sysPath"
         $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
+        $script:queryDeadline = $null
         $tq = Start-PccToolQuery 'pcc-cwd-tool' @(); [void](Get-PccToolQuery $tq)
         Assert ($tq -and $script:PccToolQuerySkipped.Count -eq 0 -and (Test-Path -LiteralPath $toolMark)) 'PATH 同時有「.」和目前資料夾的完整路徑時，該資料夾裡的程式照常執行'
         # 比對 PATH 項目的函式（只比對字串）：引號、前後空白、結尾反斜線、大小寫、. 與 .. 都視為同一個資料夾
@@ -745,6 +937,13 @@ try {
         $notSame = @('', '.', 'tools', '.\tools', ($tqTools.Substring(0, 2) + 'tools'), $tqTools.Substring(2), $tqX, "$tqTools\deeper", "$tqTools-2")
         $bad = @($notSame | Where-Object { Test-PccToolQueryOnPath $exeT $_ })
         Assert ($bad.Count -eq 0) "相對或不完整的 PATH 項目、上層資料夾、其他資料夾都不算（誤判：$($bad -join ' | ')）"
+        # 正斜線寫的完整路徑項目（C:/tools/bin）也是絕對路徑，比對前把 / 換成 \；沒有磁碟代號的（/foo）、相對的（./tools、tools/）、C:tools/ 仍然不算
+        $fwd = $tqTools.Replace('\', '/'); $fwdX = $tqX.Replace('\', '/')
+        $bad = @(@($fwd, "$fwd/", "`"$fwd`"", " $fwd ", "$fwdX\tools", "$fwdX/other/../tools", $fwd.ToUpperInvariant()) | Where-Object { -not (Test-PccToolQueryOnPath $exeT "C:\pcc-nowhere;relbin;$_") })
+        Assert ($bad.Count -eq 0) "PATH 項目是正斜線寫的完整路徑時，視為同一個資料夾（不符：$($bad -join ' | ')）"
+        $bad = @(@($fwd.Substring(2), "/$fwd", './tools', 'tools/', ($fwd.Substring(0, 2) + 'tools/'), "$fwd/deeper", $fwdX) | Where-Object { Test-PccToolQueryOnPath $exeT $_ })
+        Assert ($bad.Count -eq 0) "正斜線寫的相對或不完整項目（/foo、./tools、tools/、C:tools/）、上層與其他資料夾都不算（誤判：$($bad -join ' | ')）"
+        Assert (-not (Test-PccToolQueryOnPath '\\127.0.0.1\share\bin\t.exe' '//127.0.0.1/share/bin')) '正斜線只放行磁碟代號開頭的寫法；//主機/分享 不算（只比對字串）'
         # UNC 的 PATH 項目也是完整路徑（使用者自己放進 PATH 的）；這裡只比對字串，不存取網路
         Assert ((Test-PccToolQueryOnPath '\\127.0.0.1\share\bin\t.exe' 'C:\x;\\127.0.0.1\SHARE\bin\') -and -not (Test-PccToolQueryOnPath '\\127.0.0.1\share\bin\t.exe' 'C:\x;\\127.0.0.1\share')) 'UNC 的 PATH 項目用同樣的方式比對（只比對字串）'
         # 整支腳本：PATH 含「.」、目前資料夾有假的 npm → 不執行；JSON 與文字輸出都註明，npm 快取改用預設位置。
@@ -755,22 +954,53 @@ try {
         foreach ($d in $tqX, $tqTools) { [IO.File]::WriteAllText((Join-Path $d 'npm.cmd'), "@echo ran>>`"$toolMark`"`r`n@echo $tqFromFake`r`n") }
         $tqLocal = Join-Path $work 'tq-local'; New-Item -ItemType Directory -Path (Join-Path $tqLocal 'npm-cache') | Out-Null
         [IO.File]::WriteAllBytes((Join-Path $tqLocal 'npm-cache\big.bin'), (New-Object byte[] (2MB)))
+        # 目前資料夾裡的 docker 也一樣不執行（dockerStatus 是 not-run，和「沒有安裝」分開）
+        [IO.File]::WriteAllText((Join-Path $tqX 'docker.cmd'), "@echo ran>>`"$toolMark`"`r`n")
         $tqSession = Join-Path $work 'tq-session'; New-Item -ItemType Directory -Path $tqSession | Out-Null
         $env:Path = ".;$sysPath"; $env:LOCALAPPDATA = $tqLocal
+        # Temp 也換成空的測試資料夾：下面會跑整支腳本好幾次，不需要每次都走訪這台電腦真正的 Temp
+        $tqTemp = Join-Path $work 'tq-temp'; New-Item -ItemType Directory -Path $tqTemp | Out-Null; $env:TEMP = $tqTemp; $env:TMP = $tqTemp
         $tqOut = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession)
         $tqJson = Read-PccJson (Join-Path $tqSession 'cleanup-targets.json')
         $tqSkip = @($tqJson.toolQueriesSkipped | Where-Object { $_.Name -eq 'npm' })
         $tqNpm = @($tqJson.targets | Where-Object { $_.Id -eq 'npm-cache' })
         Assert ($tqSkip.Count -eq 1 -and $tqSkip[0].Reason -eq 'relative-path' -and -not (Test-Path -LiteralPath $toolMark)) "整支腳本：PATH 含「.」時，目前資料夾裡的 npm 沒有執行，記在 toolQueriesSkipped（$(@($tqJson.toolQueriesSkipped | ForEach-Object { "$($_.Name)=$($_.Reason)" }) -join ', ')）"
         Assert ($tqOut -match '沒有執行 npm' -and $tqNpm.Count -eq 1 -and $tqNpm[0].Name -match '查詢指令沒有執行' -and $tqNpm[0].Path -eq (Join-Path $tqLocal 'npm-cache')) "文字輸出註明沒有執行，npm 快取改用預設位置（$(@($tqNpm | ForEach-Object { "$($_.Name) $($_.Path)" }) -join ', ')）"
+        Assert ($tqJson.dockerStatus -eq 'not-run' -and $null -eq $tqJson.docker -and @($tqJson.toolQueriesSkipped | Where-Object { $_.Name -eq 'docker' }).Count -eq 1 -and $tqOut -match '沒有執行 docker' -and $tqOut -notmatch 'Docker: ') "目前資料夾裡的 docker 沒有執行時 dockerStatus 是 not-run（$($tqJson.dockerStatus)）"
         # 整支腳本（回歸）：同一個目前資料夾，npm 在底下的子資料夾、該子資料夾以完整路徑列在 PATH → 照常執行，npm 快取用查到的位置
         $tqSession2 = Join-Path $work 'tq-session2'; New-Item -ItemType Directory -Path $tqSession2 | Out-Null
+        # 假的 docker：印出一列「Images|工作目錄|第 4 個參數」，用來確認 docker 的查詢和其他查詢用同樣的方式執行
+        [IO.File]::WriteAllText((Join-Path $tqTools 'docker.cmd'), "@echo Images^|%CD%^|%4`r`n")
         $env:Path = "$tqTools;$sysPath"
         $tqOut2 = Run 'scan-cleanup-targets.ps1' @('-SessionDir', $tqSession2)
         $tqJson2 = Read-PccJson (Join-Path $tqSession2 'cleanup-targets.json')
         $tqNpm2 = @($tqJson2.targets | Where-Object { $_.Id -eq 'npm-cache' })
         Assert (@($tqJson2.toolQueriesSkipped).Count -eq 0 -and $tqOut2 -notmatch '沒有執行' -and (Test-Path -LiteralPath $toolMark) -and $tqNpm2.Count -eq 1 -and $tqNpm2[0].Name -match 'npm config get cache' -and $tqNpm2[0].Path -eq $tqFromFake) "整支腳本：工具在目前資料夾底下、但所在資料夾以完整路徑列在 PATH 時照常執行，npm 快取用查到的位置（$(@($tqNpm2 | ForEach-Object { "$($_.Name) $($_.Path)" }) -join ', ')）"
-    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $script:PccToolQuerySkipped = $null }
+        # docker 的查詢：工作目錄在系統資料夾（不是目前資料夾），含 | 的 --format 參數整個傳給程式（.cmd 經 cmd.exe 執行時加引號）
+        $tqDocker = @($tqJson2.docker | Where-Object { $_ })
+        Assert ($tqDocker.Count -eq 1 -and $tqDocker[0].Type -eq 'Images' -and "$($tqDocker[0].Size)".TrimEnd('\') -eq $env:SystemRoot.TrimEnd('\') -and $tqDocker[0].Reclaimable -eq '"{{.Type}}' -and $tqOut2 -match 'Docker:') "docker 的查詢和其他查詢用同樣的方式執行：工作目錄在系統資料夾，--format 參數完整傳入（$(@($tqDocker | ForEach-Object { "$($_.Type) $($_.Size) $($_.Reclaimable)" }) -join ', ')）"
+        Assert ($tqJson2.dockerStatus -eq 'ok') "docker 有回傳用量時 dockerStatus 是 ok（$($tqJson2.dockerStatus)）"
+        # docker 有安裝但沒有啟動：docker system df 回傳非零。這不是掃描失敗：用桌面版的方式執行，結束代碼仍要是 0，其他項目完整
+        [IO.File]::WriteAllText((Join-Path $tqTools 'docker.cmd'), "@echo error during connect 1>&2`r`n@exit /b 1`r`n")
+        $tqSession3 = Join-Path $work 'tq-session3'
+        $tq3 = RunWrapped 'scan-cleanup-targets.ps1' "-SessionDir '$tqSession3'"
+        $tqJson3 = Read-PccJson (Join-Path $tqSession3 'cleanup-targets.json')
+        $ids2 = @($tqJson2.targets | ForEach-Object { $_.Id } | Sort-Object) -join ','; $ids3 = @($tqJson3.targets | ForEach-Object { $_.Id } | Sort-Object) -join ','
+        Assert ($tq3.Code -eq 0) "docker 查詢失敗時，用桌面版的方式執行，結束代碼仍是 0（$($tq3.Code)）"
+        Assert ($ids3 -and $ids3 -eq $ids2 -and $null -ne $tqJson3.recycleBin) "docker 查詢失敗時其他項目完整（$ids3）"
+        Assert ($tqJson3.dockerStatus -eq 'no-result' -and $null -eq $tqJson3.docker -and $tq3.Output -match 'Docker: 有安裝，但查不到用量' -and $tq3.Output -notmatch 'ERROR:') "docker 查詢失敗時 dockerStatus 是 no-result，文字輸出說明沒有結果、不當成錯誤（$($tqJson3.dockerStatus)）"
+        # PATH 裡沒有 docker：PATH 只留一個空資料夾（GitHub 的 Windows runner 把 docker.exe 放在 System32，不能留系統資料夾）
+        $env:Path = $tqTemp; $tqSession4 = Join-Path $work 'tq-session4'
+        $tq4 = RunWrapped 'scan-cleanup-targets.ps1' "-SessionDir '$tqSession4' -SkipToolQueries -Lang en"
+        $tqJson4 = Read-PccJson (Join-Path $tqSession4 'cleanup-targets.json')
+        # 只看 Docker 那一行：使用者資料夾裡的連結名稱在中文系統上本來就是中文
+        $tq4Docker = "$(@($tq4.Output -split "`r?`n" | Where-Object { $_ -match '^Docker: ' })[0])"
+        Assert ($tq4.Code -eq 0 -and $tqJson4.dockerStatus -eq 'not-installed' -and $null -eq $tqJson4.docker -and $tq4Docker -match 'not installed' -and $tq4Docker -notmatch '[\u4e00-\u9fff]') "PATH 裡沒有 docker 時 dockerStatus 是 not-installed，英文說明沒有中文（$($tqJson4.dockerStatus)；$tq4Docker）"
+        # docker 沒有回應：超過時限就放棄，不會一直等（假程式 8 秒後自己結束）
+        [IO.File]::WriteAllText((Join-Path $tqTools 'docker.cmd'), "@`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -Command Start-Sleep 8`r`n@echo Images^|1GB^|1GB`r`n")
+        $sw = [Diagnostics.Stopwatch]::StartNew(); $slow = @(Get-PccToolQueryDockerUsage (Join-Path $tqTools 'docker.cmd') -TimeoutSeconds 1); $sw.Stop()
+        Assert ($slow.Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 6) "docker 沒有回應時，超過時限就當成沒有結果（$([math]::Round($sw.Elapsed.TotalSeconds, 1)) 秒）"
+    } finally { Pop-Location; [Environment]::CurrentDirectory = $oldCwd; $env:Path = $oldPath; $env:LOCALAPPDATA = $oldLocal; $env:TEMP = $oldTemp; $env:TMP = $oldTmp; $script:PccToolQuerySkipped = $null }
 
     Write-Host '== scan-dev-artifacts：AI 工作區、映像、開發產物 =='
     $dev = Join-Path $work 'dev'
@@ -981,6 +1211,21 @@ try {
     Assert ($noMkListed.Count -eq 0 -and $rpBy.ContainsKey((Join-Path $noMk 'build\web\node_modules').ToLowerInvariant())) "旁邊沒有專案檔的同名資料夾不列，裡面真正的產物仍會找到（誤列：$($noMkListed -join ', ')）"
     $rv = $rpBy[(Join-Path $realVenv '.venv').ToLowerInvariant()]
     Assert ($rv -and $rv.Kind -eq 'python-venv') "有 pyvenv.cfg 的 .venv 維持 python-venv（$($rv.Kind)）"
+    # 共用規則的產物不在 git 專案裡時（例如已安裝程式內附的 vendor）：CheckBefore 與文字輸出那一列都提醒可能是已安裝程式的一部分；
+    # 在 git 專案裡的、其他種類的產物（node_modules）不加。判斷規則不變，只多一句提醒
+    $nrRoot = Join-Path $dev 'notinrepo'
+    New-Item -ItemType Directory -Path (Join-Path $nrRoot 'app\vendor'), (Join-Path $nrRoot 'repo\.git'), (Join-Path $nrRoot 'repo\vendor'), (Join-Path $nrRoot 'web\node_modules') -Force | Out-Null
+    foreach ($f in 'app\composer.json', 'app\vendor\a.php', 'repo\composer.json', 'repo\vendor\a.php', 'web\package.json', 'web\node_modules\i.js') { 'x' | Set-Content (Join-Path $nrRoot $f) }
+    foreach ($nl in @(@('zh-TW', '不在 git 專案裡，可能是已安裝程式的一部分（刪掉該程式可能會壞）'), @('en', 'not in a git repository; may be part of an installed program (deleting it may break that program)'))) {
+        $nrSession = Join-Path $work "dev-session-notinrepo-$($nl[0])"
+        $nrOut = Run 'scan-dev-artifacts.ps1' @('-SessionDir', $nrSession, '-Roots', $nrRoot, '-MinItemMB', '0', '-ClaudeTempDir', (Join-Path $dev 'none'), '-CodexDirs', (Join-Path $dev 'none'), '-SkipAppCaches', '-Lang', $nl[0])
+        $nrBy = @{}; foreach ($i in @((Read-PccJson (Join-Path $nrSession 'dev-artifacts.json')).items)) { $nrBy[$i.Path.Substring($nrRoot.Length + 1)] = $i }
+        $nrApp = $nrBy['app\vendor']; $nrRepo = $nrBy['repo\vendor']; $nrWeb = $nrBy['web\node_modules']; $nrMark = [regex]::Escape($nl[1])
+        Assert ($nrApp -and $nrApp.Kind -eq 'project-artifact' -and -not $nrApp.InGitRepo -and $nrApp.Risk -eq 'B' -and @($nrApp.CheckBefore).Count -ge 2 -and "$(@($nrApp.CheckBefore)[0])" -match $nrMark) "不在 git 專案裡的共用規則產物，CheckBefore 第一項提醒可能是已安裝程式的一部分（$($nl[0])：$(@($nrApp.CheckBefore)[0])）"
+        Assert ($nrRepo -and $nrRepo.Kind -eq 'project-artifact' -and $nrRepo.InGitRepo -and (@($nrRepo.CheckBefore) -join ' ') -notmatch $nrMark -and $nrWeb -and $nrWeb.Kind -ne 'project-artifact' -and -not $nrWeb.InGitRepo -and (@($nrWeb.CheckBefore) -join ' ') -notmatch $nrMark) "在 git 專案裡的共用規則產物、其他種類的產物不加這句提醒（$($nl[0])：$($nrRepo.Kind)、$($nrWeb.Kind)）"
+        $nrRows = @($nrOut -split "`r?`n" | Where-Object { $_ -match $nrMark })
+        Assert ($nrRows.Count -eq 1 -and $nrRows[0].Contains((Join-Path $nrRoot 'app\vendor'))) "文字輸出只有不在 git 專案裡的那一列加上提醒（$($nl[0])：$($nrRows.Count) 列）"
+    }
     # 共用規則認得的產物在 git 專案裡時，兩支掃描給的路徑相同，報告依路徑合併、只顯示一次
     $dupRoot = Join-Path $dev 'dup'
     New-Item -ItemType Directory -Path (Join-Path $dupRoot 'dotnet\.git'), (Join-Path $dupRoot 'dotnet\bin'), (Join-Path $dupRoot 'dotnet\obj'), (Join-Path $dupRoot 'unity\.git'), (Join-Path $dupRoot 'unity\ProjectSettings'), (Join-Path $dupRoot 'unity\Library') -Force | Out-Null
@@ -1029,8 +1274,9 @@ try {
     $memHits = @($memCode | Where-Object { $_ -match $danger -or $_ -match '\.Kill\(|Stop-Process|taskkill|Set-Content|Out-File|Add-Content' })
     Assert ($memHits.Count -eq 0) "scan-memory.ps1 沒有結束程序、刪除或寫檔的指令（$($memHits -join ' | ')）"
     $marker = 'pcc-mem-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）
-    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 10; `$j++) { [void]`$l.Add((New-Object System.Threading.ManualResetEvent `$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
+    # 以 Handle 持續增加模擬洩漏：不吃記憶體（測試機可能已經很吃緊），而且在掃描前置作業花多久都會一直成長（上限約 5 分鐘）。
+    # 每秒約 500 個；取樣 6 秒、門檻 300 個，電腦滿載、只跑到理想速度的一成時仍超過門檻
+    $leakCmd = "`$l = New-Object System.Collections.ArrayList; for (`$i = 0; `$i -lt 3000; `$i++) { for (`$j = 0; `$j -lt 50; `$j++) { [void]`$l.Add([System.Threading.ManualResetEvent]::new(`$false)) }; Start-Sleep -Milliseconds 100 } # $marker-leak"
     $orphanPidFile = Join-Path $work 'orphan-pid.txt'
     # 孤兒程序的命令列放進各種寫法的使用者資料夾與假的 token，驗證 memory.json 會遮蔽
     $up = $env:USERPROFILE
@@ -1157,6 +1403,61 @@ try {
     # 明顯不是機密的不遮：否定旗標後面的參數、數量、子指令、連接埠
     $keepCases = 'node --no-auth server.js', 'llm --tokens 5', 'llm --max-tokens=4096 --max_tokens 100', 'git credential fill', 'gh auth login', 'docker run -p 8080:80 -p 8080 img', 'chrome.exe --user-data-dir=D:\data', 'node --disable-auth app.js --port 3000'
     foreach ($k in $keepCases) { $m = Protect-PccCmd $k; Assert ($m -eq $k) "不是機密的參數保持原樣：$k（$m）" }
+    # 後續補上的形式。已知格式的 token 在執行時才組出來，repo 裡不放長得像真 token 的字串
+    $tkGhp = 'ghp_' + ('a1B2' * 9); $tkGho = 'gho_' + ('c3D4' * 9); $tkPat = 'github_pat_' + ('a1B2_' * 8); $tkSk = 'sk-' + ('proj-Ab12' * 3); $tkXox = 'xoxb-' + ('1234-abcd-' * 3)
+    $maskCases2 = @(
+        # -u／--user 帳號:密碼
+        @('curl -u bob:hunter2pw https://x', 'hunter2pw'), @('curl --user bob:hunter2pw https://x', 'hunter2pw'), @('curl -u "bob:hunter 2pw" https://x', 'hunter 2pw'), @('curl --user=bob:hunter2pw x', 'hunter2pw'),
+        @('curl --proxy-user bob:hunter2pw x', 'hunter2pw'), @('curl -ubob:hunter2pw https://x', 'hunter2pw'),
+        # 連寫的 -p密碼、-hp密碼（限定程式）；sqlcmd 的 -P
+        @('mysql -uroot -phunter2pw db', 'hunter2pw'), @('"C:\Program Files\MySQL\bin\mysqldump.exe" -uroot -p12345678 db', '12345678'), @('mariadb -u root -phunter2pw', 'hunter2pw'), @('mysqlsh -uroot -phunter2pw', 'hunter2pw'),
+        @('7z a -phunter2pw a.7z x', 'hunter2pw'), @('C:\tools\7za.exe x -p"hunter 2pw" a.7z', 'hunter 2pw'), @('rar a -hphunter2pw a.rar x', 'hunter2pw'), @('unrar x -phunter2pw a.rar', 'hunter2pw'),
+        @('"C:\Program Files\WinRAR\WinRAR.exe" a -hphunter2pw a.rar x', 'hunter2pw'), @('sqlcmd -S srv -U sa -P hunter2pw', 'hunter2pw'), @('sqlcmd -S srv -U sa -Phunter2pw -Q x', 'hunter2pw'), @('bcp t out f -U sa -P "hunter 2pw"', 'hunter 2pw'),
+        # 關鍵字前直接接英數字的複合字
+        @('PGPASSWORD=hunter2pw psql -h x', 'hunter2pw'), @('MYSQL_PWD=hunter2pw mysql', 'hunter2pw'), @('ngrok --authtoken tok12345 http 80', 'tok12345'), @('tool --accesstoken tok12345', 'tok12345'),
+        @('tool --apitoken=tok12345', 'tok12345'), @('tool --dbpassword hunter2pw', 'hunter2pw'),
+        # pass、passphrase、pw、pat、cookie；redis-cli -a
+        @('tool --pass hunter2pw', 'hunter2pw'), @('tool --pass 12345', '12345'), @('tool pass=hunter2pw', 'hunter2pw'), @('DB_PASS=hunter2pw node x', 'hunter2pw'), @('tool --passphrase "my phrase"', 'my phrase'),
+        @('keytool -storepass hunter2pw -keypass hunter3pw', 'hunter2pw'), @('keytool -storepass hunter2pw -keypass hunter3pw', 'hunter3pw'), @('plink -pw hunter2pw host', 'hunter2pw'), @('tool --pw=hunter2pw', 'hunter2pw'),
+        @('GH_PAT=patval123 node x', 'patval123'), @('tool --pat patval123', 'patval123'), @('curl --cookie "session=abc123xyz" https://x', 'abc123xyz'),
+        @('redis-cli -h host -a hunter2pw ping', 'hunter2pw'), @('C:\redis\redis-cli.exe -a "hunter 2pw"', 'hunter 2pw'),
+        # 連線字串與標頭
+        @('tool --conn "DefaultEndpointsProtocol=https;AccountName=acc;AccountKey=abcDEF123==;EndpointSuffix=core.windows.net"', 'abcDEF123=='), @('tool Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=abcDEF123=', 'abcDEF123='),
+        @('azcopy copy "https://acc.blob.core.windows.net/c?sv=2022-11-02&sig=abcDEF123%3D&se=2026" x', 'abcDEF123%3D'), @('curl -H "Cookie: session=abc123xyz; other=val456" https://x', 'abc123xyz'),
+        @('curl -H "Cookie: session=abc123xyz; other=val456" https://x', 'val456'), @('curl -H Cookie:session=abc123xyz https://x', 'abc123xyz'),
+        # 已知格式的裸 token
+        @("tool $tkGhp arg", $tkGhp), @("tool $tkGho", $tkGho), @("git clone https://x/$tkPat", $tkPat), @("tool --flag $tkSk", $tkSk), @("slack $tkXox", $tkXox))
+    foreach ($c in $maskCases2) { $m = Protect-PccCmd $c[0]; Assert ($m -notmatch [regex]::Escape($c[1]) -and $m -match '\*\*\*') "遮蔽機密：$($c[0] -replace [regex]::Escape($c[1]), '…')（$m）" }
+    Assert ((Protect-PccCmd 'curl -u bob:hunter2pw https://x') -eq 'curl -u bob:*** https://x' -and (Protect-PccCmd 'mysql -uroot -phunter2pw db') -eq 'mysql -uroot -p*** db' -and (Protect-PccCmd "tool $tkGhp arg") -eq 'tool *** arg') '只遮機密的部分：帳號、網址與後面的參數保留'
+    # 參數名稱（或帶 pass、cookie 的程式名稱）後面緊接另一個參數時，後面那個參數的值不能露出來：每一條的 SECRETX 都要遮掉。
+    # 第一組是這個規則早期版本就會遮的寫法（新關鍵字不能讓它們退步）；第二組是後來才加的
+    $chainOld = 'sshpass -p SECRETX ssh h', 'C:\cygwin\bin\sshpass -p SECRETX ssh h', 'gopass --token SECRETX', 'keepass -p SECRETX', 'x --cookie-jar --token SECRETX', 'x --cookie-jar -p SECRETX', 'x --cookie-jar x -p SECRETX',
+        'x --pass-through --token SECRETX', 'x --pass --token SECRETX', 'gopass token SECRETX', 'x --cookie-jar password SECRETX', 'x --pass /token SECRETX', 'x --pass= --token SECRETX', 'cookie=token SECRETX', 'gopass --opt=-p SECRETX', 'x --pat --api-key "SECRETX y"',
+        # - 開頭的密碼、本身含關鍵字的密碼
+        'tool --password -SECRETX', 'tool --password -SECRETX next', 'tool --token --SECRETX', 'tool --password mySECRETX foo', 'tool --secret=-SECRETX', 'mysql -p -SECRETX',
+        # 各種寫法
+        'tool --token SECRETX', 'tool --token=SECRETX', 'tool --token = SECRETX', 'tool --token: SECRETX', 'tool /password:SECRETX', 'tool -password SECRETX', 'MY_TOKEN=SECRETX node x', '{"token": "SECRETX"}', "tool --pwd 'SECRETX y'", 'tool --passwd SECRETX',
+        'tool --client-secret SECRETX', 'tool --secret-key SECRETX', 'tool --apikey SECRETX', 'tool --api_key SECRETX', 'tool --access-key SECRETX', 'tool --private-key SECRETX', 'tool --auth SECRETX', 'tool --credential SECRETX', 'tool --bearer SECRETX', 'tool --tokens SECRETX',
+        'tool --token-file SECRETX', 'tool --no-auth --token SECRETX', 'curl -H "Authorization: Bearer SECRETX"', 'curl -H "Authorization: SECRETX"', 'git clone https://u:SECRETX@h/r', 'git clone https://SECRETX@h/r', 'mysql -p SECRETX', 'mysql -p "SECRETX y"'
+    $chainNew = 'sshpass -pSECRETX ssh h', 'sshpass -e mysql -uroot -pSECRETX', 'x --cookie-jar -u bob:SECRETX', 'x --cookie-jar --user bob:SECRETX', 'curl -sSu bob:SECRETX https://x', 'curl -fsSLubob:SECRETX https://x', 'curl -su "bob:SECRETX y" https://x',
+        '//registry.npmjs.org/:_authToken=SECRETX', 'npm config set _password=SECRETX', 'npm --_password=SECRETX', 'npm config set _auth=SECRETX',
+        'curl --token Cookie: a=b; c=SECRETX', 'x --cookie-jar -P SECRETX sqlcmd', 'x --cookie-jar -a SECRETX redis-cli'
+    foreach ($g in @(@($chainOld, '原本就會遮的寫法仍然會遮'), @($chainNew, '後來補上的寫法'))) {
+        $chainBad = @($g[0] | ForEach-Object { $m = Protect-PccCmd $_; if ($m -match 'SECRETX' -or $m -notmatch '\*\*\*') { "$_ → $m" } })
+        Assert ($chainBad.Count -eq 0) "$($g[1])：$($g[0].Count) 條都沒有露出機密（露出：$($chainBad -join ' | ')）"
+    }
+    Assert ((Protect-PccCmd 'sshpass -p SECRETX ssh h') -eq 'sshpass -p *** ssh h' -and (Protect-PccCmd 'gopass --token SECRETX ls') -eq 'gopass *** *** ls' -and (Protect-PccCmd 'tool --password "a token b" --x 1') -eq 'tool --password *** --x 1' -and (Protect-PccCmd 'curl -sSu bob:SECRETX https://x') -eq 'curl -sSu bob:*** https://x') '只遮參數名稱與值，後面的參數保留'
+    # 一樣明顯不是機密的不遮：別的程式裡 -p 開頭的一般旗標、沒有密碼的 -u、一般的字（pass、bypass）、編碼的第幾遍、太短的 sk-／ghp_
+    $keepCases2 = 'gcc -pthread -pipe -p8080 a.c', 'tool -p8080', 'mysql -u root db', 'mysql -P3306 -h host db', 'docker run -u 1000:1000 img', 'git push -u origin main', 'tool -u https://host:8080/x', 'tool -u C:\dir\x', 'curl -u bob https://x',
+        'tool -ufoo:bar', 'git commit -m "first pass at parser"', 'tool --bypass cache', 'compass run x', 'cd C:\dev\pass store', 'tool --passes 3', 'ffmpeg -i a.mp4 -pass 1 -af "highpass=f=200, lowpass=f=3000" out.mp4', 'x264 --pass 2 in.y4m',
+        'pwsh -NoProfile -File x.ps1', 'tool --path C:\x --pattern abc', 'tool task-0123456789-0123456789-abc', 'tool design=abc', 'python -m pip install passlib', 'git format-patch -1', 'tool sk-short', 'tool ghp_short',
+        '7z a a.7z -mx9 path\file', 'rar a -r a.rar path', 'redis-cli -h host ping', 'tool -a value', 'curl -sSu bob https://x', 'curl -sSLo out.txt https://x:8080/a', 'tar -xvu a:b', 'tool --author bob', 'grep -P "a+b" file', 'tool -P 5432'
+    foreach ($k in $keepCases2) { $m = Protect-PccCmd $k; Assert ($m -eq $k) "不是機密的參數保持原樣：$k（$m）" }
+    # 命令列可以長達三萬多字：重複樣式很多的極端輸入也要很快處理完
+    $swMask = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($long in ('ab-' * 10000), ('pass-' * 6000), ('sk-' * 10000), ('token_' * 5000), ('pass=' * 1000), ('token ' * 1000)) { [void](Protect-PccCmd $long) }
+    $swMask.Stop()
+    Assert ($swMask.Elapsed.TotalSeconds -lt 10) "三萬字、重複樣式很多的命令列，遮蔽在 10 秒內做完（$([math]::Round($swMask.Elapsed.TotalSeconds, 2)) 秒）"
     # Windows 服務（Session 0）同時看起來像 agent 或開發工具時，仍要提醒「不要直接結束」
     $S = { param($b) Format-PccSize $b }
     $mkApp = { param($root, $svc, $agent, $devSrv) [pscustomobject]@{ RootName = $root; Label = $root; Service = $svc; Agent = $agent; DevServer = $devSrv; Browser = $false; PrivateBytes = 1GB; Kinds = @() } }

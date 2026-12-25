@@ -15,8 +15,8 @@ param(
     [int]$RecentDays = 30,
     # 專案產物小於這個大小就不逐一列出（仍計入產物總計）
     [int]$MinArtifactMB = 10,
-    # 每個專案找產物時最多列舉幾個資料夾；超過就停止，並在該專案標 ArtifactsTruncated
-    [int64]$MaxDirsPerProject = 200000,
+    # 每個專案找產物時最多列舉幾個資料夾（至少 1）；超過就停止，並在該專案標 ArtifactsTruncated
+    [ValidateRange(1L, 9223372036854775807L)][int64]$MaxDirsPerProject = 200000,
     [ValidateSet('zh-TW', 'en')][string]$Lang
 )
 . "$PSScriptRoot\common.ps1"
@@ -85,6 +85,8 @@ foreach ($h in $hitList) {
     # 每個專案列舉的資料夾總數以 $MaxDirsPerProject 為限，沒找完時記在 ArtifactsTruncated
     $arts = New-Object System.Collections.Generic.List[object]
     $artTruncated = $false; $dirsLeft = [int64]$MaxDirsPerProject
+    $nestedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in $nested) { [void]$nestedSet.Add($n.TrimEnd('\')) }
     $pending = New-Object System.Collections.Generic.Queue[object]
     $pending.Enqueue(@($p, 0))
     while ($pending.Count) {
@@ -95,6 +97,9 @@ foreach ($h in $hitList) {
         $dirsLeft -= [int64]$cand.Dirs
         if ($cand.Truncated) { $artTruncated = $true }
         foreach ($c in @($cand.Hits | Where-Object { $_.IsDir -and -not $_.IsLink })) {
+            # 名稱剛好是產物名稱的巢狀專案（例如子模組放在 vendor、build 底下）：它另外列成一個專案，
+            # 這裡不當成產物、也不往裡面找，否則裡面的產物會同時算進外層專案與它自己
+            if ($nestedSet.Contains($c.Path.TrimEnd('\'))) { continue }
             $kind = Get-PccArtifactKind $c.Path
             if (-not $kind) {
                 if ($c.Name -notmatch '^(\.|node_modules$|venv$|__pycache__$)') { $pending.Enqueue(@($c.Path, ([int]$qi[1] + $c.Depth))) }
@@ -167,7 +172,7 @@ foreach ($pr in $projects) {
     if ($pr.CloudOnlyFiles) { $extra += (Msg "$($pr.CloudOnlyFiles) 個只在雲端的檔案沒有計入" "$($pr.CloudOnlyFiles) cloud-only files not counted") }
     '            ' + ($extra -join (Msg '；' '; '))
     foreach ($a in $pr.Artifacts) { "            {0} {1,10}  {2}  ({3})" -f (Msg '產物' 'artifact'), (Format-PccSize $a.Bytes), $a.Path, $a.Kind }
-    if ($pr.ArtifactsTruncated) { '            ' + (Msg '注意：這個專案的資料夾太多，產物只找了一部分（沒列出的仍算在專案大小裡）。' 'Note: this repository has too many folders, so only some artifacts were found (the rest still count toward its size).') }
+    if ($pr.ArtifactsTruncated) { '            ' + (Msg "注意：這個專案的資料夾太多，產物只找了一部分（沒列出的仍算在專案大小裡）。要找完可以用 -MaxDirsPerProject 調高上限（目前 $MaxDirsPerProject）再掃一次。" "Note: this repository has too many folders, so only some artifacts were found (the rest still count toward its size). To find them all, scan again with a higher -MaxDirsPerProject (now $MaxDirsPerProject).") }
 }
 foreach ($ri in $rootInfo) { if ($ri.Truncated) { Msg "注意：$($ri.Path) 的資料夾太多，只掃了一部分。可用 -Roots 指定專案所在位置。" "Note: $($ri.Path) has too many folders and was only partly scanned. Use -Roots to point at where your projects are." } }
 $s = $result.summary

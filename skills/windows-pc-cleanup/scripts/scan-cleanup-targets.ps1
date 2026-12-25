@@ -4,16 +4,16 @@ param([Parameter(Mandatory)][string]$SessionDir, [int]$OlderThanDays = 7, [switc
 $SessionDir = Get-PccSessionDir $SessionDir
 
 function Test-PccToolQueryOnPath {
-    # 程式所在的資料夾，是不是 PATH 裡某一個「完整路徑項目」（X:\… 或 \\主機\… 開頭）。只比對字串，不碰檔案系統。
-    # 項目去掉前後空白與引號、結尾反斜線，正規化（. 與 ..）後不分大小寫比對。
-    # 相對或不完整的項目（.、空字串、node_modules\.bin、C:foo、\foo）會依目前資料夾解析，不算。
+    # 程式所在的資料夾，是不是 PATH 裡某一個「完整路徑項目」（X:\…、X:/… 或 \\主機\… 開頭）。只比對字串，不碰檔案系統。
+    # 項目去掉前後空白與引號、結尾反斜線，正斜線換成反斜線，正規化（. 與 ..）後不分大小寫比對。
+    # 相對或不完整的項目（.、空字串、node_modules\.bin、C:foo、\foo、/foo）會依目前資料夾解析，不算。
     param([string]$Exe, [string]$PathValue)
     $dir = try { [System.IO.Path]::GetDirectoryName((ConvertTo-PccLexicalFullPath $Exe)) } catch { $null }
     if (-not $dir) { return $false }
     $dir = $dir.TrimEnd('\')
     foreach ($entry in "$PathValue" -split ';') {
         $p = $entry.Trim().Trim('"').Trim()
-        if ($p -notmatch '^([A-Za-z]:\\|\\\\)') { continue }
+        if ($p -match '^[A-Za-z]:[\\/]') { $p = $p.Replace('/', '\') } elseif ($p -notmatch '^\\\\') { continue }
         $n = try { (ConvertTo-PccLexicalFullPath $p).TrimEnd('\') } catch { $null }
         if ($n -and [string]::Equals($n, $dir, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
     }
@@ -30,25 +30,23 @@ function Resolve-PccToolQuery {
     $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -match '\.(exe|cmd|bat)$' } | Select-Object -First 1
     if (-not $cmd) { return $null }
     $exe = "$($cmd.Source)"; $full = $null
-    # PATH 的項目是相對路徑時 Get-Command 回傳相對位置；項目是「.」時回傳的卻是完整路徑，所以還要對照 PATH 的項目
-    if ([System.IO.Path]::IsPathRooted($exe) -and $exe -match '^([A-Za-z]:\\|\\\\)') { $full = try { ConvertTo-PccLexicalFullPath $exe } catch { $null } }
+    # PATH 的項目是相對路徑時 Get-Command 回傳相對位置；項目是「.」時回傳的卻是完整路徑，所以還要對照 PATH 的項目。
+    # 項目用正斜線寫（C:/tools/bin）時回傳的路徑也帶正斜線，一樣是完整路徑（ConvertTo-PccLexicalFullPath 會換成反斜線）
+    if ([System.IO.Path]::IsPathRooted($exe) -and $exe -match '^([A-Za-z]:[\\/]|\\\\)') { $full = try { ConvertTo-PccLexicalFullPath $exe } catch { $null } }
     if (-not $full -or -not (Test-PccToolQueryOnPath $full $env:Path)) {
         if (-not @($script:PccToolQuerySkipped | Where-Object { $_.Name -eq $Name }).Count) { $script:PccToolQuerySkipped.Add([pscustomobject]@{ Name = $Name; Path = $exe; Reason = 'relative-path' }) }
         return $null
     }
     $full
 }
-function Start-PccToolQuery {
-    # 啟動唯讀的查詢指令（例如 npm config get cache），不等待結束；所有查詢同時跑，最後再用 Get-PccToolQuery 收結果。
-    # 指令不存在、或解析到不能執行的位置（見 Resolve-PccToolQuery）時回傳 $null。
-    param([string]$Name, [string[]]$Arguments)
-    if ($SkipToolQueries) { return $null }
-    $exe = Resolve-PccToolQuery $Name
-    if (-not $exe) { return $null }
-    $argLine = ($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+function Start-PccToolQueryProcess {
+    # 用完整路徑啟動一個唯讀的查詢程式，不等待結束。.cmd／.bat 經由 cmd.exe /d /s /c 執行。
+    param([string]$Exe, [string[]]$Arguments)
+    # 含空白或 cmd 特殊字元（| & < > ^ 括號）的參數加引號：經 cmd.exe 執行時才不會被當成管線或重新導向
+    $argLine = ($Arguments | ForEach-Object { if ($_ -match '[\s|&<>^()]') { '"' + $_ + '"' } else { $_ } }) -join ' '
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    if ($exe -match '\.(cmd|bat)$') { $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'; $psi.Arguments = "/d /s /c `"`"$exe`" $argLine`"" }
-    else { $psi.FileName = $exe; $psi.Arguments = $argLine }
+    if ($Exe -match '\.(cmd|bat)$') { $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'; $psi.Arguments = "/d /s /c `"`"$Exe`" $argLine`"" }
+    else { $psi.FileName = $Exe; $psi.Arguments = $argLine }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
     # 不繼承目前的工作目錄：在專案資料夾執行時，go.mod 的 go 版本或 package.json 的 packageManager 會讓工具自動下載工具鏈，
     # 專案自己的 .npmrc／uv.toml 也會改變查到的位置。改在系統資料夾執行（一般使用者不能寫入），並關閉自動下載與更新檢查。
@@ -62,6 +60,15 @@ function Start-PccToolQuery {
         $p = [System.Diagnostics.Process]::Start($psi)
         @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
     } catch { $null }
+}
+function Start-PccToolQuery {
+    # 啟動唯讀的查詢指令（例如 npm config get cache），不等待結束；所有查詢同時跑，最後再用 Get-PccToolQuery 收結果。
+    # 指令不存在、或解析到不能執行的位置（見 Resolve-PccToolQuery）時回傳 $null。
+    param([string]$Name, [string[]]$Arguments)
+    if ($SkipToolQueries) { return $null }
+    $exe = Resolve-PccToolQuery $Name
+    if (-not $exe) { return $null }
+    Start-PccToolQueryProcess $exe $Arguments
 }
 $script:queryDeadline = $null
 function Get-PccToolQuery {
@@ -77,6 +84,17 @@ function Get-PccToolQuery {
     $line = @($Query.Out.Result -split "`r?`n" | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -and $_ -notmatch '[<>|*?]' -and [System.IO.Path]::IsPathRooted($_) }) | Select-Object -Last 1
     if ($line) { try { return [System.IO.Path]::GetFullPath($line) } catch { } }
     return $null
+}
+function Get-PccToolQueryDockerUsage {
+    # docker system df 的結果（每列 Type、Size、Reclaimable）；沒有啟動、失敗或逾時都不回傳東西。
+    # 用 Process 執行而不是 &：docker 的結束代碼不會留在 $LASTEXITCODE，變成這支腳本的結束代碼（桌面版以結束代碼判斷成功與否）。
+    param([string]$Exe, [int]$TimeoutSeconds = 60)
+    $q = Start-PccToolQueryProcess $Exe @('system', 'df', '--format', '{{.Type}}|{{.Size}}|{{.Reclaimable}}')
+    if (-not $q) { return }
+    # 逾時只結束這裡自己啟動的查詢程序，不影響其他程式
+    if (-not $q.Process.WaitForExit($TimeoutSeconds * 1000)) { try { $q.Process.Kill() } catch { }; return }
+    if ($q.Process.ExitCode -ne 0) { return }
+    $q.Out.Result -split "`r?`n" | Where-Object { $_ } | ForEach-Object { $p = $_ -split '\|'; [pscustomobject]@{ Type = $p[0]; Size = $p[1]; Reclaimable = $p[2] } }
 }
 # 因為安全理由沒有執行的查詢指令（Name、Path、Reason：relative-path = 不是從 PATH 裡的完整路徑項目找到的）
 $script:PccToolQuerySkipped = New-Object System.Collections.Generic.List[object]
@@ -239,13 +257,15 @@ $tempTop = @(Get-ChildItem -LiteralPath $env:TEMP -Force -ErrorAction SilentlyCo
 $rb = (New-Object -ComObject Shell.Application).Namespace(10).Items()
 $recycle = [pscustomobject]@{ Count = $rb.Count; Bytes = [int64](($rb | Measure-Object -Property Size -Sum).Sum) }
 
-# Docker（有安裝才查）
+# Docker（有安裝才查）。Docker 沒有啟動是正常情況，不是掃描錯誤；dockerStatus 分清楚是哪一種：
+# not-installed = PATH 裡找不到；not-run = 找到了但沒有執行（見 toolQueriesSkipped）；no-result = 沒有啟動、查詢失敗或逾時；ok = 有資料
 $docker = $null
-# 和查快取位置的指令用同一條規則：只執行從 PATH 裡的完整路徑項目找到的 docker
+# 和查快取位置的指令用同一條規則與同樣的方式執行：只執行從 PATH 裡的完整路徑項目找到的 docker，工作目錄在系統資料夾。
 $dockerExe = Resolve-PccToolQuery 'docker'
+$dockerStatus = if ($dockerExe) { 'no-result' } elseif (@($script:PccToolQuerySkipped | Where-Object { $_.Name -eq 'docker' }).Count) { 'not-run' } else { 'not-installed' }
 if ($dockerExe) {
-    $df = & $dockerExe system df --format '{{.Type}}|{{.Size}}|{{.Reclaimable}}' 2>$null
-    if ($LASTEXITCODE -eq 0) { $docker = @($df | ForEach-Object { $p = $_ -split '\|'; [pscustomobject]@{ Type = $p[0]; Size = $p[1]; Reclaimable = $p[2] } }) }
+    $dockerRows = @(Get-PccToolQueryDockerUsage $dockerExe)
+    if ($dockerRows.Count) { $docker = $dockerRows; $dockerStatus = 'ok' }
 }
 
 $result = [ordered]@{
@@ -256,6 +276,7 @@ $result = [ordered]@{
     tempTop = $tempTop
     recycleBin = $recycle
     docker = $docker
+    dockerStatus = $dockerStatus
     # 沒有執行的查詢指令：不是從 PATH 裡的完整路徑項目找到的（對應的項目改用預設位置）
     toolQueriesSkipped = $script:PccToolQuerySkipped.ToArray()
     isAdmin = (Test-PccIsAdmin)
@@ -273,3 +294,5 @@ Msg "資源回收筒: $($recycle.Count) 項，$(Format-PccSize $recycle.Bytes)" 
 if ($links.Count) { Msg "使用者資料夾中的連結（大小會算在目標磁碟）:" "Links in the user profile (size counts toward the target drive):"; $links | ForEach-Object { "  $($_.Path) -> $($_.Target)" } }
 foreach ($sk in $result.toolQueriesSkipped) { Msg "沒有執行 $($sk.Name)（$($sk.Path)）：它不是從 PATH 裡的完整路徑項目找到的，可能是目前資料夾裡的同名程式，不是你安裝的工具；對應的項目改用預設位置。請檢查 PATH 是否含「.」、相對路徑或不完整的項目。" "Did not run $($sk.Name) ($($sk.Path)): it was not found through a full-path entry of PATH, so it may be a same-named program in the current folder rather than the tool you installed; the default location is used instead. Check whether PATH contains `".`", a relative entry or an incomplete entry." }
 if ($docker) { 'Docker:'; $docker | ForEach-Object { (Msg "  {0,-14} {1,10} 可回收 {2}" "  {0,-14} {1,10} reclaimable {2}") -f $_.Type, $_.Size, $_.Reclaimable } }
+elseif ($dockerStatus -eq 'no-result') { Msg 'Docker: 有安裝，但查不到用量（Docker 沒有啟動，或查詢沒有回應）。不影響其他項目；要看用量請啟動 Docker 後再掃一次。' 'Docker: installed, but its usage could not be read (Docker is not running, or the query did not answer). Other items are not affected; start Docker and scan again to see its usage.' }
+elseif ($dockerStatus -eq 'not-installed') { Msg 'Docker: 沒有安裝（PATH 裡找不到 docker）' 'Docker: not installed (docker was not found in PATH)' }

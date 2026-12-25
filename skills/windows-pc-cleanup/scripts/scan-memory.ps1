@@ -295,31 +295,78 @@ function Hide-PccUser([string]$s) {
 }
 function Protect-PccCmd([string]$s) {
     # 命令列：遮蔽使用者名稱，並把 token／password／key 之類參數的值換成 ***。寧可多遮，也不要漏掉機密；只有明顯不是機密的才保留。
+    # 這是樣式比對，不保證遮到所有機密（例如位置參數形式的密碼 net use \\主機\分享 密碼、引號沒有關閉的值）。
     if (-not $s) { return $s }
     $s = Hide-PccUser $s
+    $full = $s   # 下面判斷命令列裡有哪些程式時用原本的文字：程式名稱可能已經被當成值遮掉（sshpass -e mysql -p密碼）
+    $val = '"[^"]*"|''[^'']*''|[^\s"'']+'
+    $ic = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
     # Authorization 標頭：連同 Bearer／Basic 之類的類型一起遮
     $s = [regex]::Replace($s, '(?i)(\bauthorization["'']?\s*[:=]\s*)(?:[a-z]+\s+)?[^\s"'']+', '$1***')
-    # 名稱含 token／password／secret／key／auth／credential 的參數，後面的值換成 ***（--secret-key=x、--api-key x、MY_TOKEN=x、"token": "x"）。
+    # 已知格式的裸 token（不論出現在哪裡）：sk-…、GitHub 的 ghp_／gho_／ghu_／ghs_／ghr_／github_pat_、Slack 的 xox?-。夠長才算，區分大小寫
+    $s = [regex]::Replace($s, '(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{20,})', '***')
+    # 名稱含 token／password／secret／key／auth／credential 等字的參數，後面的值換成 ***（--secret-key=x、--api-key x、MY_TOKEN=x、"token": "x"）。
+    # 第一組關鍵字前面可以直接接英數字（PGPASSWORD、--authtoken、--dbpassword、SharedAccessKey、AccountKey）；
+    #   pass 前面是 by、com、sur、tres、band、low、high、all 時不算（bypass、compass、ffmpeg 的 lowpass／highpass 濾波器）。
+    # 第二組（auth、credential、bearer、cookie、pw、pat）太短或太常見，要是完整的一段（--pw、DB_PW、GH_PAT、--cookie）。
     # 不比對的情況（用 lookahead 排除，後面的字才能繼續被檢查）：
     #   --no-auth、--disable-auth 這類否定旗標後面接的不是它的值（--no-auth server.js）；
-    #   不帶旗標符號的 auth／credential 後面接純小寫英文字的子指令（git credential fill、gh auth login）。
-    $kw = '(?<![\w-])(?!(?:--?|/)(?:no|disable|disabled|skip|without|ignore)[-_][a-z0-9_-]*(?=\s|$))(?!(?:auth|credentials?)[ \t]+(?-i:[a-z]+(?:-[a-z]+)*)(?=\s|$))' +
-        '(?<pre>(?:--?|/)?\b(?<name>(?:[a-z0-9]+[-_])*(?<kw>token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|credential|bearer)(?<pl>s)?(?:[-_][a-z0-9]+)*)\b["'']?\s*[=:\s]\s*)(?<val>"[^"]*"|''[^'']*''|[^\s"'']+)'
-    $s = [regex]::Replace($s, $kw, [System.Text.RegularExpressions.MatchEvaluator] {
-        param($m)
+    #   不帶旗標符號的 auth／credential 後面接純小寫英文字的子指令（git credential fill、gh auth login）；
+    #   不帶旗標符號、後面用空白接下一個字的 pass／pw／pat（一般的字，例如 first pass at it）。
+    # 名稱最前面可以有底線（npm 的 _authToken=、_password=）。
+    # 名稱前後用 - _ 接的段數各以 32 段為限，減少重複樣式（ab-ab-ab-…）的回溯。這不保證任何輸入都很快：例如關鍵字後面接大量連續空白，
+    # 或 pass=pass=pass=… 這種一長串，時間仍隨長度平方成長。呼叫的地方都先把連續空白併成一個、截到 1000 字，所以實際上不會遇到。
+    $kw = '(?<![\w-])(?!(?:--?|/)(?:no|disable|disabled|skip|without|ignore)[-_][a-z0-9_-]*(?=\s|$))(?!(?:auth|credentials?)[ \t]+(?-i:[a-z]+(?:-[a-z]+)*)(?=\s|$))(?!(?:pass|pw|pat)[ \t])' +
+        '(?:--?|/)?\b_{0,2}(?<name>(?:[a-z0-9]+[-_]){0,32}(?:[a-z0-9]*?(?<kw>passphrase|password|passwd|(?<!by|com|sur|tres|band|low|high|all)pass|pwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|account[-_]?key)|(?<kw>auth|credential|bearer|cookie|pw|pat))(?<pl>s)?(?:[-_][a-z0-9]+){0,32})\b["'']?\s*[=:\s]\s*(?=(?<val>' + $val + '))'
+    # 值放在 lookahead 裡，下一次比對從「值的開頭」而不是值的後面開始：值本身又是參數名稱時（gopass --token 值、--cookie-jar --token 值、--pass token 值），
+    # 分不出哪一個才是機密，兩個都遮。不能改成「看起來像旗標的就不當成值」，那樣 - 開頭的密碼（--password -abc）會留在原地。
+    $sb = New-Object System.Text.StringBuilder; $done = 0
+    foreach ($m in [regex]::Matches($s, $kw, $ic)) {
+        $v = $m.Groups['val']; $end = $v.Index + $v.Length
         # 數量不是機密：複數的 tokens，或名稱帶 max／limit／count 等字的 token 參數，後面是純數字時保留（--tokens 5、--max-tokens=4096）
-        if ($m.Groups['kw'].Value -eq 'token' -and $m.Groups['val'].Value -match '^["'']?\d{1,9}["'']?$' -and
-            ($m.Groups['pl'].Success -or $m.Groups['name'].Value -match '(?i)(^|[-_])(max|min|num|n|limit|count|budget|size|length|len|window)([-_]|$)')) { return $m.Value }
-        $m.Groups['pre'].Value + '***'
-    }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if ($m.Groups['kw'].Value -eq 'token' -and $v.Value -match '^["'']?\d{1,9}["'']?$' -and
+            ($m.Groups['pl'].Success -or $m.Groups['name'].Value -match '(?i)(^|[-_])(max|min|num|n|limit|count|budget|size|length|len|window)([-_]|$)')) { continue }
+        # 編碼的第幾遍不是機密（ffmpeg -pass 1、x264 --pass 2）
+        if ($m.Groups['name'].Value -eq 'pass' -and $v.Value -match '^[1-3]$') { continue }
+        # Cookie: a=b; c=d 標頭：值裡有空白與分號，遮到引號或行尾
+        if ($v.Value -notmatch '^["'']' -and $m.Value -match '(?i)cookie["'']?\s*:\s*$') { $q = $s.IndexOfAny([char[]]"`"'`r`n", $v.Index); $end = if ($q -ge 0) { $q } else { $s.Length } }
+        # 值就是、或結尾是 -p、-a、-u、--user 這些旗標時（sshpass -p 密碼、--opt=-p 密碼、--cookie-jar -u 帳號:密碼），留著旗標，後面的值由下面各自的規則處理
+        else { $end -= [regex]::Match($v.Value, '(?i)(?<![\w-])(?:-[pau]|--(?:proxy-)?user)$').Length; if ($end -eq $v.Index) { continue } }
+        # 和上一段重疊時（--pass "a token b"）只把範圍延長，不重複寫 ***
+        if ($v.Index -ge $done) { [void]$sb.Append($s.Substring($done, $v.Index - $done)).Append('***') }
+        if ($end -gt $done) { $done = $end }
+    }
+    $s = $sb.Append($s.Substring($done)).ToString()
+    # SAS 網址的簽章（?sv=…&sig=…）
+    $s = [regex]::Replace($s, '(?i)(?<![A-Za-z0-9_])(sig=)[^&\s"'';]+', '$1***')
     # 網址裡的帳號密碼或 token（https://user:pass@host、https://ghp_xxx@github.com）
-    $s = [regex]::Replace($s, '(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@', '$1***@')
+    $s = [regex]::Replace($s, '(?i)([a-z0-9+.-]://)[^/\s@]+@', '$1***@')
+    # -u 帳號:密碼、--user 帳號:密碼（curl 等）：遮掉冒號後面。沒有冒號的（mysql -u root）、網址（-u https://…）、
+    # 磁碟路徑（-u C:\x）、uid:gid（-u 1000:1000）保留
+    $userPass = '(?:"(?<u>[^":\s]{2,}):(?!//)(?<p>[^"]*)"|''(?<u>[^'':\s]{2,}):(?!//)(?<p>[^'']*)''|(?<u>[^\s:"'']{2,}):(?!//)(?<p>[^\s"'']+))'
+    $userPassMask = [System.Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        if ($m.Groups['u'].Value -match '^\d+$' -and $m.Groups['p'].Value -match '^\d+$') { return $m.Value }
+        $q = if ($m.Value.EndsWith('"')) { '"' } elseif ($m.Value.EndsWith("'")) { "'" } else { '' }
+        $m.Groups['pre'].Value + $q + $m.Groups['u'].Value + ':***' + $q
+    }
+    $s = [regex]::Replace($s, '(?<![\w-])(?<pre>(?:(?-i:-u)|--user|--proxy-user)(?:\s+|=))' + $userPass, $userPassMask, $ic)
     # -p 值（mysql、sshpass 等的密碼）：純數字或連接埠對應（-p 8080、-p 8080:80）明顯不是密碼，其餘都遮
     $s = [regex]::Replace($s, '(?<![\w-])(-p\s+)("[^"]*"|''[^'']*''|[^\s"'']+)', [System.Text.RegularExpressions.MatchEvaluator] {
         param($m)
         if ($m.Groups[2].Value -match '^["'']?[\d.:]{1,21}["'']?$' -or $m.Groups[2].Value -eq '***') { return $m.Value }
         $m.Groups[1].Value + '***'
     })
+    # 以下的寫法在別的程式是常見的一般旗標（-p8080、-pthread、-pipe、grep -P、-a），只在命令列裡出現對應的程式名稱時才套用
+    $prog = { param($names) '(?i)(?:^|[\\/"''\s])(?:' + $names + ')(?:\.exe)?(?=["''\s]|$)' }
+    # 連寫的 -p密碼（mysql -uroot -pXXX、7z -pXXX）、rar 的 -hp密碼：這些程式的 -p 後面一定是密碼，純數字也遮
+    if ($full -match (& $prog 'mysql\w*|mariadb[\w-]*|7z[a-z]{0,2}|rar|unrar|winrar')) { $s = [regex]::Replace($s, '(?<![\w-])(-(?:hp|p))(?:' + $val + ')', '$1***') }
+    # sqlcmd／osql／bcp 的 -P 密碼（大寫，可以連寫）
+    if ($full -match (& $prog 'sqlcmd|osql|bcp')) { $s = [regex]::Replace($s, '(?<![\w-])(-P\s*)(?:' + $val + ')', '$1***') }
+    # redis-cli -a 密碼
+    if ($full -match (& $prog 'redis-cli')) { $s = [regex]::Replace($s, '(?<![\w-])(-a\s+)(?:' + $val + ')', '$1***') }
+    # curl 連寫的 -u帳號:密碼，以及和其他不帶值的短旗標合寫的（-sSu 帳號:密碼）
+    if ($full -match (& $prog 'curl')) { $s = [regex]::Replace($s, '(?<![\w-])(?<pre>-[0-46aBfgGiIjJklLnNOpqRsSvVZ#]{0,12}u\s*)' + $userPass, $userPassMask) }
     $s
 }
 function Get-PccShort([string]$s, [int]$Max = 300) { if (-not $s) { return $s }; $s = ($s -replace '\s+', ' ').Trim(); if ($s.Length -gt $Max) { $s.Substring(0, $Max) + '…' } else { $s } }

@@ -24,6 +24,8 @@ pub struct ToolResult {
     pub ok: bool,
     pub cancelled: bool,
     pub exit_code: i32,
+    /// output 裡以 `ERROR: ` 開頭的行數。腳本的非終止錯誤不影響結束代碼，所以 ok 是 true 時也可能大於 0
+    pub error_lines: usize,
     pub output: String,
     pub data: Value,
 }
@@ -515,7 +517,7 @@ fn msg(zh: bool, z: &str, e: &str) -> String {
 }
 
 fn finish(out: RunOutput, data: Value) -> ToolResult {
-    ToolResult { ok: out.exit_code == 0, cancelled: false, exit_code: out.exit_code, output: out.output, data }
+    ToolResult { ok: out.exit_code == 0, cancelled: false, exit_code: out.exit_code, error_lines: scripts::count_error_lines(&out.output), output: out.output, data }
 }
 
 fn cancelled(zh: bool) -> ToolResult {
@@ -523,6 +525,7 @@ fn cancelled(zh: bool) -> ToolResult {
         ok: false,
         cancelled: true,
         exit_code: -1,
+        error_lines: 0,
         output: msg(zh, "使用者在確認視窗按了取消，沒有執行。", "The user clicked Cancel in the confirmation dialog; nothing was done."),
         data: Value::Null,
     }
@@ -922,6 +925,17 @@ pub fn run_tool(core: &Core, name: &str, args: &Value, origin: &Origin) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_counts_error_lines_without_changing_ok() {
+        let r = finish(RunOutput { exit_code: 0, output: "ERROR: a\nok\nERROR: b".into() }, Value::Null);
+        assert_eq!((r.ok, r.exit_code, r.error_lines), (true, 0, 2));
+        let r = finish(RunOutput { exit_code: 1, output: "no error text".into() }, Value::Null);
+        assert_eq!((r.ok, r.exit_code, r.error_lines), (false, 1, 0));
+        // 桌面版前端收到的欄位名稱
+        let v = serde_json::to_value(finish(RunOutput { exit_code: 0, output: String::new() }, Value::Null)).unwrap();
+        assert_eq!(v, json!({ "ok": true, "cancelled": false, "exitCode": 0, "errorLines": 0, "output": "", "data": null }));
+    }
 
     #[test]
     fn inside_requires_separator() {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { CleanupTarget } from "./api";
-import { OLDER_THAN_DAYS, cleanupArgs, cleanupTool, expectedBytes, isSelectable, parseHealth, parsePlan, parseTargets, runStatusOf } from "./cleanup";
+import { OLDER_THAN_DAYS, cleanupArgs, cleanupTool, errorLinesNote, expectedBytes, isSelectable, parseHealth, parsePlan, parseTargets, runStatusOf } from "./cleanup";
+import { translate, type TFunc } from "./i18n";
 
 function target(over: Partial<CleanupTarget> = {}): CleanupTarget {
   return {
@@ -48,6 +49,23 @@ describe("清理參數", () => {
     expect(runStatusOf({ ok: true, cancelled: true } as never)).toBe("cancelled");
     expect(runStatusOf({ ok: true } as never)).toBe("ok");
     expect(runStatusOf({ ok: false } as never)).toBe("failed");
+  });
+});
+
+describe("errorLinesNote：腳本回報錯誤時的提示", () => {
+  const zh: TFunc = (k, v) => translate("zh-TW", k, v);
+  const en: TFunc = (k, v) => translate("en", k, v);
+  const result = (errorLines: number, ok = true) => ({ ok, cancelled: false, exitCode: ok ? 0 : 1, errorLines, output: "", data: null });
+  it("沒有錯誤或沒有結果時不顯示", () => {
+    expect(errorLinesNote(zh, result(0))).toBeNull();
+    expect(errorLinesNote(zh, null)).toBeNull();
+    expect(errorLinesNote(zh, undefined)).toBeNull();
+  });
+  it("大於 0 時兩種語言都顯示數量，工具回成功時也顯示，狀態不變", () => {
+    expect(errorLinesNote(zh, result(3))).toContain("3 個錯誤，結果可能不完整");
+    expect(errorLinesNote(en, result(3))).toContain("3 error(s); the result may be incomplete");
+    expect(errorLinesNote(en, result(1, false))).toContain("1 error(s)");
+    expect(runStatusOf(result(3))).toBe("ok");
   });
 });
 

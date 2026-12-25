@@ -21,6 +21,8 @@ export interface ToolResult {
   /** 使用者在確認視窗按了取消 */
   cancelled: boolean;
   exitCode: number;
+  /** output 裡以 "ERROR: " 開頭的行數；ok 是 true 時也可能大於 0，代表結果可能不完整或不正確 */
+  errorLines: number;
   /** 腳本的文字輸出（已是 UTF-8） */
   output: string;
   data: unknown;

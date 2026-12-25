@@ -221,7 +221,7 @@ pub(crate) fn execute(core: &Core, argv: &[String], stdin: &mut dyn Read) -> (Va
             } else {
                 EXIT_FAILED
             };
-            (json!({ "ok": r.ok, "tool": name, "cancelled": r.cancelled, "exitCode": r.exit_code, "output": r.output, "data": r.data, "sessionDir": session }), code)
+            (json!({ "ok": r.ok, "tool": name, "cancelled": r.cancelled, "exitCode": r.exit_code, "errorLines": r.error_lines, "output": r.output, "data": r.data, "sessionDir": session }), code)
         }
         Err(e) => (json!({ "ok": false, "tool": name, "cancelled": false, "error": e, "sessionDir": session }), EXIT_FAILED),
     }

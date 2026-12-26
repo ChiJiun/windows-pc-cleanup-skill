@@ -1,5 +1,5 @@
 ---
-name: windows-pc-cleanup
+name: pc-cleanup
 description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理與軟硬體健康檢查，最後產生可溯源的 HTML 總整報告。每一個會改動電腦的步驟都要先取得使用者確認，並留下可還原的紀錄。當使用者說「清理電腦」「釋放磁碟空間」「電腦變慢」「記憶體不夠」「整理下載資料夾／桌面」「檢查電腦健康」「看工作管理員有沒有異常」，或要求 Windows 版的 disk cleanup / PC cleaner 時使用。不適用於 macOS、Linux 或伺服器。
 ---
 
@@ -27,7 +27,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 
 ## 執行環境
 
-- 腳本在本檔所在資料夾底下的 `scripts/`，相容 Windows PowerShell 5.1 與 PowerShell 7。用 `powershell -ExecutionPolicy Bypass -File <腳本> ...` 執行。下面範例中的 `scripts/...` 都是相對於本 skill 資料夾；目前目錄不同時請改用完整路徑（例如 `%USERPROFILE%\.claude\skills\windows-pc-cleanup\scripts\...` 或 plugin 安裝的位置）。
+- 腳本在本檔所在資料夾底下的 `scripts/windows/`，相容 Windows PowerShell 5.1 與 PowerShell 7。用 `powershell -ExecutionPolicy Bypass -File <腳本> ...` 執行。下面範例中的 `scripts/windows/...` 都是相對於本 skill 資料夾；目前目錄不同時請改用完整路徑（例如 `%USERPROFILE%\.claude\skills\pc-cleanup\scripts\windows\...` 或 plugin 安裝的位置）。
 - 腳本檔是 **UTF-8 with BOM**（5.1 沒有 BOM 會把中文讀成亂碼）。修改後要保留 BOM。
 - 從 PowerShell 7 經由其他行程（bash、cmd、node、agent）啟動 Windows PowerShell 5.1 時，可能繼承到 PowerShell 7 的 `PSModulePath`，有些內建指令（例如 `Get-FileHash`）會變成找不到。腳本不依賴受影響的指令；自己要用這些指令時，先確認能用。
 - 大多數掃描不需要系統管理員權限。需要權限的項目（Windows Update 快取、系統 Temp、`Optimize-VHD`、WinSxS 分析、系統還原點用量、Minidump、Prefetch）就列為「請使用者自己做」，並附上步驟。腳本不會嘗試提權，沒有權限也不會失敗，而是把這些值標成 `needs-admin`。
@@ -48,7 +48,7 @@ description: 在 Windows 電腦上做完整掃描、分級清理、檔案整理�
 ### 0. 建立工作階段
 
 ```powershell
-$S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-TW   # 印出工作階段資料夾路徑；英文使用者改用 -Lang en
+$S = powershell -ExecutionPolicy Bypass -File scripts/windows/new-session.ps1 -Lang zh-TW   # 印出工作階段資料夾路徑；英文使用者改用 -Lang en
 ```
 
 之後所有腳本都要帶 `-SessionDir $S`。`baseline.json` 會記下開始時的磁碟空間和這次使用的語言，報告用它比較前後差異。
@@ -123,7 +123,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 4. 使用者同意後才執行 `organize-apply.ps1 -Plan <計畫> -Apply`。紀錄和 `organize-undo.ps1` 會複製到整理目標底下的紀錄資料夾（規則檔的 `logFolder`，中文規則為 `_整理紀錄`，英文規則為 `_organize-logs`），就算工作階段資料夾被刪也能還原。
    - 移除項目預設送資源回收筒；放不進資源回收筒的會保留原檔並記為 `FAILED`。想要每一項都能用 `organize-undo.ps1` 還原，加 `-QuarantineDir <隔離資料夾>`。
    - 送進資源回收筒的項目，在整理紀錄 CSV 的 `Final` 欄標記為語言無關的 `(RecycleBin)`。`organize-undo.ps1` 仍可讀取舊版紀錄中的 `(資源回收筒)` 標記。
-   - 重複檔在移除前會重新確認保留的那份還在、內容仍相同，否則略過。讀不到的檔案（例如被其他程式鎖住）不參與重複比對，也不列入計畫；輸出會說明有幾個。
+   - 重複檔在移除前會重新確認保留的那份還在、內容仍相同，否則略過。產生計畫時，只有和其他檔案同大小的檔案才會讀取內容來比對；其中讀不到的（例如被其他程式鎖住）不參與比對，也不列入計畫，輸出會說明有幾個。大小獨一無二的檔案不會讀取內容，所以就算被鎖住也不會算進這個數量，仍會照常列入計畫；執行時如果還鎖著，可能會記為 `FAILED`。
 5. 驗證：最上層沒有散落的檔案、各資料夾數量和計畫相符、資源回收筒的數量相符。紀錄中有 `FAILED` 或 `SKIPPED` 的項目要逐一回報。
 6. 還原：`organize-undo.ps1 -Log <紀錄> -Apply`。有任何項目沒有回到原位（失敗、找不到、原位置已有同名項目）時結束代碼為 1，要把這些項目告訴使用者。
 
@@ -139,7 +139,7 @@ $S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang zh-T
 ### 6. HTML 總整報告
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts/windows/build-report.ps1 -SessionDir $S
 ```
 
 產生 `report.html`：單一檔案、完全離線、支援深色模式和列印。報告語言依上面「語言」的規則決定（通常沿用工作階段的語言）。內容包括：

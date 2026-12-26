@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 # 既有測試比對中文輸出，固定用 zh-TW；英文版另有一段測試（子程序會繼承這個環境變數）
 $env:PCC_LANG = 'zh-TW'
 $repo = Split-Path $PSScriptRoot -Parent
-$scripts = Join-Path $repo 'skills\windows-pc-cleanup\scripts'
+$scripts = Join-Path $repo 'skills\pc-cleanup\scripts\windows'
 . (Join-Path $scripts 'common.ps1')
 $ps = (Get-Process -Id $PID).Path
 $script:failures = 0; $script:passes = 0
@@ -36,7 +36,7 @@ try {
         $nonAscii = @($bytes | Where-Object { $_ -gt 127 }).Count -gt 0
         Assert ((-not $nonAscii) -or $hasBom) "$($f.Name) 含非 ASCII 字元時有 UTF-8 BOM"
     }
-    $rules = Read-PccJson (Join-Path $repo 'skills\windows-pc-cleanup\assets\organize-rules.default.json')
+    $rules = Read-PccJson (Join-Path $repo 'skills\pc-cleanup\assets\organize-rules.default.json')
     Assert ($null -ne $rules -and $rules.topics.Count -gt 0) '預設整理規則是合法 JSON'
     foreach ($t in $rules.topics) { try { [void]('x' -match $t.pattern); $ok = $true } catch { $ok = $false }; Assert $ok "主題「$($t.name)」的 pattern 是合法正規表示式" }
 
@@ -346,7 +346,7 @@ try {
     Assert ($lkBad.Count -eq 0) "讀不到的檔案不列為重複，也不列入計畫（誤列：$(@($lkBad | ForEach-Object { "$(Split-Path $_.Source -Leaf)=$($_.Action)" }) -join ', ')）"
     Assert ($lkDup.Count -eq 1 -and $lkDup[0].Source -like '*e (1).txt' -and $lkDup[0].Keep -like '*\e.txt' -and @($lkRows | Where-Object { $_.Source -like '*d.pdf' }).Count -eq 1) "讀得到的重複檔仍偵測得到，其他檔案照常整理（$($lkDup.Count) 筆重複）"
     Assert ($lkWrap.Output -match '有 3 個檔案讀不到' -and $lkWrap.Output -notmatch 'a\.png|b\.pdf' -and $lkWrapEn.Output -match '3 files could not be read' -and $lkWrapEn.Output -notmatch 'a\.png|b\.pdf') '輸出說明有幾個檔案讀不到（中英文），不印檔名'
-    # 桌面版、CLI 與 MCP 依「ERROR: 」開頭的行數提示結果可能不完整：讀不到檔案時剛好一行，結束代碼仍是 0
+    # 桌面版、CLI 與 MCP 依「ERROR: 」開頭的行數提示結果可能不完整或不正確：讀不到檔案時剛好一行，結束代碼仍是 0
     $lkErr = @($lkWrap.Output -split "`r?`n" | Where-Object { $_ -like 'ERROR: *' })
     Assert ($lkWrap.Code -eq 0 -and $lkErr.Count -eq 1 -and $lkErr[0] -match '有 3 個檔案讀不到') "用桌面版的方式執行：讀不到檔案時有一行錯誤、結束代碼是 0（$($lkErr.Count) 行、結束代碼 $($lkWrap.Code)）"
     $lkLog = @(Import-Csv -LiteralPath @(Get-ChildItem -LiteralPath (Join-Path $work 'locked-s3') -Filter 'organize-log-*.csv')[0].FullName)
@@ -650,7 +650,8 @@ try {
     Assert ($gp3Out -match '-MaxDirsPerProject') '產物沒找完的提示說明可以用 -MaxDirsPerProject 調高上限'
     # -MaxDirsPerProject 至少要 1：0 或負數會讓每個專案一項產物都找不到，直接拒絕，不產生結果檔
     $gp4Session = Join-Path $work 'gp4-session'
-    $gp4Out = & { $ErrorActionPreference = 'Continue'; & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scripts 'scan-git-projects.ps1') -SessionDir $gp4Session -Roots $gRoot2 -MaxDirsPerProject 0 2>&1 | Out-String }
+    # 5.1 依主控台寬度把錯誤訊息切行（切在哪裡依腳本路徑長度而定，可能切在參數名稱中間），所以逐行取文字、去掉換行與空白後再比對
+    $gp4Out = (& { $ErrorActionPreference = 'Continue'; & $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scripts 'scan-git-projects.ps1') -SessionDir $gp4Session -Roots $gRoot2 -MaxDirsPerProject 0 2>&1 | ForEach-Object { "$_" } }) -join '' -replace '\s'
     $gp4Exit = $LASTEXITCODE
     Assert ($gp4Exit -ne 0 -and $gp4Out -match 'MaxDirsPerProject' -and -not (Test-Path -LiteralPath (Join-Path $gp4Session 'git-projects.json'))) "-MaxDirsPerProject 0 被拒絕，不產生結果檔（結束代碼 $gp4Exit）"
     # 巢狀專案的資料夾名稱剛好是產物名稱（build、vendor、deps）：它另外列成一個專案，裡面的產物只算在它自己，
@@ -1548,7 +1549,7 @@ try {
     Assert ($hashRow.Success -and $hashRow.Groups[1].Value -eq (Get-FileHash (Join-Path $session 'actions.jsonl') -Algorithm SHA256).Hash) '報告中的 SHA256 與實際檔案相符'
 
     Write-Host '== 英文版（-Lang en） =='
-    $enRules = Read-PccJson (Join-Path $repo 'skills\windows-pc-cleanup\assets\organize-rules.en.json')
+    $enRules = Read-PccJson (Join-Path $repo 'skills\pc-cleanup\assets\organize-rules.en.json')
     Assert ($null -ne $enRules -and $enRules.topics.Count -eq $rules.topics.Count) '英文整理規則是合法 JSON，主題數與中文版相同'
     foreach ($t in $enRules.topics) { try { [void]('x' -match $t.pattern); $ok = $true } catch { $ok = $false }; Assert $ok "英文主題「$($t.name)」的 pattern 是合法正規表示式" }
     $enSession = (Run 'new-session.ps1' @('-Root', (Join-Path $work 'sessions-en'), '-Lang', 'en')).Trim()

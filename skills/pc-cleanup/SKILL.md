@@ -1,5 +1,5 @@
 ---
-name: windows-pc-cleanup
+name: pc-cleanup
 description: Full scan, tiered cleanup, file organization, and hardware/software health check for a Windows PC, ending with a traceable HTML report. Every step that changes the computer requires the user's explicit confirmation first and leaves a log with a way to undo it. Use when the user wants to clean up the PC, free disk space, says the PC is slow or low on memory, wants to organize the Downloads folder or desktop, check PC health, or see whether anything looks abnormal in Task Manager, or asks for a Windows disk cleanup / PC cleaner. Also use for Chinese requests such as 「清理電腦」「釋放磁碟空間」「電腦變慢」「記憶體不夠」「整理下載資料夾／桌面」「檢查電腦健康」「看工作管理員有沒有異常」. Not for macOS, Linux, or servers.
 ---
 
@@ -25,7 +25,7 @@ See [references/safety-rules.md](references/safety-rules.md) for the detailed ru
 
 ## Environment
 
-- The scripts live in `scripts/` next to this file and work with both Windows PowerShell 5.1 and PowerShell 7. Run them with `powershell -ExecutionPolicy Bypass -File <script> ...`. The `scripts/...` paths in the examples below are relative to this skill's folder; if the current directory is different, use the full path (for example `%USERPROFILE%\.claude\skills\windows-pc-cleanup\scripts\...`, or wherever the plugin is installed).
+- The scripts live in `scripts/windows/` next to this file and work with both Windows PowerShell 5.1 and PowerShell 7. Run them with `powershell -ExecutionPolicy Bypass -File <script> ...`. The `scripts/windows/...` paths in the examples below are relative to this skill's folder; if the current directory is different, use the full path (for example `%USERPROFILE%\.claude\skills\pc-cleanup\scripts\windows\...`, or wherever the plugin is installed).
 - The scripts are saved as **UTF-8 with BOM** (without a BOM, 5.1 misreads the non-ASCII text in them). Keep the BOM when editing.
 - When Windows PowerShell 5.1 is started from PowerShell 7 through another process (bash, cmd, node, an agent), it can inherit PowerShell 7's `PSModulePath`, and some built-in commands (such as `Get-FileHash`) are then not found. The scripts do not depend on the affected commands; use them yourself only after checking that they work.
 - Most scans do not need administrator rights. Items that do (Windows Update cache, system Temp, `Optimize-VHD`, WinSxS analysis, restore point usage, Minidump, Prefetch) are listed as "for the user to do", with steps. The scripts never try to elevate and do not fail without admin; they mark such values as `needs-admin`.
@@ -46,7 +46,7 @@ See [references/safety-rules.md](references/safety-rules.md) for the detailed ru
 ### 0. Create a session
 
 ```powershell
-$S = powershell -ExecutionPolicy Bypass -File scripts/new-session.ps1 -Lang en   # prints the session folder path; use -Lang zh-TW for Chinese-speaking users
+$S = powershell -ExecutionPolicy Bypass -File scripts/windows/new-session.ps1 -Lang en   # prints the session folder path; use -Lang zh-TW for Chinese-speaking users
 ```
 
 Pass `-SessionDir $S` to every script after this. `baseline.json` records the starting disk space and the session language; the report uses it to compare before and after.
@@ -121,7 +121,7 @@ See [references/cleanup-catalog.md](references/cleanup-catalog.md) for how to cl
 4. Only after the user agrees, run `organize-apply.ps1 -Plan <plan> -Apply`. The log and `organize-undo.ps1` are copied into a log folder inside the organized folder (named by `logFolder` in the rules file; `_整理紀錄` in the Chinese rules, `_organize-logs` in the English rules), so the changes can be undone even if the session folder is deleted.
    - Removed items go to the Recycle Bin by default; anything that will not fit is left in place and logged as `FAILED`. If every item must be restorable with `organize-undo.ps1`, add `-QuarantineDir <quarantine folder>`.
    - Items sent to the Recycle Bin are marked `(RecycleBin)` in the `Final` column of the organize log CSV; this marker is the same in every language. `organize-undo.ps1` still reads the legacy `(資源回收筒)` marker in older logs.
-   - Before a duplicate is removed, the script re-checks that the copy being kept still exists and still has identical content; otherwise the duplicate is skipped. Files that cannot be read (for example locked by another program) are not compared for duplicates and are left out of the plan; the output says how many.
+   - Before a duplicate is removed, the script re-checks that the copy being kept still exists and still has identical content; otherwise the duplicate is skipped. When creating the plan, the script reads only files that have the same size as another file, to compare their contents. If one of them cannot be read (for example locked by another program), it is not compared and is left out of the plan; the output says how many. A locked file whose size is unique is never read, so it is not counted and is planned like any other file; if it is still locked when the plan is applied, it may be logged as `FAILED`.
 5. Verify: no loose files left at the top level, folder counts match the plan, and the Recycle Bin count matches. Report every `FAILED` or `SKIPPED` entry in the log to the user.
 6. Undo: `organize-undo.ps1 -Log <log> -Apply`. If any item does not make it back to its original location (failed, not found, or something with the same name is already there), the exit code is 1; tell the user which items those are.
 
@@ -137,7 +137,7 @@ See [references/cleanup-catalog.md](references/cleanup-catalog.md) for how to cl
 ### 6. HTML report
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-report.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts/windows/build-report.ps1 -SessionDir $S
 ```
 
 This produces `report.html`: a single file that works fully offline and supports dark mode and printing. Its language follows the rules in "Language" above (normally the session language). It contains:

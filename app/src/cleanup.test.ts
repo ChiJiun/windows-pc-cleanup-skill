@@ -62,8 +62,8 @@ describe("errorLinesNote：腳本回報錯誤時的提示", () => {
     expect(errorLinesNote(zh, undefined)).toBeNull();
   });
   it("大於 0 時兩種語言都顯示數量，工具回成功時也顯示，狀態不變", () => {
-    expect(errorLinesNote(zh, result(3))).toContain("3 個錯誤，結果可能不完整");
-    expect(errorLinesNote(en, result(3))).toContain("3 error(s); the result may be incomplete");
+    expect(errorLinesNote(zh, result(3))).toContain("3 個錯誤，結果可能不完整或不正確。");
+    expect(errorLinesNote(en, result(3))).toContain("3 error(s); the result may be incomplete or wrong.");
     expect(errorLinesNote(en, result(1, false))).toContain("1 error(s)");
     expect(runStatusOf(result(3))).toBe("ok");
   });

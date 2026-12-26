@@ -1,6 +1,6 @@
 English | [繁體中文](README.zh-TW.md)
 
-# windows-pc-cleanup-skill
+# pc-cleanup-skill
 
 A Claude Code skill for cleaning up and health-checking a Windows PC. It runs a full read-only scan first and presents tiered recommendations, **asks for your confirmation before every step that changes your computer**, logs every action so it can be traced and undone, and finishes with a self-contained HTML report.
 
@@ -26,13 +26,29 @@ A standalone Windows app built on the same scripts lives in [`app/`](app/README.
 **Option 1: Claude Code plugin marketplace**
 
 ```
-/plugin marketplace add ChiJiun/windows-pc-cleanup-skill
-/plugin install windows-pc-cleanup@windows-pc-cleanup-skill
+/plugin marketplace add ChiJiun/pc-cleanup-skill
+/plugin install pc-cleanup@pc-cleanup-skill
 ```
 
 **Option 2: Copy manually**
 
-Copy the whole `skills/windows-pc-cleanup` folder into `%USERPROFILE%\.claude\skills\`.
+Copy the whole `skills/pc-cleanup` folder into `%USERPROFILE%\.claude\skills\`.
+
+### Upgrading from windows-pc-cleanup
+
+This project used to be called `windows-pc-cleanup-skill`; the plugin and the skill are now called `pc-cleanup`. If you installed the old plugin, remove it and the old marketplace first, then install the new one. In a terminal:
+
+```
+claude plugin uninstall windows-pc-cleanup@windows-pc-cleanup-skill
+claude plugin marketplace remove windows-pc-cleanup-skill
+claude plugin marketplace add ChiJiun/pc-cleanup-skill
+claude plugin install pc-cleanup@pc-cleanup-skill
+```
+
+- If the first command says the plugin is not installed, go on with the second one: removing the old marketplace also uninstalls its plugins. If you installed at project scope, add `--scope project` to the first command.
+- Restart Claude Code afterwards, or run `/reload-plugins` in a session that is already open.
+- If you copied the folder manually, delete `%USERPROFILE%\.claude\skills\windows-pc-cleanup` and copy `skills/pc-cleanup` instead. If both folders are there, both skills load.
+- Session folders and logs in `%USERPROFILE%\PCCleanup` are kept and still work. The desktop app is not affected: its name, settings, and the MCP server name `windows-pc-cleanup` stay the same, so there is nothing to reconnect.
 
 ### Other AI agents (MCP / command line)
 
@@ -50,19 +66,19 @@ Just ask in Claude Code, for example:
 
 Requests in Chinese work too, e.g. 「幫我清理電腦」「整理我的下載資料夾」「檢查電腦健康」.
 
-You can also run the scripts on their own (all in `skills/windows-pc-cleanup/scripts/`):
+You can also run the scripts on their own (all in `skills/pc-cleanup/scripts/windows/`):
 
 ```powershell
-$S = powershell -ExecutionPolicy Bypass -File scripts\new-session.ps1 -Lang en
-powershell -ExecutionPolicy Bypass -File scripts\scan-cleanup-targets.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # file system only; never runs git
-powershell -ExecutionPolicy Bypass -File scripts\scan-dev-artifacts.ps1 -SessionDir $S  # build artifacts, AI tool workspaces, large images; never runs git
-powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
+$S = powershell -ExecutionPolicy Bypass -File scripts\windows\new-session.ps1 -Lang en
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-cleanup-targets.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-large-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-system-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-installed-apps.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-app-data.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-git-projects.ps1 -SessionDir $S   # file system only; never runs git
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-dev-artifacts.ps1 -SessionDir $S  # build artifacts, AI tool workspaces, large images; never runs git
+powershell -ExecutionPolicy Bypass -File scripts\windows\health-check.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\build-report.ps1 -SessionDir $S
 ```
 
 Scripts that change files (`clean-old-files.ps1`, `clear-folder.ps1`, `organize-apply.ps1`, `organize-undo.ps1`) **only do a dry run unless you add `-Apply`**. No script ever deletes a whole git repository.
@@ -75,7 +91,7 @@ Scripts that change files (`clean-old-files.ps1`, `clear-folder.ps1`, `organize-
   2. the language recorded in the session's `baseline.json` (written by `new-session.ps1 -Lang`)
   3. the system UI language (`zh*` uses `zh-TW`, anything else uses `en`)
 - There are two sets of file organization rules: `assets/organize-rules.default.json` (Chinese folder names such as 文件, 圖片) and `assets/organize-rules.en.json` (English folder names such as Documents, Images). If you do not pass `-RulesFile`, the one matching the language is used.
-- The skill's main instructions are the English [SKILL.md](skills/windows-pc-cleanup/SKILL.md), with a Traditional Chinese counterpart in [SKILL.zh-TW.md](skills/windows-pc-cleanup/SKILL.zh-TW.md). Reference docs are in [`references/`](skills/windows-pc-cleanup/references/) (English) and [`references/zh-TW/`](skills/windows-pc-cleanup/references/zh-TW/) (Traditional Chinese).
+- The skill's main instructions are the English [SKILL.md](skills/pc-cleanup/SKILL.md), with a Traditional Chinese counterpart in [SKILL.zh-TW.md](skills/pc-cleanup/SKILL.zh-TW.md). Reference docs are in [`references/`](skills/pc-cleanup/references/) (English) and [`references/zh-TW/`](skills/pc-cleanup/references/zh-TW/) (Traditional Chinese).
 
 ## Traceability and undo
 
@@ -106,7 +122,7 @@ The desktop app's front end has unit tests too: `cd app && pnpm test`.
 
 ## Prior art
 
-The design draws on BleachBit, WinDirStat, FluentCleaner, sifty, kondo, npkill, a few macOS cleaner skills, and the official cleanup docs of Playwright, JetBrains, Ollama and Microsoft. See [prior-art.md](skills/windows-pc-cleanup/references/prior-art.md).
+The design draws on BleachBit, WinDirStat, FluentCleaner, sifty, kondo, npkill, a few macOS cleaner skills, and the official cleanup docs of Playwright, JetBrains, Ollama and Microsoft. See [prior-art.md](skills/pc-cleanup/references/prior-art.md).
 
 ## License
 

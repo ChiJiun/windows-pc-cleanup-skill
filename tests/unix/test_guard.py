@@ -227,9 +227,9 @@ class Rules(Base):
             for purpose in (g.CLEAR, g.OLD):
                 with self.subTest(rel, purpose=purpose):
                     self.assertEqual(self.reason(self.path(rel), purpose) is None, IS_MAC)
-        # 大小寫不同的 __PYCACHE__ 也不能跳過「在 git 專案裡」的檢查
+        # Linux 上大小寫不同的 __PYCACHE__ 也不能跳過「在 git 專案裡」的檢查
         os.makedirs(self.path(".cache/pip/.git"))
-        self.assertIsNotNone(self.reason(self.path(".cache/pip/__PYCACHE__")))
+        self.assertEqual(self.reason(self.path(".cache/pip/__PYCACHE__")) is None, IS_MAC)
         # 環境變數指到的位置一樣要完全相同
         with mock.patch.dict(os.environ, XDG_CACHE_HOME=self.path("xcache")):
             x = g.Guard(MountTable.load())

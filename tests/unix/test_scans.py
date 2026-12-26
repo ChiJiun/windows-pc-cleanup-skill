@@ -85,6 +85,7 @@ class ReadOnly(Base):
         self.assertEqual(t["pip"]["Path"], self.path("elsewhere/pip-cache"))
         # 清理子命令不接受這種位置，所以掃描要標成 manual，不能說可以用 clear-folder
         self.assertEqual((t["pip"]["Action"], t["hf-hub"]["Action"]), ("manual", "manual"))
+        self.assertIn("cache", t["hf-hub"]["ActionReason"])
 
     def test_scan_action_matches_cleaner(self):
         """掃描說可以用 clear-folder 的位置，clear-folder 試跑一定接受。"""

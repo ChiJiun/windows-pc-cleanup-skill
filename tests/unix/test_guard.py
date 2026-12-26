@@ -22,7 +22,8 @@ WHOLE = [".config", ".local", ".local/share", ".cache", ".var", ".var/app", ".mo
 BROWSER = [".config/google-chrome", ".config/google-chrome/Default", ".config/chromium", ".config/BraveSoftware/Brave-Browser", ".mozilla/firefox/ab.default", "Library/Application Support/Google/Chrome",
            "Library/Application Support/Google/Chrome/Default", "Library/Application Support/Firefox/Profiles", "snap/firefox/common", ".var/app/org.mozilla.firefox", ".var/app/org.mozilla.firefox/data"]
 MANAGED = [".cache/uv", ".npm", ".npm/_cacache", ".cargo/registry/cache", ".rustup", ".gradle/caches", ".m2/repository", "go/pkg/mod", ".local/share/pnpm/store", "Library/pnpm/store",
-           "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/Archives", ".local/share/flatpak", "Library/Containers/com.docker.docker"]
+           "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/Archives", ".local/share/flatpak", "Library/Containers/com.docker.docker", ".cache/JetBrains", ".cache/JetBrains/IdeaIC2025.3/caches", "Library/Caches/JetBrains", "Library/Caches/bazel",
+           ".cache/Google", ".cache/Google/AndroidStudio2025.1", "Library/Caches/Google/AndroidStudio2025.1"]
 NOT_CACHE = ["projects", "projects/app", "projects/app/src/cache", "projects/app/node_modules", "projects/app/target", ".config/myapp", ".local/share/myapp", "Library/Application Support/MyApp"]
 OK_CLEAR = [".cache/pip", ".cache/google-chrome", ".cache/mozilla/firefox/ab.default/cache2", ".cache/huggingface/hub", ".config/google-chrome/Default/Code Cache", ".config/Code/CachedData", ".var/app/org.mozilla.firefox/cache",
             "snap/firefox/common/.cache", "Library/Caches/Homebrew", "Library/Caches/Google/Chrome", "Library/Application Support/Code/CachedData", "Library/Developer/Xcode/DerivedData",

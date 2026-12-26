@@ -15,21 +15,19 @@ from .i18n import msg
 from .procs import running
 
 
-def allowed(ctx: Ctx, path: str, real: str, action: str) -> str:
-    """清理子命令會不會接受這個位置；不會的話標成 manual（由使用者用 Method 的做法處理）。"""
+def allowed(ctx: Ctx, path: str, real: str, action: str) -> tuple[str, str]:
+    """清理子命令會不會接受這個位置。不接受時回傳 manual 與原因（由使用者用 Method 的做法處理）。"""
     if action == MANUAL:
-        return MANUAL
+        return MANUAL, ""
     purpose = P_OLD if action == OLD_FILES else P_CLEAR
     try:
         ctx.guard.lexical(path)
-        for p in (path, real, *ctx.mounts.aliases(real)):
-            if ctx.guard.rule_reason(p, purpose):
-                return MANUAL
-        if ctx.guard.cache_reason(real, tag=True) or os.lstat(real).st_uid != os.geteuid():
-            return MANUAL
-    except (PccError, OSError):
-        return MANUAL
-    return action
+        why = next(filter(None, (ctx.guard.rule_reason(p, purpose) for p in (path, real, *ctx.mounts.aliases(real)))), None) or ctx.guard.cache_reason(real, tag=True)
+        if not why and os.lstat(real).st_uid != os.geteuid():
+            why = msg("擁有者不是目前的使用者", "not owned by the current user")
+    except (PccError, OSError) as e:
+        why = str(e)
+    return (MANUAL, why) if why else (action, "")
 
 
 def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
@@ -37,10 +35,14 @@ def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
     if not real or not os.path.isdir(real):
         return None
     tally, st = measure(real, ctx.mounts, cut)
+    action, why = allowed(ctx, e.path, real, e.action)
+    method = e.method
+    if why and ("clear-folder" in method or "clean-old-files" in method):  # 不能叫使用者用會被拒絕的子命令
+        method = msg("本工具不處理：", "not handled by this tool: ") + why
     return {
         "Id": e.id, "Name": e.name, "Path": e.path, "RealPath": real, "Drive": ctx.drive_of(real), "IsLink": real != e.path,
-        "Bytes": tally.bytes, "ReclaimableBytes": tally.reclaimable, "Files": tally.files, "OldBytes": tally.old_bytes, "Risk": e.risk, "Method": e.method,
-        "Action": allowed(ctx, e.path, real, e.action), "Procs": e.procs, "RunningApps": running(ctx.procs, e.procs),
+        "Bytes": tally.bytes, "ReclaimableBytes": tally.reclaimable, "Files": tally.files, "OldBytes": tally.old_bytes, "Risk": e.risk, "Method": method,
+        "Action": action, "ActionReason": why, "Procs": e.procs, "RunningApps": running(ctx.procs, e.procs),
         "UnreadableItems": st.errors, "SkippedMounts": st.mounts, "CloudOnlyItems": st.dataless, "LastWrite": iso(tally.newest),
     }
 

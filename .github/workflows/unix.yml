@@ -15,8 +15,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.9', '3.14']
+        # setup-python 沒有給 Ubuntu 26.04（目前的 ubuntu-latest）用的 3.9，所以 3.9 用 24.04
+        include:
+          - { os: ubuntu-latest, python: '3.14' }
+          - { os: ubuntu-24.04, python: '3.9' }
+          - { os: macos-latest, python: '3.14' }
+          - { os: macos-latest, python: '3.9' }
     defaults:
       run:
         shell: bash

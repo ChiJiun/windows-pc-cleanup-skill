@@ -49,7 +49,7 @@ SECRET = [(".ssh",), (".gnupg",), (".pki",), (".aws",), (".azure",), (".kube",),
           ("library", "application support", "com.apple.tcc"), ("library", "application support", "callhistorydb")]
 
 # 整層不能清、也不能丟垃圾桶；只能處理底下某個程式的資料夾
-WHOLE_ONLY = [(".config",), (".local",), (".local", "bin"), (".local", "share"), (".local", "state"), (".local", "lib"), (".cache",), (".var",),
+WHOLE_ONLY = [(".config",), (".local",), (".local", "bin"), (".local", "share"), (".local", "state"), (".local", "lib"), (".cache",), (".cache", "google"), ("library", "caches", "google"), (".var",),
               (".var", "app"), ("snap",), (".mozilla",), (".mozilla", "firefox"), ("library",), ("library", "caches"),
               ("library", "application support"), ("library", "containers"), ("library", "group containers"), ("library", "developer"),
               ("library", "developer", "xcode"), ("library", "developer", "coresimulator"), ("library", "launchagents"), ("library", "fonts"),
@@ -71,7 +71,9 @@ TOOL_MANAGED = [
     ((".local", "share", "containers"), "podman system prune"), (("library", "containers", "com.docker.docker"), "docker system prune"),
     (("library", "developer", "coresimulator"), "xcrun simctl delete unavailable"), (("library", "developer", "xcode", "archives"), "Xcode > Window > Organizer"),
     ((".local", "share", "flatpak"), "flatpak uninstall --unused"), ((".ollama",), "ollama rm <model>"), ((".conda",), "conda clean --all"),
-    ((".cache", "pre-commit"), "pre-commit clean"), ((".cache", "bazel"), "bazel clean --expunge"),
+    ((".cache", "pre-commit"), "pre-commit clean"), ((".cache", "bazel"), "bazel clean --expunge"), (("library", "caches", "bazel"), "bazel clean --expunge"),
+    # JetBrains 與 Android Studio 的「快取」裡有本機歷程（Local History），刪了救不回來
+    ((".cache", "jetbrains"), "IDE > File > Invalidate Caches"), (("library", "caches", "jetbrains"), "IDE > File > Invalidate Caches"),
 ]
 
 # ~/Library/Caches 裡由 macOS 自己管理、名稱不是 com.apple. 開頭的資料夾
@@ -271,6 +273,8 @@ class Guard:
                 return msg("瀏覽器或郵件程式的設定檔（書籤、密碼、登入狀態）；只能處理裡面的快取資料夾",
                            "a browser or mail profile (bookmarks, passwords, sign-ins); only cache folders inside it can be handled")
         if purpose != TRASH:
+            if any(x.startswith("androidstudio") for x in r):
+                return msg("Android Studio 的快取裡有本機歷程（Local History），請在 IDE 用 File > Invalidate Caches", "the Android Studio cache holds Local History; use File > Invalidate Caches in the IDE")
             for e, cmd in TOOL_MANAGED:
                 if under(e):
                     return msg(f"由工具自己管理，請用官方做法：{cmd}", f"managed by its own tool; use the official method: {cmd}")

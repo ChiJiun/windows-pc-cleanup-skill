@@ -274,6 +274,7 @@ export function Wizard() {
   // ---- 報告 ----
   async function buildReport() {
     setReportError(null);
+    setReportResult(null);
     setReportBusy(true);
     try {
       const r = await api.runTool("build_report");

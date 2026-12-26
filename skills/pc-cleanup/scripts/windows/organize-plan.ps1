@@ -44,7 +44,7 @@ function Get-Topic([string]$name) {
 # _quarantine 是桌面版建議的隔離資料夾名稱（<root>\_quarantine），搬走的話前一次的還原會找不到隔離的項目
 $reserved = @($rules.types | ForEach-Object { $_.name }) + @($rules.otherType, $rules.subfolders.target, $rules.logFolder, '_quarantine')
 # 每種語言的內建規則都要保留，避免換語言重新整理時，把另一種語言的分類資料夾與還原紀錄整批搬走
-foreach ($rf in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\assets') -Filter 'organize-rules*.json' -ErrorAction SilentlyContinue) {
+foreach ($rf in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\..\assets') -Filter 'organize-rules*.json' -ErrorAction SilentlyContinue) {
     $r2 = Read-PccJson $rf.FullName
     if ($r2) { $reserved += @($r2.types | ForEach-Object { $_.name }) + @($r2.otherType, $r2.subfolders.target, $r2.logFolder) }
 }
@@ -119,7 +119,7 @@ $plan | Where-Object Action -eq 'Move' | Group-Object Category | Sort-Object Nam
 Msg '— 送資源回收筒 —' '— Remove (Recycle Bin) —'
 $plan | Where-Object Action -eq 'Recycle' | Group-Object Category | ForEach-Object { "  {0,-24} {1,4}" -f $_.Name, $_.Count }
 if ($busyCount) { Msg "略過 $busyCount 個下載中或 $MinAgeMinutes 分鐘內剛修改過的項目（沒有列入計畫，等它們寫完再整理）。" "Skipped $busyCount items that are still downloading or were modified in the last $MinAgeMinutes minutes (not in the plan; organize them once they are finished)." }
-# 用不中斷的錯誤寫出（結束代碼仍是 0）：桌面版、CLI 與 MCP 依錯誤的數量提示「結果可能不完整」
+# 用不中斷的錯誤寫出（結束代碼仍是 0）：桌面版、CLI 與 MCP 依錯誤的數量提示「結果可能不完整或不正確」
 if ($unreadCount) { Write-Error -ErrorAction Continue -Message (Msg "有 $unreadCount 個檔案讀不到（可能被其他程式鎖住），沒有參與重複比對，也沒有列入計畫，會留在原地。關閉使用它們的程式後可以再產生一次計畫。" "$unreadCount files could not be read (another program may have them locked); they were not compared for duplicates, are not in the plan and stay where they are. Close the program using them and create the plan again to include them.") }
 $sens = @($plan | Where-Object { $_.Category -like "*$($rules.sensitiveTopic)" })
 # 敏感檔的檔名不印出來（避免進入對話紀錄），只提示數量與去處；請使用者自己打開計畫 CSV 查看

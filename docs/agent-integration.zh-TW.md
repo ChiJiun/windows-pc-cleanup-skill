@@ -21,13 +21,13 @@ agent 有三種方式可以使用這個工具，選你的 agent 支援的第一�
 在 Claude Code 裡輸入：
 
 ```
-/plugin marketplace add ChiJiun/windows-pc-cleanup-skill
-/plugin install windows-pc-cleanup@windows-pc-cleanup-skill
+/plugin marketplace add ChiJiun/pc-cleanup-skill
+/plugin install pc-cleanup@pc-cleanup-skill
 ```
 
-在終端機的對應指令是 `claude plugin marketplace add ChiJiun/windows-pc-cleanup-skill` 與 `claude plugin install windows-pc-cleanup@windows-pc-cleanup-skill`。安裝 id 的格式是 `<plugin 名稱>@<marketplace 名稱>`，兩個名稱都來自 [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)（`claude plugin validate .` 驗證通過）。安裝後 skill 名稱是 `windows-pc-cleanup:windows-pc-cleanup`。
+在終端機的對應指令是 `claude plugin marketplace add ChiJiun/pc-cleanup-skill` 與 `claude plugin install pc-cleanup@pc-cleanup-skill`。安裝 id 的格式是 `<plugin 名稱>@<marketplace 名稱>`，兩個名稱都來自 [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)（`claude plugin validate .` 驗證通過）。安裝後 skill 名稱是 `pc-cleanup:pc-cleanup`。
 
-不用 marketplace 的話，把 `skills/windows-pc-cleanup` 整個資料夾複製到 `%USERPROFILE%\.claude\skills\`。
+不用 marketplace 的話，把 `skills/pc-cleanup` 整個資料夾複製到 `%USERPROFILE%\.claude\skills\`。
 
 來源：<https://code.claude.com/docs/en/plugin-marketplaces>、<https://code.claude.com/docs/en/plugins/marketplace-reference>
 
@@ -156,7 +156,7 @@ tool_timeout_sec = 900
 - 工具在背景執行；執行期間仍會回應 `ping` 與處理 `notifications/cancelled`。被取消的呼叫不會收到回應，但已經開始的 PowerShell 步驟會執行完畢。
 - 呼叫帶有 `_meta.progressToken` 時，工具執行期間每 10 秒送一次 `notifications/progress`。**逾時請設長一點**：`scan_large_items`、`scan_installed_apps`、`scan_dev_artifacts`、`scan_app_data` 可能要數分鐘，`health_check` 約 30 秒到數分鐘。
 - 結果中的 `[data]` 超過 20,000 字元會截斷並加上 `[data truncated ...]` 說明；完整結果留在工作階段資料夾。
-- 工具有執行時，結果的 `_meta.errorLines` 是腳本輸出的錯誤行數（整數，`0` 表示沒有；不等於受影響的項目數），意義和命令列輸出的 [`errorLines`](#pc-cleanup-cliexe命令列) 相同。大於 0 時，文字結果的最前面會多一句說明（例如「[注意] 腳本回報了 2 個錯誤，結果可能不完整……」）。`isError` 的判斷不受影響：`isError: false` 只表示腳本正常結束，`errorLines` 大於 0 時，結果可能不完整或不正確，要看輸出中以 `ERROR:` 開頭的行。工具沒有執行就回錯誤時（例如路徑參數不合格）沒有 `_meta`。這個數字放在 `_meta` 而不放 `structuredContent`，是因為有些用戶端看到 `structuredContent` 就不把文字結果交給模型。
+- 工具有執行時，結果的 `_meta.errorLines` 是腳本輸出的錯誤行數（整數，`0` 表示沒有；不等於受影響的項目數），意義和命令列輸出的 [`errorLines`](#pc-cleanup-cliexe命令列) 相同。大於 0 時，文字結果的最前面會多一句說明（例如「[注意] 腳本回報了 2 個錯誤，結果可能不完整或不正確……」）。`isError` 的判斷不受影響：`isError: false` 只表示腳本正常結束，`errorLines` 大於 0 時，結果可能不完整或不正確，要看輸出中以 `ERROR:` 開頭的行。工具沒有執行就回錯誤時（例如路徑參數不合格）沒有 `_meta`。這個數字放在 `_meta` 而不放 `structuredContent`，是因為有些用戶端看到 `structuredContent` 就不把文字結果交給模型。
 - stdout 只會輸出以換行分隔的 JSON-RPC 訊息。
 
 ## 不支援 MCP 的 agent
@@ -215,7 +215,7 @@ pc-cleanup-cli.exe scan_large_items --json '{"minSizeMB":500}'   # PowerShell 7.
 
 ### 直接呼叫 PowerShell 腳本
 
-能執行 PowerShell 的 agent 也可以依照 [SKILL.zh-TW.md](../skills/windows-pc-cleanup/SKILL.zh-TW.md)，直接呼叫 `skills/windows-pc-cleanup/scripts/` 裡的腳本。會改動檔案的腳本要加 `-Apply` 才會執行，否則只試跑。**這條路沒有確認視窗**，「每次改動前先詢問」只靠 agent 遵守 SKILL.md。需要確認視窗時請用 `pc-cleanup-cli.exe` 或 MCP。
+能執行 PowerShell 的 agent 也可以依照 [SKILL.zh-TW.md](../skills/pc-cleanup/SKILL.zh-TW.md)，直接呼叫 `skills/pc-cleanup/scripts/windows/` 裡的腳本。會改動檔案的腳本要加 `-Apply` 才會執行，否則只試跑。**這條路沒有確認視窗**，「每次改動前先詢問」只靠 agent 遵守 SKILL.md。需要確認視窗時請用 `pc-cleanup-cli.exe` 或 MCP。
 
 ## 安全說明
 

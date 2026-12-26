@@ -21,13 +21,13 @@ In the examples below, replace `C:\path\to\pc-cleanup.exe` with the real path. T
 Inside Claude Code:
 
 ```
-/plugin marketplace add ChiJiun/windows-pc-cleanup-skill
-/plugin install windows-pc-cleanup@windows-pc-cleanup-skill
+/plugin marketplace add ChiJiun/pc-cleanup-skill
+/plugin install pc-cleanup@pc-cleanup-skill
 ```
 
-From a shell, the equivalent is `claude plugin marketplace add ChiJiun/windows-pc-cleanup-skill` and `claude plugin install windows-pc-cleanup@windows-pc-cleanup-skill`. The install id is `<plugin name>@<marketplace name>`; both names come from [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json), which `claude plugin validate .` passes. The skill then appears as `windows-pc-cleanup:windows-pc-cleanup`.
+From a shell, the equivalent is `claude plugin marketplace add ChiJiun/pc-cleanup-skill` and `claude plugin install pc-cleanup@pc-cleanup-skill`. The install id is `<plugin name>@<marketplace name>`; both names come from [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json), which `claude plugin validate .` passes. The skill then appears as `pc-cleanup:pc-cleanup`.
 
-Without the marketplace, copy `skills/windows-pc-cleanup` into `%USERPROFILE%\.claude\skills\`.
+Without the marketplace, copy `skills/pc-cleanup` into `%USERPROFILE%\.claude\skills\`.
 
 Source: <https://code.claude.com/docs/en/plugin-marketplaces>, <https://code.claude.com/docs/en/plugins/marketplace-reference>
 
@@ -156,7 +156,7 @@ Protocol details for client authors:
 - Tool calls run in the background; `ping` and `notifications/cancelled` are still handled while a tool runs. A cancelled call gets no reply, but a PowerShell step that has already started runs to completion.
 - If the call carries `_meta.progressToken`, the server sends `notifications/progress` every 10 seconds while the tool runs. **Allow long timeouts**: `scan_large_items`, `scan_installed_apps`, `scan_dev_artifacts` and `scan_app_data` can take several minutes, and `health_check` from 30 seconds to a few minutes.
 - The `[data]` part of a result is cut at 20,000 characters, with a `[data truncated ...]` note; the full result stays in the session folder.
-- When a tool has run, `_meta.errorLines` in the result is the number of error lines the script printed (an integer, `0` when there were none; not the number of affected items), with the same meaning as [`errorLines`](#pc-cleanup-cliexe-command-line) in the command-line output. When it is greater than 0, the text result starts with one extra sentence (for example `[note] The script reported 2 error(s); the result may be incomplete. ...`). `isError` is not affected: `isError: false` only means that the script finished normally, and when `errorLines` is greater than 0 the result may be incomplete or wrong, so read the lines starting with `ERROR:` in the output. There is no `_meta` when the tool returns an error without running (for example a rejected path argument). The number is in `_meta` rather than `structuredContent` because some clients stop passing the text result to the model when `structuredContent` is present.
+- When a tool has run, `_meta.errorLines` in the result is the number of error lines the script printed (an integer, `0` when there were none; not the number of affected items), with the same meaning as [`errorLines`](#pc-cleanup-cliexe-command-line) in the command-line output. When it is greater than 0, the text result starts with one extra sentence (for example `[note] The script reported 2 error(s); the result may be incomplete or wrong. ...`). `isError` is not affected: `isError: false` only means that the script finished normally, and when `errorLines` is greater than 0 the result may be incomplete or wrong, so read the lines starting with `ERROR:` in the output. There is no `_meta` when the tool returns an error without running (for example a rejected path argument). The number is in `_meta` rather than `structuredContent` because some clients stop passing the text result to the model when `structuredContent` is present.
 - stdout carries only newline-delimited JSON-RPC messages.
 
 ## Agents without MCP
@@ -215,7 +215,7 @@ In these cases pass the arguments with `--json '<JSON>'`, on stdin (`--json -`) 
 
 ### PowerShell scripts directly
 
-Agents that can run PowerShell can also call the skill's scripts in `skills/windows-pc-cleanup/scripts/` directly, following [SKILL.md](../skills/windows-pc-cleanup/SKILL.md). Scripts that change files take `-Apply` and do a dry run without it. **This route has no confirmation dialog**; the skill's rule to ask before every change is enforced only by the agent following SKILL.md. Prefer `pc-cleanup-cli.exe` or MCP when you want the dialog.
+Agents that can run PowerShell can also call the skill's scripts in `skills/pc-cleanup/scripts/windows/` directly, following [SKILL.md](../skills/pc-cleanup/SKILL.md). Scripts that change files take `-Apply` and do a dry run without it. **This route has no confirmation dialog**; the skill's rule to ask before every change is enforced only by the agent following SKILL.md. Prefer `pc-cleanup-cli.exe` or MCP when you want the dialog.
 
 ## Safety
 

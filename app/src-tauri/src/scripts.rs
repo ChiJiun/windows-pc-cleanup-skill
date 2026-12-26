@@ -9,33 +9,33 @@ use std::process::{Command, Stdio};
 
 macro_rules! embed {
     ($($dir:literal / $name:literal),* $(,)?) => {
-        &[ $( ($dir, $name, include_bytes!(concat!("../../../skills/windows-pc-cleanup/", $dir, "/", $name)) as &[u8]) ),* ]
+        &[ $( ($dir, $name, include_bytes!(concat!("../../../skills/pc-cleanup/", $dir, "/", $name)) as &[u8]) ),* ]
     };
 }
 
 /// (子資料夾, 檔名, 內容)
 static FILES: &[(&str, &str, &[u8])] = embed![
-    "scripts" / "common.ps1",
-    "scripts" / "new-session.ps1",
-    "scripts" / "scan-overview.ps1",
-    "scripts" / "scan-cleanup-targets.ps1",
-    "scripts" / "scan-large-items.ps1",
-    "scripts" / "scan-system-items.ps1",
-    "scripts" / "scan-dev-artifacts.ps1",
-    "scripts" / "scan-installed-apps.ps1",
-    "scripts" / "scan-startup.ps1",
-    "scripts" / "scan-app-data.ps1",
-    "scripts" / "scan-git-projects.ps1",
-    "scripts" / "health-check.ps1",
-    "scripts" / "scan-memory.ps1",
-    "scripts" / "measure-free.ps1",
-    "scripts" / "clear-folder.ps1",
-    "scripts" / "clean-old-files.ps1",
-    "scripts" / "organize-plan.ps1",
-    "scripts" / "organize-apply.ps1",
-    "scripts" / "organize-undo.ps1",
-    "scripts" / "build-report.ps1",
-    "scripts" / "log-action.ps1",
+    "scripts/windows" / "common.ps1",
+    "scripts/windows" / "new-session.ps1",
+    "scripts/windows" / "scan-overview.ps1",
+    "scripts/windows" / "scan-cleanup-targets.ps1",
+    "scripts/windows" / "scan-large-items.ps1",
+    "scripts/windows" / "scan-system-items.ps1",
+    "scripts/windows" / "scan-dev-artifacts.ps1",
+    "scripts/windows" / "scan-installed-apps.ps1",
+    "scripts/windows" / "scan-startup.ps1",
+    "scripts/windows" / "scan-app-data.ps1",
+    "scripts/windows" / "scan-git-projects.ps1",
+    "scripts/windows" / "health-check.ps1",
+    "scripts/windows" / "scan-memory.ps1",
+    "scripts/windows" / "measure-free.ps1",
+    "scripts/windows" / "clear-folder.ps1",
+    "scripts/windows" / "clean-old-files.ps1",
+    "scripts/windows" / "organize-plan.ps1",
+    "scripts/windows" / "organize-apply.ps1",
+    "scripts/windows" / "organize-undo.ps1",
+    "scripts/windows" / "build-report.ps1",
+    "scripts/windows" / "log-action.ps1",
     "assets" / "organize-rules.default.json",
     "assets" / "organize-rules.en.json",
 ];
@@ -46,7 +46,7 @@ pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("WindowsPcCleanup")
 }
 
-/// 解壓腳本，回傳 runtime 根目錄（底下有 scripts\ 與 assets\）。
+/// 解壓腳本，回傳 runtime 根目錄（底下有 scripts\windows\ 與 assets\，和 skill 資料夾的相對位置相同，腳本用 ..\..\assets 找規則檔）。
 pub fn ensure_extracted() -> Result<PathBuf, String> {
     let root = app_data_dir().join(format!("runtime-{}", env!("CARGO_PKG_VERSION")));
     for (dir, name, bytes) in FILES {
@@ -61,7 +61,7 @@ pub fn ensure_extracted() -> Result<PathBuf, String> {
 }
 
 pub fn scripts_dir(root: &Path) -> PathBuf {
-    root.join("scripts")
+    root.join("scripts").join("windows")
 }
 
 pub enum PsArg {
@@ -198,11 +198,11 @@ mod tests {
     #[test]
     fn every_skill_script_is_embedded() {
         // 新增腳本後忘了加進 FILES，桌面版執行時會找不到腳本
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/windows-pc-cleanup/scripts");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/pc-cleanup/scripts/windows");
         for e in fs::read_dir(&dir).unwrap() {
             let name = e.unwrap().file_name().to_string_lossy().into_owned();
             if name.ends_with(".ps1") {
-                assert!(FILES.iter().any(|(d, n, _)| *d == "scripts" && *n == name), "{name} 沒有內嵌到桌面版");
+                assert!(FILES.iter().any(|(d, n, _)| *d == "scripts/windows" && *n == name), "{name} 沒有內嵌到桌面版");
             }
         }
     }

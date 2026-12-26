@@ -29,7 +29,7 @@ function Msg {
 function Get-PccDefaultRulesFile {
     # 沒有指定 -RulesFile 時，依語言選擇預設的整理規則（資料夾名稱不同）
     $name = if ($script:PccLang -eq 'en') { 'organize-rules.en.json' } else { 'organize-rules.default.json' }
-    Join-Path $PSScriptRoot "..\assets\$name"
+    Join-Path $PSScriptRoot "..\..\assets\$name"
 }
 # 載入時決定語言（呼叫端腳本的 -Lang 與 -SessionDir 參數此時已存在）
 $script:PccLang = Get-PccLang -Lang $(if (Test-Path variable:Lang) { $Lang }) -SessionDir $(if (Test-Path variable:SessionDir) { $SessionDir })

@@ -72,8 +72,8 @@ pub(crate) fn tool_list(lang: &str) -> Vec<Value> {
 fn error_lines_note(n: usize, zh: bool) -> Option<String> {
     match (n, zh) {
         (0, _) => None,
-        (_, true) => Some(format!("[注意] 腳本回報了 {n} 個錯誤，結果可能不完整；見輸出中以 ERROR: 開頭的行。")),
-        (_, false) => Some(format!("[note] The script reported {n} error(s); the result may be incomplete. See the lines starting with ERROR: in the output.")),
+        (_, true) => Some(format!("[注意] 腳本回報了 {n} 個錯誤，結果可能不完整或不正確；見輸出中以 ERROR: 開頭的行。")),
+        (_, false) => Some(format!("[note] The script reported {n} error(s); the result may be incomplete or wrong. See the lines starting with ERROR: in the output.")),
     }
 }
 
@@ -511,7 +511,7 @@ mod tests {
             assert_eq!(tool_result(&result(true, 0), zh), json!({ "content": [{ "type": "text", "text": "line\n\n[data]\n{\"a\":1}" }], "isError": false, "_meta": { "errorLines": 0 } }));
         }
         // 有錯誤但工具回成功：isError 不變，文字最前面多一句，原本的內容都還在
-        for (zh, expect) in [(true, "腳本回報了 3 個錯誤，結果可能不完整"), (false, "The script reported 3 error(s); the result may be incomplete")] {
+        for (zh, expect) in [(true, "腳本回報了 3 個錯誤，結果可能不完整或不正確；"), (false, "The script reported 3 error(s); the result may be incomplete or wrong.")] {
             let r = tool_result(&result(true, 3), zh);
             assert_eq!((&r["isError"], &r["_meta"]["errorLines"]), (&json!(false), &json!(3)), "{r}");
             assert!(r.get("structuredContent").is_none(), "{r}");

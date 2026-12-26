@@ -7,7 +7,7 @@ import { errorText } from "../format";
 import { funding } from "../funding";
 import { useI18n } from "../i18n";
 
-const REPO_URL = "https://github.com/ChiJiun/windows-pc-cleanup-skill";
+const REPO_URL = "https://github.com/ChiJiun/pc-cleanup-skill";
 
 /** 帳號名稱只允許 GitHub / Ko-fi 合法字元，避免組出奇怪的網址 */
 const safeName = (s: string) => (/^[A-Za-z0-9_-]{1,64}$/.test(s.trim()) ? s.trim() : "");

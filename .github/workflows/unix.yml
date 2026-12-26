@@ -56,17 +56,17 @@ jobs:
           set -euo pipefail
           work="$(cd "$(mktemp -d)" && pwd -P)"
           export HOME="$work/home"
-          mkdir -p "$HOME/.cache/demo/sub" "$HOME/Downloads"
-          head -c 1000000 /dev/zero > "$HOME/.cache/demo/sub/a"
+          mkdir -p "$HOME/.cache/pip/sub" "$HOME/Downloads"
+          head -c 1000000 /dev/zero > "$HOME/.cache/pip/sub/a"
           echo keep > "$HOME/Downloads/keep.txt"
           echo old > "$HOME/Downloads/old.txt"
-          ln -s "$HOME/Downloads" "$HOME/.cache/demo/link"
+          ln -s "$HOME/Downloads" "$HOME/.cache/pip/link"
           pcc() { python skills/pc-cleanup/scripts/unix/pc_cleanup.py "$@"; }
           s="$(pcc new-session --lang zh-TW)"
-          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/demo"
-          test -f "$HOME/.cache/demo/sub/a"
-          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/demo" --apply
-          test -z "$(ls -A "$HOME/.cache/demo")"
+          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/pip"
+          test -f "$HOME/.cache/pip/sub/a"
+          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/pip" --apply
+          test -z "$(ls -A "$HOME/.cache/pip")"
           test -f "$HOME/Downloads/keep.txt"
           pcc trash --session-dir "$s" --path "$HOME/Downloads/old.txt" --apply
           test ! -e "$HOME/Downloads/old.txt"
@@ -79,5 +79,17 @@ jobs:
           test "$code" = 2
           test -f "$HOME/Dropbox/work/report.txt"
           test -d "$HOME/.config/mozilla/firefox/ab.default"
+          # 名單外的快取不能永久刪除，只能丟垃圾桶；瀏覽器設定檔連垃圾桶都不行
+          mkdir -p "$HOME/.cache/some-app" "$HOME/.cache/my-bot/profile"
+          echo x > "$HOME/.cache/some-app/a"
+          echo keep > "$HOME/.cache/my-bot/profile/Local State"
+          code=0; pcc clear-folder --session-dir "$s" --path "$HOME/.cache/some-app" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/.cache/some-app/a"
+          pcc trash --session-dir "$s" --path "$HOME/.cache/some-app" --apply
+          test ! -e "$HOME/.cache/some-app"
+          code=0; pcc trash --session-dir "$s" --path "$HOME/.cache/my-bot" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/.cache/my-bot/profile/Local State"
           pcc build-report --session-dir "$s"
           cat "$s/actions.jsonl"

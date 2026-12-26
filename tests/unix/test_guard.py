@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import os
+import secrets
 import unittest
 from unittest import mock
 
 from helper import IS_LINUX, IS_MAC, Base
 
-from pcclib import common
+from pcclib import allowlist, common
 from pcclib import guard as g
 from pcclib.common import PccError
 from pcclib.fsutil import Mount, MountTable, parse_mountinfo
@@ -32,11 +33,22 @@ NOT_CACHE = ["projects", "projects/app", "projects/app/src/cache", "projects/app
              ".dotfiles/lua/cache", ".config/nvim/lua/cache", ".config/myapp/Cache", "research/DerivedData", "Library/Application Support/MyApp/Cache", ".myapp/cache", ".config/Code/User/globalStorage/x/Cache",
              ".config/google-chrome/Default/Extensions/abc/Cache", ".turbo", "Library/Developer/Xcode/UserData", ".var/app/org.x/data/cache", "snap/x/common/cache"]
 LOST = [".cache/rclone", ".cache/rclone/vfs", ".cache/rclone/vfs/remote/a", "Library/Caches/rclone", ".cache/onedriver", ".cache/lm-studio", ".cache/lm-studio/conversations", ".cache/zsh", ".cache/huggingface/lerobot",
-        ".cache/huggingface/accelerate"]
-OK_CLEAR = [".cache/pip", ".cache/google-chrome", ".cache/mozilla/firefox/ab.default/cache2", ".cache/huggingface/hub", ".config/google-chrome/Default/Code Cache", ".config/Code/CachedData", ".var/app/org.mozilla.firefox/cache",
-            "snap/firefox/common/.cache", "Library/Caches/Homebrew", "Library/Caches/Google/Chrome", "Library/Application Support/Code/CachedData", "Library/Developer/Xcode/DerivedData",
-            "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Caches", ".config/google-chrome/Profile 2/Cache", ".config/BraveSoftware/Brave-Browser/Default/GPUCache", ".config/Slack/Cache/Cache_Data",
-            ".config/discord/Partitions/abc/Cache", ".var/app/com.google.Chrome/config/google-chrome/Default/Code Cache", "Library/Logs/x", ".yarn/berry/cache", "projects/app/__pycache__", "projects/.mypy_cache"]
+        ".cache/huggingface/accelerate", ".cache/chrome-devtools-mcp", ".cache/chrome-devtools-mcp/chrome-profile", ".cache/chrome-devtools-mcp/chrome-profile/Default", ".cache/ms-playwright-mcp",
+        ".cache/ms-playwright-mcp/mcp-chrome-ab12", "Library/Caches/ms-playwright-mcp", "Library/Caches/ms-playwright-mcp/mcp-chrome-ab12", ".cache/ms-playwright/mcp-chrome-profile", ".cache/cliphist", ".cache/deno/location_data",
+        ".cache/go-build/fuzz", ".cache/JetBrains", ".cache/JetBrains/IdeaIC2025.3/LocalHistory", "Library/Caches/JetBrains", ".cache/Google/AndroidStudio2025.1", "Library/Caches/Google/AndroidStudio2025.1"]
+# 同一個程式裝成 Flatpak、snap 或 macOS 沙盒版時的位置
+WRAPPED = {".cache/": (".var/app/org.x.App/cache/", "snap/app/common/.cache/", "snap/app/12/.cache/"), "Library/Caches/": ("Library/Containers/org.x.App/Data/Library/Caches/", "Library/Group Containers/AB.org.x/Library/Caches/")}
+
+
+def wrapped(rel):
+    """標準位置，以及 Flatpak、snap、沙盒裡對應的位置。"""
+    return [rel] + [pre + rel[len(k):] for k, v in WRAPPED.items() if rel.startswith(k) for pre in v]
+
+
+OK_CLEAR = [".cache/pip", ".cache/google-chrome", ".cache/mozilla/firefox/ab.default/cache2", ".cache/huggingface/hub", ".config/google-chrome/Default/Code Cache", ".config/Code/CachedData", ".var/app/org.mozilla.firefox/cache/mozilla/firefox",
+            "snap/firefox/common/.cache/mozilla/firefox", "Library/Caches/Homebrew", "Library/Caches/Google/Chrome", "Library/Application Support/Code/CachedData", "Library/Developer/Xcode/DerivedData",
+            "Library/Containers/org.x.App/Data/Library/Caches/pip", ".config/google-chrome/Profile 2/Cache", ".config/BraveSoftware/Brave-Browser/Default/GPUCache", ".config/Slack/Cache/Cache_Data",
+            ".config/discord/Partitions/abc/Cache", ".var/app/com.google.Chrome/config/google-chrome/Default/Code Cache", ".yarn/berry/cache", "projects/app/__pycache__", "projects/.mypy_cache"]
 
 
 class Rules(Base):
@@ -103,8 +115,55 @@ class Rules(Base):
 
     def test_data_that_cannot_be_rebuilt(self):
         for rel in LOST:
+            for x in wrapped(rel):
+                for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                    with self.subTest(x, purpose=purpose):
+                        self.assertIsNotNone(self.g.rule_reason(self.path(x), purpose))
+
+    def test_unknown_caches_are_never_deleted_permanently(self):
+        """放在快取位置不代表可以重建：名單外的任何名稱都不能永久刪除，最多移到垃圾桶。"""
+        for base in (".cache", "Library/Caches", "Library/Logs"):
+            for name in ("some-app", "demo", "com.vendor.app", "pip2", "Default/Cache", "x-" + secrets.token_hex(4)):
+                for rel in wrapped(f"{base}/{name}"):
+                    for purpose in (g.CLEAR, g.OLD):
+                        with self.subTest(rel, purpose=purpose):
+                            self.assertIn("not in the list of known caches", self.reason(self.path(rel), purpose))
+                    self.assertTrue(self.trash_ok(rel), rel)
+        for rel in (".config/Code/ShaderCache", ".config/Cursor/Cache", ".config/vivaldi/Default/Code Cache", ".cache/coursier/arc", ".cache/node/x", ".cache/huggingface/assets"):
+            self.assertIsNotNone(self.reason(self.path(rel)), rel)
+            self.assertTrue(self.trash_ok(rel), rel)
+
+    def test_whole_cache_layers_are_refused(self):
+        for rel in (".cache", "Library/Caches", "Library/Logs", ".var/app/org.x.App/cache", ".var/app/org.x.App", "snap/app/common/.cache", "snap/app/common", "Library/Containers/org.x.App/Data/Library/Caches",
+                    "Library/Containers/com.apple.Safari/Data/Library/Caches/pip"):
             for purpose in (g.CLEAR, g.OLD, g.TRASH):
-                self.assertIsNotNone(self.g.rule_reason(self.path(rel), purpose), rel)
+                with self.subTest(rel, purpose=purpose):
+                    self.assertIsNotNone(self.g.rule_reason(self.path(rel), purpose))
+
+    def test_every_listed_cache_has_evidence_and_is_accepted(self):
+        self.assertEqual(len({k.id for k in allowlist.KNOWN}), len(allowlist.KNOWN))
+        for k in allowlist.KNOWN + allowlist.KNOWN_NAMES:
+            with self.subTest(k.name):
+                self.assertTrue(k.name)
+                for text in (k.what, k.why):
+                    self.assertEqual(len(text), 2)
+                    self.assertTrue(all(isinstance(x, str) and len(x) > 3 for x in text), text)
+                self.assertRegex(k.source, r"^https://[^/]+/.+")
+        for k in allowlist.KNOWN:
+            self.assertIn(k.risk, ("A", "B"))
+            self.assertTrue(k.linux or k.mac, k.id)
+            self.assertFalse(any(x.startswith("Library/") for x in k.linux) or any(x.startswith(".config") for x in k.mac), k.id)
+            for rel in k.linux + k.mac:
+                with self.subTest(k.id, rel=rel):
+                    self.assertGreaterEqual(rel.count("/"), 2 if rel.startswith("Library") else 1)  # 不能是整層
+                    if rel.startswith((".config/", "Library/Application Support/")):
+                        self.assertTrue(k.subs, "設定資料夾裡一定要列出是哪些子資料夾")
+                        self.assertIsNotNone(self.reason(self.path(rel)))
+                        for x in ("User", "Default", "Default/Local Storage", "Local State", "Default/User/Cache"):
+                            self.assertIsNotNone(self.reason(self.path(rel, x)), x)
+                    for sub in k.subs or ("",):
+                        for x in wrapped(f"{rel}/{sub}".rstrip("/")):
+                            self.assertIsNone(self.reason(self.path(x)), x)
 
     def test_folders_moved_by_environment(self):
         """XDG_CONFIG_HOME 等把資料夾搬到別處：照標準位置的規則查。"""
@@ -146,6 +205,8 @@ class Rules(Base):
             with self.subTest(rel):
                 self.assertIsNotNone(self.reason(self.path(rel)))
                 self.assertIsNotNone(self.reason(self.path(rel), g.OLD))
+        for rel in MANAGED:
+            self.assertFalse(self.trash_ok(rel), rel)
 
     def test_real_caches_are_allowed(self):
         for rel in OK_CLEAR:
@@ -215,16 +276,86 @@ class RealFiles(Base):
 
     def test_symlink_to_protected_folder(self):
         self.file("Documents/a.txt")
-        self.file(".cache/x/a")
-        os.symlink(self.path("Documents"), self.path(".cache/link"))
-        os.symlink(self.path("Documents"), self.path(".cache/x/deep"))
-        os.symlink("/usr", self.path(".cache/usr"))
-        os.symlink(self.home, self.path(".cache/me"))
-        for rel in (".cache/link", ".cache/x/deep", ".cache/usr", ".cache/me", ".cache/me/Documents"):
+        self.file(".cache/pip/a")
+        os.symlink(self.path("Documents"), self.path(".cache/yarn"))
+        os.symlink(self.path("Documents"), self.path(".cache/pip/deep"))
+        os.symlink("/usr", self.path(".cache/electron"))
+        os.symlink(self.home, self.path(".cache/composer"))
+        for rel in (".cache/yarn", ".cache/pip/deep", ".cache/electron", ".cache/composer", ".cache/composer/Documents"):
             self.refused(self.path(rel))
         # 垃圾桶：上層的連結也要解析
-        self.refused(self.path(".cache/me/Documents"), g.TRASH)
-        self.refused(self.path(".cache/usr/bin"), g.TRASH)
+        self.refused(self.path(".cache/composer/Documents"), g.TRASH)
+        self.refused(self.path(".cache/electron/bin"), g.TRASH)
+
+    def test_folder_that_contains_refused_data(self):
+        """目標本身可以，但裡面有不能重建的資料夾：上層也不行。大小寫不同也一樣。"""
+        for rel, inner in ((".cache/go-build", "fuzz/x"), (".cache/ms-playwright", "mcp-chrome-ab/x"), (".cache/deno", "Location_Data/x"), (".var/app/org.x/cache/go-build", "fuzz/x"), ("snap/x/common/.cache/deno", "location_data/x")):
+            with self.subTest(rel):
+                self.file(f"{rel}/ok/a")
+                self.check(self.path(rel), g.TRASH)
+                self.file(f"{rel}/{inner}")
+                for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                    self.refused(self.path(rel), purpose)
+                self.assertIn("cannot be rebuilt", self.refused(self.path(rel), g.TRASH))
+
+    def test_browser_profile_inside_or_around(self):
+        """瀏覽器設定檔的特徵檔：不論在快取、暫存或下載資料夾，裡面有、本身是、或在它裡面，都拒絕。"""
+        for mark in ("Local State", "Login Data", "key4.db", "logins.json", "LOGIN DATA"):
+            with self.subTest(mark):
+                name = "p" + secrets.token_hex(4)
+                for rel in (f".cache/pip/{name}", f".cache/{name}", f"Downloads/{name}", f".var/app/org.x/cache/electron/{name}"):
+                    self.file(f"{rel}/ok/a")
+                    self.check(self.path(rel), g.TRASH)
+                    self.file(f"{rel}/Default/{mark}")
+                    self.assertIn("browser profile", self.refused(self.path(rel), g.TRASH))
+                    self.assertIn("browser profile", self.refused(self.path(rel, "Default", mark), g.TRASH))
+                for purpose in (g.CLEAR, g.OLD):
+                    self.assertIn("browser profile", self.refused(self.path(".cache/pip"), purpose))
+                    self.assertIn("browser profile", self.refused(self.path(".var/app/org.x/cache/electron"), purpose))
+                # 設定檔裡面的資料夾，自己沒有特徵檔
+                self.file(f".cache/pip/{name}/Default/Network/Cookies")
+                self.file(f".cache/{name}/Default/Network/Cookies")
+                self.assertIn("browser profile", self.refused(self.path(f".cache/pip/{name}/Default/Network")))
+                self.assertIn("browser profile", self.refused(self.path(f".cache/{name}/Default/Network"), g.TRASH))
+
+    def test_browser_profile_in_temp(self):
+        top = os.path.join(self.tmp, "chrome")   # 測試的暫存資料夾就在系統暫存裡
+        if not g._parts(top)[0] in ("tmp", "var"):
+            self.skipTest("TMPDIR 不在系統暫存")
+        os.makedirs(os.path.join(top, "Default", "Local Storage"))
+        for purpose in (g.CLEAR, g.OLD, g.TRASH):
+            self.check(top, purpose)
+        open(os.path.join(top, "Local State"), "w").close()
+        for purpose in (g.CLEAR, g.OLD, g.TRASH):
+            self.assertIn("browser profile", self.refused(top, purpose))
+            self.assertIn("browser profile", self.refused(os.path.join(top, "Default", "Local Storage"), purpose))
+
+    def test_cache_next_to_a_profile_is_still_fine(self):
+        """設定檔裡固定名稱的快取：旁邊本來就有 Login Data，不能因此拒絕。"""
+        self.file(".config/google-chrome/Local State")
+        self.file(".config/google-chrome/Default/Login Data")
+        self.file(".config/google-chrome/Default/Code Cache/js/a")
+        self.check(self.path(".config/google-chrome/Default/Code Cache"))
+        self.refused(self.path(".config/google-chrome/Default"), g.TRASH)
+
+    def test_unfinished_check_is_a_refusal(self):
+        """裡面沒有看完就不能說沒有設定檔：時間到、讀不到都拒絕。"""
+        self.file(".cache/pip/a/b")
+        with mock.patch("pcclib.guard.CHECK_SECONDS", -1):
+            for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                self.assertIn("could not be checked completely", self.refused(self.path(".cache/pip"), purpose))
+        os.chmod(self.path(".cache/pip/a"), 0)
+        self.addCleanup(os.chmod, self.path(".cache/pip/a"), 0o700)
+        self.assertIn("could not be checked completely", self.refused(self.path(".cache/pip")))
+
+    def test_installer_files_are_not_sync_folders(self):
+        for n in ("dropbox_2025_amd64.deb", "OneDrive.pkg", "GoogleDrive.dmg", "nextcloud-3.AppImage", "Dropbox 210.dmg"):
+            self.file("Downloads/" + n)
+            self.assertEqual(self.check(self.path("Downloads", n), g.TRASH).is_dir, False)
+        self.file("Downloads/dropbox_old/a")
+        os.symlink(self.path("Downloads/dropbox_old"), self.path("Downloads/OneDrive-Work"))
+        for n in ("dropbox_old", "dropbox_old/a", "OneDrive-Work"):
+            self.assertIn("cloud sync", self.refused(self.path("Downloads", n), g.TRASH))
 
     def test_moved_personal_folder(self):
         """~/Downloads 是連到別處的連結時，那個實際位置也受保護。"""
@@ -247,22 +378,22 @@ class RealFiles(Base):
     def test_rules_apply_to_the_real_location(self):
         """連結指到工具自己管理的位置：只有對實際位置再跑一次字串規則才擋得到。"""
         self.file(".cache/uv/a")
-        os.symlink(self.path(".cache/uv"), self.path(".cache/link"))
-        self.assertIn("uv cache clean", self.refused(self.path(".cache/link")))
+        os.symlink(self.path(".cache/uv"), self.path(".cache/yarn"))
+        self.assertIn("uv cache clean", self.refused(self.path(".cache/yarn")))
 
     @unittest.skipUnless(IS_LINUX, "Linux 才有 bind mount")
     def test_rules_apply_to_mount_aliases(self):
         """~/.cache/m 其實是 ~/.cache/uv 的 bind mount。"""
-        self.file(".cache/m/x/a")
-        t = MountTable([*MountTable.load().mounts, Mount(self.home, "ext4", dev="9:9", root="/"), Mount(self.path(".cache/m"), "ext4", dev="9:9", root="/.cache/uv")])
+        self.file(".cache/pip/x/a")
+        t = MountTable([*MountTable.load().mounts, Mount(self.home, "ext4", dev="9:9", root="/"), Mount(self.path(".cache/pip"), "ext4", dev="9:9", root="/.cache/uv")])
         with self.assertRaises(PccError) as cm:
-            g.Guard(t).check(self.path(".cache/m/x"), g.CLEAR)
+            g.Guard(t).check(self.path(".cache/pip/x"), g.CLEAR)
         self.assertIn("uv cache clean", str(cm.exception))
 
     def test_other_device_than_parent(self):
         """子磁碟區不一定出現在掛載表裡，但裝置編號和上層不同。"""
-        self.file(".cache/vol/a")
-        p, real = self.path(".cache/vol"), os.lstat
+        self.file(".cache/pip/a")
+        p, real = self.path(".cache/pip"), os.lstat
 
         class Fake:
             def __init__(self, st):
@@ -276,10 +407,10 @@ class RealFiles(Base):
 
     def test_inside_a_git_repository(self):
         """~/.cache 或它的上層是 git 專案：可能是有版本管理的檔案，只有 __pycache__ 這類可以。"""
-        self.file(".cache/dot/.git/HEAD")
-        self.file(".cache/dot/lua/cache/init.lua")
+        self.file(".cache/.git/HEAD")
+        self.file(".cache/pip/a")
         self.file(".cache/dot/x/__pycache__/a.pyc")
-        self.assertIn("git repository", self.refused(self.path(".cache/dot/lua/cache")))
+        self.assertIn("git repository", self.refused(self.path(".cache/pip")))
         self.check(self.path(".cache/dot/x/__pycache__"))
 
     def test_trash_recognizes_dev_artifacts(self):
@@ -339,9 +470,9 @@ class RealFiles(Base):
             self.assertIn("iCloud", self.refused(self.path("Documents/a.txt"), g.TRASH))
 
     def test_not_a_folder_or_missing(self):
-        self.file(".cache/file")
-        self.assertIn("Not a folder", self.refused(self.path(".cache/file")))
-        self.assertIn("Not found", self.refused(self.path(".cache/none")))
+        self.file(".cache/pip")
+        self.assertIn("Not a folder", self.refused(self.path(".cache/pip")))
+        self.assertIn("Not found", self.refused(self.path(".cache/yarn")))
 
     def test_other_owner(self):
         self.file(".cache/pip/a")
@@ -363,24 +494,24 @@ class RealFiles(Base):
                 self.assertIn("git", self.refused(self.path(rel), purpose, allow_git=True))
         os.makedirs(self.path(".cache/repo/.git/cache"))
         self.assertIn(".git", self.refused(self.path(".cache/repo/.git/cache"), g.TRASH))
-        self.file(".cache/many/x/.git/config")
-        self.assertIn("--allow-git-repos", self.refused(self.path(".cache/many")))
-        self.assertEqual(self.check(self.path(".cache/many"), allow_git=True).git_repos, [self.path(".cache/many/x")])
+        self.file(".cache/pip/x/.git/config")
+        self.assertIn("--allow-git-repos", self.refused(self.path(".cache/pip")))
+        self.assertEqual(self.check(self.path(".cache/pip"), allow_git=True).git_repos, [self.path(".cache/pip/x")])
 
     def test_mount_points(self):
-        self.file(".cache/m/inner/a")
+        self.file(".cache/pip/inner/a")
         real = MountTable.load()
-        for point in (self.path(".cache/m"), self.path(".cache/m/inner")):
+        for point in (self.path(".cache/pip"), self.path(".cache/pip/inner")):
             t = MountTable([*real.mounts, Mount(point, real.find("/").fstype, options=real.find("/").options)])
             with self.assertRaises(PccError) as cm:
-                g.Guard(t).check(self.path(".cache/m"), g.CLEAR)
+                g.Guard(t).check(self.path(".cache/pip"), g.CLEAR)
             self.assertIn("mount point", str(cm.exception))
 
     def test_network_file_system_is_not_touched(self):
-        self.file(".cache/m/inner/a")
-        t = MountTable([*MountTable.load().mounts, Mount(self.path(".cache/m"), "nfs4", options="rw")])
-        with mock.patch("os.lstat", side_effect=lambda p, _f=os.lstat: self.fail(p) if p.startswith(self.path(".cache/m")) else _f(p)), self.assertRaises(PccError) as cm:
-            g.Guard(t).check(self.path(".cache/m/inner"), g.CLEAR)
+        self.file(".cache/pip/inner/a")
+        t = MountTable([*MountTable.load().mounts, Mount(self.path(".cache/pip"), "nfs4", options="rw")])
+        with mock.patch("os.lstat", side_effect=lambda p, _f=os.lstat: self.fail(p) if p.startswith(self.path(".cache/pip")) else _f(p)), self.assertRaises(PccError) as cm:
+            g.Guard(t).check(self.path(".cache/pip/inner"), g.CLEAR)
         self.assertIn("local file system", str(cm.exception))
 
     @unittest.skipUnless(IS_LINUX, "Linux 才有 mountinfo")

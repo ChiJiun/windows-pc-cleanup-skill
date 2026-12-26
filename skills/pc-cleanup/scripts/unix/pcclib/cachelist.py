@@ -8,11 +8,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from .allowlist import KNOWN, lookup
 from .common import IS_MAC, env_path, norm
 from .ctx import Ctx
+from .fsutil import fold
 from .i18n import msg
 
-CLEAR, OLD_FILES, MANUAL = "clear-folder", "clean-old-files", "manual"
+CLEAR, OLD_FILES, TRASH, MANUAL = "clear-folder", "clean-old-files", "trash", "manual"
 
 
 @dataclass
@@ -101,8 +103,10 @@ def dev_tool_entries(ctx: Ctx, queries: bool) -> list[Entry]:
               msg("在專案執行 mvn dependency:purge-local-repository；整個刪除會連 mvn install 裝在本機的套件一起消失",
                   "run mvn dependency:purge-local-repository in a project; deleting it all also removes packages that exist only locally (mvn install)"), action=MANUAL),
         Entry("hf-hub", "Hugging Face hub", env_path("HF_HUB_CACHE") or os.path.join(hf, "hub"), "B", hf_note),
-        Entry("hf-xet", "Hugging Face xet", env_path("HF_XET_CACHE") or os.path.join(hf, "xet"), "B", hf_note),
-        Entry("hf-assets", "Hugging Face assets", env_path("HF_ASSETS_CACHE") or os.path.join(hf, "assets"), "B", hf_note),
+        Entry("hf-xet", "Hugging Face xet", env_path("HF_XET_CACHE") or os.path.join(hf, "xet"), "B",
+              msg("上傳到一半的續傳紀錄也在裡面；上傳都完成後可以整個刪除", "it also holds resume data for unfinished uploads; it can be removed entirely once uploads are done")),
+        Entry("hf-assets", "Hugging Face assets", env_path("HF_ASSETS_CACHE") or os.path.join(hf, "assets"), "B",
+              msg("由各個函式庫自己決定放什麼，不一定能重新下載；先看裡面是什麼，確定不需要時用 trash", "each library decides what goes here, so it may not be downloadable again; look inside first, and use trash if it is not needed"), action=TRASH),
     ]
     brew = env_path("HOMEBREW_CACHE")
     if IS_MAC or brew or ctx.isdir(os.path.join(cache, "Homebrew")):
@@ -115,40 +119,21 @@ def app_entries(ctx: Ctx) -> list[Entry]:
     """瀏覽器、編輯器與常見桌面程式的快取。只列快取資料夾，不列設定檔。"""
     home = ctx.home
     how = msg("關閉程式後用 clear-folder", "close the app, then use clear-folder")
-    cache = os.path.join(home, "Library/Caches") if IS_MAC else (env_path("XDG_CACHE_HOME") or os.path.join(home, ".cache"))
-    conf = os.path.join(home, "Library/Application Support") if IS_MAC else (env_path("XDG_CONFIG_HOME") or os.path.join(home, ".config"))
+    xdg_cache = env_path("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    xdg_conf = env_path("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    cache = os.path.join(home, "Library/Caches") if IS_MAC else xdg_cache
     res = []
-    # （識別碼, 名稱, macOS 的位置, Linux 的位置, 程式名稱）；位置來自 Chromium 的 user_data_dir 文件，Firefox 等是常見位置
-    browsers = [
-        ("chrome", "Google Chrome", "Google/Chrome", "google-chrome", ["Google Chrome", "chrome", "google-chrome"]),
-        ("chromium", "Chromium", "Chromium", "chromium", ["Chromium", "chromium", "chrome", "chromium-browser"]),
-        ("edge", "Microsoft Edge", "Microsoft Edge", "microsoft-edge", ["Microsoft Edge", "msedge", "microsoft-edge"]),
-        ("brave", "Brave", "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser", ["Brave Browser", "brave", "brave-browser"]),
-        ("vivaldi", "Vivaldi", "Vivaldi", "vivaldi", ["Vivaldi", "vivaldi-bin", "vivaldi"]),
-        ("firefox", "Firefox", "Firefox", "mozilla/firefox", ["firefox", "Firefox", "firefox-bin"]),
-    ]
-    for i, name, mac, linux, procs in browsers:
-        res.append(Entry(i, msg(f"{name} 快取", f"{name} cache"), os.path.join(cache, mac if IS_MAC else linux), "A", how, procs))
-    if not IS_MAC:
-        for i, name, rel, procs in (
-                ("firefox-snap", "Firefox (snap)", "snap/firefox/common/.cache", ["firefox"]),
-                ("chromium-snap", "Chromium (snap)", "snap/chromium/common/.cache", ["chrome", "chromium"]),
-                ("firefox-flatpak", "Firefox (Flatpak)", ".var/app/org.mozilla.firefox/cache", ["firefox", "firefox-bin"]),
-                ("chrome-flatpak", "Google Chrome (Flatpak)", ".var/app/com.google.Chrome/cache", ["chrome"])):
-            res.append(Entry(i, msg(f"{name} 快取", f"{name} cache"), os.path.join(home, rel), "A", how, procs))
-    electron = [
-        ("vscode", "VS Code", "Code", ["Visual Studio Code", "code", "Code", "Electron"]),
-        ("vscode-insiders", "VS Code Insiders", "Code - Insiders", ["Visual Studio Code - Insiders", "code-insiders"]),
-        ("vscodium", "VSCodium", "VSCodium", ["VSCodium", "codium"]),
-        ("cursor", "Cursor", "Cursor", ["Cursor", "cursor"]),
-        ("windsurf", "Windsurf", "Windsurf", ["Windsurf", "windsurf"]),
-        ("slack", "Slack", "Slack", ["Slack", "slack"]),
-        ("discord", "Discord", "discord", ["Discord", "discord"]),
-        ("claude-desktop", "Claude Desktop", "Claude", ["Claude", "claude-desktop"]),
-    ]
-    for i, name, folder, procs in electron:
-        for sub in ("Cache", "Code Cache", "GPUCache", "CachedData", "CachedExtensionVSIXs"):
-            res.append(Entry(f"{i}-{sub.lower().replace(' ', '-')}", f"{name} {sub}", os.path.join(conf, folder, sub), "A", how, procs))
+    for k in KNOWN:
+        if k.env:
+            continue  # 由 dev_tool_entries 依環境變數列出
+        for n, rel in enumerate(k.mac if IS_MAC else k.linux):
+            top, _, rest = rel.partition("/")
+            base = os.path.join({".cache": xdg_cache, ".config": xdg_conf}.get(top, os.path.join(home, top)), rest)
+            method = msg(*k.method) if k.method else how
+            for sub in k.subs or ("",):
+                i = f"{k.id}-{sub.lower().replace(' ', '-')}" if sub else k.id + (f"-{n + 1}" if n else "")
+                name = f"{k.name} {sub}" if sub else msg(f"{k.name} 快取", f"{k.name} cache")
+                res.append(Entry(i, name, os.path.join(base, sub) if sub else base, k.risk, method, list(k.procs)))
     res.append(Entry("jetbrains", msg("JetBrains IDE 快取與索引", "JetBrains IDE caches and indexes"), os.path.join(cache, "JetBrains"), "B",
                      msg("在 IDE 用 File > Invalidate Caches，或 Help > Delete Leftover IDE Directories；裡面可能有本機歷程（Local History），不要直接刪",
                          "use File > Invalidate Caches or Help > Delete Leftover IDE Directories in the IDE; it may hold Local History, so do not delete it directly"), action=MANUAL))
@@ -157,8 +142,6 @@ def app_entries(ctx: Ctx) -> list[Entry]:
     if IS_MAC:
         dev = os.path.join(home, "Library/Developer")
         res += [
-            Entry("xcode-deriveddata", "Xcode DerivedData", os.path.join(dev, "Xcode/DerivedData"), "A",
-                  msg("關閉 Xcode 後用 clear-folder；下次建置會比較久", "close Xcode, then use clear-folder; the next build takes longer"), ["Xcode", "xcodebuild"]),
             Entry("xcode-archives", "Xcode Archives", os.path.join(dev, "Xcode/Archives"), "B",
                   msg("在 Xcode 的 Window > Organizer 刪除不需要的封存；已上架版本的封存含 dSYM，刪掉就無法解析當機紀錄",
                       "delete unneeded archives in Xcode > Window > Organizer; archives of released versions hold the dSYMs needed to read crash logs"), action=MANUAL),
@@ -169,8 +152,9 @@ def app_entries(ctx: Ctx) -> list[Entry]:
                       "xcrun simctl delete unavailable (removes simulators that can no longer run), or delete them one by one in Xcode; they hold test data"), action=MANUAL),
             Entry("simulator-caches", msg("iOS 模擬器快取", "iOS simulator caches"), os.path.join(dev, "CoreSimulator/Caches"), "B",
                   msg("關閉 Xcode 與模擬器後由使用者自己處理", "let the user handle it after closing Xcode and Simulator"), action=MANUAL),
-            Entry("user-logs", msg("使用者紀錄檔", "User logs"), os.path.join(home, "Library/Logs"), "A",
-                  msg("用 clean-old-files 刪除舊紀錄；正在排查當機時先保留", "use clean-old-files for old logs; keep them while investigating a crash"), action=OLD_FILES),
+            Entry("user-logs", msg("使用者紀錄檔", "User logs"), os.path.join(home, "Library/Logs"), "B",
+                  msg("紀錄檔刪了不會重新產生，所以不永久刪除；不需要的個別資料夾用 trash，正在排查當機時先保留", "logs are not regenerated, so they are not deleted permanently; use trash on single folders that are not needed, and keep them while investigating a crash"),
+                  action=MANUAL),
         ]
         tmp = env_path("TMPDIR")
         if tmp:
@@ -180,25 +164,52 @@ def app_entries(ctx: Ctx) -> list[Entry]:
 
 
 def leftovers(ctx: Ctx, known: list[str]) -> list[Entry]:
-    """~/.cache、~/Library/Caches 等位置裡，沒有列在上面的其他程式快取。每個程式一項。"""
-    home, res = ctx.home, []
-    how = msg("關閉那個程式後用 clear-folder；少數程式會在快取裡放離線內容，先確認", "close that app, then use clear-folder; a few apps keep offline content in their cache, so check first")
-    roots = [env_path("XDG_CACHE_HOME") or os.path.join(home, ".cache")]
+    """快取位置裡沒有列在上面的資料夾，每個一項。Flatpak 與 snap 的也在這裡：裡面的位置和 ~/.cache 相同，認得的照樣可以清。"""
+    home = ctx.home
+    dot, lib = (".cache",), ("library", "caches")
+    roots = [(env_path("XDG_CACHE_HOME") or os.path.join(home, ".cache"), dot, "", [])]
     if IS_MAC:
-        roots.append(os.path.join(home, "Library/Caches"))
+        roots.append((os.path.join(home, "Library/Caches"), lib, "", []))
     else:
-        for base, tail in ((".var/app", "cache"), ("snap", "common/.cache")):
-            real = ctx.real(os.path.join(home, base))
-            for n in _names(real):
-                res.append(Entry(f"other:{base}/{n}", msg(f"{n} 的快取", f"{n} cache"), os.path.join(home, base, n, tail), "B", how, [n.split(".")[-1]]))
-    for r in roots:
-        real = ctx.real(r)
-        for n in _names(real):
+        for base, tails in ((".var/app", ("cache",)), ("snap", None)):
+            for app in _names(ctx.real(os.path.join(home, base))):
+                top = os.path.join(home, base, app)
+                for t in tails or [f"{rev}/.cache" for rev in _names(ctx.real(top))]:
+                    roots.append((os.path.join(top, t), dot, app, [app, app.split(".")[-1]]))
+    res = []
+    for r, std, app, procs in roots:
+        for n in _names(ctx.real(r)):
             p = os.path.join(r, n)
-            if any(k == p or k.startswith(p + "/") for k in known):
-                continue
-            res.append(Entry(f"other:{os.path.relpath(r, home)}/{n}", msg(f"{n} 的快取", f"{n} cache"), p, "B", how))
-    return [e for e in res if e.path not in known]
+            for q, rel in _deeper(ctx, p, n, std):
+                if any(k == q or k.startswith(q + "/") for k in known):
+                    continue
+                k = lookup((*std, *fold(rel).split("/")))
+                label = msg(f"{rel} 的快取", f"{rel} cache") + (msg(f"（{app}）", f" ({app})") if app else "")
+                i = f"other:{os.path.relpath(r, home)}/{rel}"
+                if k and not k.env:
+                    res.append(Entry(i, label, q, k.risk, msg(*k.method) if k.method else msg("關閉程式後用 clear-folder", "close the app, then use clear-folder"), procs + list(k.procs)))
+                elif k:
+                    res.append(Entry(i, label, q, k.risk, msg("用 clear-folder；", "use clear-folder; ") + msg(*k.why), procs))
+                else:
+                    how = msg("不認得這個快取，請自行確認是哪個程式的、能不能重建。確定不需要時，關閉那個程式後用 trash 移到垃圾桶（可以還原）",
+                              "not a known cache: check which app it belongs to and whether it can be rebuilt. If it is not needed, close that app and use trash (it can be restored)")
+                    # 沒有對照表，用資料夾名稱當程式名稱猜一次；com.vendor.app 取最後一段
+                    res.append(Entry(i, label, q, "B", how, procs or sorted({n, n.split(".")[-1]}), TRASH))
+    return res
+
+
+def _deeper(ctx: Ctx, path: str, name: str, std: tuple) -> list[tuple[str, str]]:
+    """名單裡的位置還要再往下一層時（google/Chrome、mozilla/firefox、huggingface/hub 等），把裡面的資料夾分開列。"""
+    here = (*std, fold(name))
+    vendor = here[-1] == "google" or any(len(p) > len(here) and p[:len(here)] == here for k in KNOWN for p in k.paths)
+    kids = _names(ctx.real(path)) if vendor else []
+    return [(os.path.join(path, x), f"{name}/{x}") for x in kids] or [(path, name)]
+
+
+def all_entries(ctx: Ctx) -> list[Entry]:
+    """掃描會列出的全部快取。"""
+    res = dev_tool_entries(ctx, False) + app_entries(ctx)
+    return res + leftovers(ctx, [e.path for e in res])
 
 
 def _names(real: str | None) -> list[str]:

@@ -5,26 +5,25 @@ import os
 import stat
 import time
 
-from .cachelist import MANUAL, OLD_FILES, Entry, app_entries, dev_tool_entries, leftovers
+from .cachelist import CLEAR, MANUAL, OLD_FILES, TRASH, Entry, app_entries, dev_tool_entries, leftovers
 from .common import IS_MAC, PccError, env_path, fmt_size, is_root, iso, now_iso, out, pad, save_json
 from .ctx import Ctx
 from .docker import docker_usage
 from .fsutil import WalkStats, is_under, list_dir, measure
-from .guard import CLEAR as P_CLEAR, OLD as P_OLD
+from .guard import CLEAR as P_CLEAR, OLD as P_OLD, TRASH as P_TRASH
 from .i18n import msg
 from .procs import running
 
 
-def allowed(ctx: Ctx, path: str, action: str) -> tuple[str, str]:
-    """清理子命令會不會接受這個位置。不接受時回傳 manual 與原因（由使用者用 Method 的做法處理）。"""
+def allowed(ctx: Ctx, path: str, action: str) -> tuple[str, str, list]:
+    """清理子命令會不會接受這個位置：（做法, 原因, 裡面的 git 專案）。不接受時做法是 manual（由使用者用 Method 的做法處理）。"""
     if action == MANUAL:
-        return MANUAL, ""
-    purpose = P_OLD if action == OLD_FILES else P_CLEAR
+        return MANUAL, "", []
     try:
-        ctx.guard.check(path, purpose, allow_git=True, nested=False)
-        return action, ""
+        t = ctx.guard.check(path, {OLD_FILES: P_OLD, TRASH: P_TRASH}.get(action, P_CLEAR), allow_git=True)
+        return action, "", t.git_repos
     except PccError as e:
-        return MANUAL, getattr(e, "why", str(e))
+        return MANUAL, getattr(e, "why", str(e)), []
 
 
 def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
@@ -32,19 +31,23 @@ def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
     if not real or not os.path.isdir(real):
         return None
     tally, st = measure(real, ctx.mounts, cut)
-    action, why = allowed(ctx, e.path, e.action)
+    action, why, repos = allowed(ctx, e.path, e.action)
     method, risk, reclaimable = e.method, e.risk, tally.reclaimable
-    if why and ("clear-folder" in method or "clean-old-files" in method):  # 不能叫使用者用會被拒絕的子命令
+    if why and any(x in method for x in (CLEAR, OLD_FILES, TRASH)):  # 不能叫使用者用會被拒絕的子命令
         method = msg("本工具不處理：", "not handled by this tool: ") + why
+    if repos:
+        risk = "B"
+        method += msg(f"。裡面有 {len(repos)} 個 git 專案（例如 {repos[0]}），要使用者確認都不需要後，才能加上 --allow-git-repos",
+                      f". It contains {len(repos)} git repositories (e.g. {repos[0]}); add --allow-git-repos only after the user confirms none are needed")
     odd = ctx.guard.misplaced(e.path) or ctx.guard.misplaced(real)
     if odd:  # 裡面可能混著使用者自己的檔案：不能標成可以放心清的快取，官方的清除指令也不能直接用
-        action, risk, reclaimable, why = MANUAL, "B", 0, odd
+        action, risk, reclaimable, why, repos = MANUAL, "B", 0, odd, []
         method = msg(f"設定異常：這個快取的位置（環境變數或工具的設定）在{odd}。先請使用者改正設定，並分開裡面自己的檔案；改正前不要執行清除指令",
                      f"unusual setting: this cache location (environment variable or tool setting) is in {odd}. The user should fix the setting and separate their own files first; do not run the clear command before that")
     return {
         "Id": e.id, "Name": e.name, "Path": e.path, "RealPath": real, "Drive": ctx.drive_of(real), "IsLink": real != e.path,
         "Bytes": tally.bytes, "ReclaimableBytes": reclaimable, "Files": tally.files, "OldBytes": tally.old_bytes, "Risk": risk, "Method": method,
-        "Action": action, "ActionReason": why, "Procs": e.procs, "RunningApps": running(ctx.procs, e.procs),
+        "Action": action, "ActionReason": why, "GitRepos": repos, "Procs": e.procs, "RunningApps": running(ctx.procs, e.procs),
         "UnreadableItems": st.errors, "SkippedMounts": st.mounts, "CloudOnlyItems": st.dataless, "LastWrite": iso(tally.newest),
     }
 
@@ -136,7 +139,7 @@ def scan_targets(args, session: str) -> int:
             note.append(msg("實際位置 ", "real location ") + r["RealPath"])
         if r["UnreadableItems"]:
             note.append(msg(f"有 {r['UnreadableItems']} 個項目讀不到，大小是下限", f"{r['UnreadableItems']} unreadable items, size is a lower bound"))
-        how = r["Action"] if r["Action"] != MANUAL else r["Method"]
+        how = r["Action"] if r["Action"] in (CLEAR, OLD_FILES) and not r["GitRepos"] else r["Method"]
         out(f"{pad(r['Name'], 34)} {r['Risk']:>4} {fmt_size(r['Bytes']):>10}  {how}" + (f"  [{'; '.join(note)}]" if note else ""))
         out(f"      {r['Path']}")
     if small:

@@ -34,16 +34,18 @@ def _reasons(ctx: Ctx, path: str, project: str | None, newest: float, hours: int
 
 def _item(ctx: Ctx, args, category: str, kind: str, name: str, path: str, project: str | None, risk: str, method: str, check: list[str], repo: str | None) -> dict:
     tally, st = measure(path, ctx.mounts)
-    repos = find_git(path, ctx.mounts) if os.path.isdir(path) else []
+    repos = None
+    if "trash" in method:  # 不能叫使用者用會被拒絕的子命令
+        try:
+            repos = ctx.guard.check(path, TRASH, allow_git=True).git_repos
+        except PccError as e:
+            method = msg("本工具不處理：", "not handled by this tool: ") + getattr(e, "why", str(e))
+    if repos is None:
+        repos = find_git(path, ctx.mounts) if os.path.isdir(path) else []
     if repos:
         check = [msg(f"裡面有 {len(repos)} 個 git 專案，先由使用者確認都已推送", f"it contains {len(repos)} git repositories; the user must check they are pushed")] + check
         risk = "B"
     # 只看檔案的時間：資料夾時間會因為列舉或刪除檔案而變動
-    if "trash" in method:  # 不能叫使用者用會被拒絕的子命令
-        try:
-            ctx.guard.check(path, TRASH, allow_git=True, nested=False)
-        except PccError as e:
-            method = msg("本工具不處理：", "not handled by this tool: ") + getattr(e, "why", str(e))
     used = _reasons(ctx, path, project, tally.newest, args.recent_hours)
     return {
         "Category": category, "Kind": kind, "Name": name, "Path": path, "Project": project or "", "Bytes": tally.bytes, "ReclaimableBytes": tally.reclaimable,

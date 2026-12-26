@@ -210,11 +210,11 @@ def _dry_run_note() -> None:
 
 def known_procs(path: str) -> list[str]:
     """清單裡有這個快取時，擁有它的程式名稱。使用者沒有指定 --process-names 也會檢查。"""
-    from .cachelist import app_entries  # 避免循環匯入
+    from .cachelist import all_entries  # 避免循環匯入
     from .ctx import Ctx
     ctx = Ctx()
     res: list[str] = []
-    for e in app_entries(ctx):
+    for e in all_entries(ctx):
         real = ctx.real(e.path) if e.procs else None
         if real and (is_under(path, real) or is_under(real, path)):
             res += [p for p in e.procs if p not in res]

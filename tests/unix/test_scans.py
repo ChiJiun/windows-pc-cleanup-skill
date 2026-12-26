@@ -11,7 +11,7 @@ from unittest import mock
 
 from helper import IS_LINUX, IS_MAC, Base
 
-from pcclib import common, docker, health, scan_dev, scan_memory, scan_startup, scan_system
+from pcclib import common, docker, health, report, scan_dev, scan_memory, scan_startup, scan_system
 from pcclib.ctx import Ctx
 from pcclib.fsutil import MountTable
 from pcclib.procs import Proc
@@ -61,7 +61,9 @@ class ReadOnly(Base):
         self.assertEqual((t["pip"]["Action"], t["pip"]["Risk"]), ("clear-folder", "A"))
         self.assertGreaterEqual(t["pip"]["Bytes"], 3 << 20)
         self.assertEqual(t["npm"]["Action"], "manual")
-        self.assertEqual(t[f"other:{CACHE}/some app"]["Risk"], "B")
+        other = t[f"other:{CACHE}/some app"]
+        self.assertEqual((other["Risk"], other["Action"]), ("B", "trash"))
+        self.assertRegex(other["Method"], "not a known cache|不認得這個快取")
 
         d = {x["Path"]: x for x in self.load("dev-artifacts.json")["items"]}
         self.assertEqual(set(d), {self.path("code/app/node_modules"), self.path("code/lib/target"), self.path("code/py/env")})
@@ -106,6 +108,52 @@ class ReadOnly(Base):
         self.assertEqual(r["Action"], "manual")
         self.assertIn("uploaded", r["Method"])
         self.assertNotIn("clear-folder", r["Method"])
+
+    def test_persistent_browser_profile_is_not_recommended(self):
+        """自動化工具的瀏覽器設定檔、或任何裡面有設定檔特徵的快取：只能是 manual。"""
+        for rel in (".cache/chrome-devtools-mcp/chrome-profile/Default/Cookies", f"{CACHE}/ms-playwright-mcp/mcp-chrome-ab/Default/x", f"{CACHE}/pip/odd/Login Data", f"{CACHE}/my-bot/profile/Local State"):
+            self.file(rel, 1 << 20)
+        self.cmd("scan-cleanup-targets", "--min-size-mb", "0")
+        t = {x["Path"]: x for x in self.load("cleanup-targets.json")["targets"]}
+        for rel in (".cache/chrome-devtools-mcp", f"{CACHE}/ms-playwright-mcp", f"{CACHE}/pip", f"{CACHE}/my-bot"):
+            r = t[self.path(rel)]
+            self.assertEqual(r["Action"], "manual", rel)
+            self.assertRegex(r["ActionReason"], "browser profile", rel)
+        self.assertNotIn("trash", t[self.path(f"{CACHE}/my-bot")]["Method"])
+
+    def test_cache_with_git_repositories_is_noted(self):
+        """裡面有 git 專案（例如 ~/.cache/yay）：清理要加 --allow-git-repos，掃描要先說。"""
+        for rel in (f"{CACHE}/yay/pkg", f"{CACHE}/pip/src"):
+            self.file(rel + "/.git/HEAD", 1 << 20)
+        self.cmd("scan-cleanup-targets", "--min-size-mb", "0")
+        t = {x["Path"]: x for x in self.load("cleanup-targets.json")["targets"]}
+        with mock.patch("pcclib.delete.list_procs", return_value=[]):
+            for rel, action in ((f"{CACHE}/yay", "trash"), (f"{CACHE}/pip", "clear-folder")):
+                r = t[self.path(rel)]
+                self.assertEqual((r["Action"], r["Risk"], len(r["GitRepos"])), (action, "B", 1))
+                self.assertIn("--allow-git-repos", r["Method"])
+                self.assertEqual(self.cmd(action, "--path", r["Path"])[0], 2)
+                self.assertEqual(self.cmd(action, "--path", r["Path"], "--allow-git-repos")[0], 0)
+
+    @unittest.skipUnless(IS_LINUX, "Linux 才有 Flatpak 與 snap")
+    def test_flatpak_and_snap_caches_are_listed_one_by_one(self):
+        for rel in (".var/app/org.mozilla.firefox/cache/mozilla/firefox/a/cache2/x", ".var/app/com.jetbrains.X/cache/JetBrains/Idea/LocalHistory/x", "snap/tool/common/.cache/thing/x", "snap/tool/7/.cache/pip/x"):
+            self.file(rel, 1 << 20)
+        self.cmd("scan-cleanup-targets", "--min-size-mb", "0")
+        t = {x["Path"]: x["Action"] for x in self.load("cleanup-targets.json")["targets"]}
+        self.assertEqual({k[len(self.home) + 1:]: v for k, v in t.items()}, {
+            ".var/app/org.mozilla.firefox/cache/mozilla/firefox": "clear-folder", ".var/app/com.jetbrains.X/cache/JetBrains": "manual", "snap/tool/common/.cache/thing": "trash", "snap/tool/7/.cache/pip": "clear-folder"})
+
+    def test_pending_is_only_resolved_by_its_own_result(self):
+        """一筆結果只抵銷最近的一筆 pending；skipped 不是搬移的結果。"""
+        def names(*results, target="t"):
+            acts = [{"action": "a", "target": target, "command": "c", "result": r, "n": i} for i, r in enumerate(results)]
+            return [(a["n"], a["result"]) for a in report.drop_resolved(acts)]
+        self.assertEqual(names("pending", "done"), [(1, "done")])
+        self.assertEqual(names("pending", "skipped"), [(0, "pending"), (1, "skipped")])
+        self.assertEqual(names("pending", "pending", "done"), [(0, "pending"), (2, "done")])
+        self.assertEqual(names("pending", "failed", "pending"), [(1, "failed"), (2, "pending")])
+        self.assertEqual(names("pending", "skipped", "pending", "partial"), [(0, "pending"), (1, "skipped"), (3, "partial")])
 
     def test_trash_suggestions_match_the_guard(self):
         """只有 trash 會接受的項目，Method 才叫使用者用 trash。"""

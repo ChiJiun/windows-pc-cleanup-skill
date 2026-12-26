@@ -33,12 +33,12 @@ class ClearFolder(Base):
 
     def test_apply_empties_folder_and_logs(self):
         p = self.file(".cache/pip/a/b", 10000)
-        self.file(".cache/other/keep")
+        self.file(".cache/composer/keep")
         size = os.stat(p).st_blocks * 512
         code, out, _ = self.cmd("clear-folder", "--path", self.path(".cache/pip"), "--label", "pip", "--apply")
         self.assertEqual(code, 0, out)
         self.assertEqual(os.listdir(self.path(".cache/pip")), [])
-        self.assertTrue(os.path.exists(self.path(".cache/other/keep")))
+        self.assertTrue(os.path.exists(self.path(".cache/composer/keep")))
         a, = self.actions()
         self.assertEqual(list(a), ["time", "category", "action", "target", "command", "bytesFreed", "result", "reversible", "undoHint", "evidence", "note", "user", "host"])
         self.assertEqual((a["bytesFreed"], a["result"], a["reversible"], a["target"]), (size, "done", "no", self.path(".cache/pip")))
@@ -55,7 +55,7 @@ class ClearFolder(Base):
 
     def test_target_may_be_a_link_to_a_cache(self):
         self.file(".cache/pip/x")
-        real = os.path.join(self.home, ".cache", "moved")
+        real = os.path.join(self.home, ".cache", "yarn")
         os.rename(self.path(".cache/pip"), real)
         os.symlink(real, self.path(".cache/pip"))
         code, out, _ = self.cmd("clear-folder", "--path", self.path(".cache/pip"), "--apply")
@@ -163,9 +163,9 @@ class ClearFolder(Base):
         self.assertEqual((a["result"], a["target"]), ("done", self.path(".cache/pip")))
         self.assertGreater(a["bytesFreed"], 0)
         self.assertIn("could not be measured", a["note"])
-        self.file(".cache/t/a", days_old=30)
+        self.file(".cache/yarn/a", days_old=30)
         with mock.patch("pcclib.delete.write_private", side_effect=OSError(28, "No space left on device")), mock.patch("pcclib.delete.time.time", return_value=time.time() + 90 * 86400):
-            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")[0], 0)
+            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--apply")[0], 0)
         a = self.actions()[-1]
         self.assertEqual((a["result"], a["evidence"]), ("done", ""))
         self.assertIn("No space left", a["note"])
@@ -213,6 +213,9 @@ class ClearFolder(Base):
         self.assertIn("chrome", delete.known_procs(self.path(rel)))
         self.assertIn("chrome", delete.known_procs(self.path(rel, "Default/Cache")))
         self.assertEqual(delete.known_procs(self.path(".cache/pip")), [])
+        # 沒有列在清單裡的快取，用資料夾名稱當程式名稱
+        self.file(f"{'Library/Caches' if IS_MAC else '.cache'}/com.vendor.someapp/x")
+        self.assertIn("someapp", delete.known_procs(self.path("Library/Caches" if IS_MAC else ".cache", "com.vendor.someapp")))
 
     def test_strange_names(self):
         """換行、引號、終端機控制碼、非 UTF-8（macOS 不允許）的檔名都刪得掉，輸出是合法的 UTF-8。"""
@@ -304,24 +307,24 @@ class Race(Base):
     def test_location_changed_before_apply(self):
         """試跑的計算和真正刪除之間，路徑改指到別的地方。"""
         self.target()
-        self.file(".cache/other/keep")
-        os.rename(self.path(".cache/pip"), self.path(".cache/real"))
-        os.symlink(self.path(".cache/real"), self.path(".cache/pip"))
+        self.file(".cache/composer/keep")
+        os.rename(self.path(".cache/pip"), self.path(".cache/yarn"))
+        os.symlink(self.path(".cache/yarn"), self.path(".cache/pip"))
         real_sweep = delete.sweep
 
         def evil(target, mounts, apply, *a, **kw):
             r = real_sweep(target, mounts, apply, *a, **kw)
             if not apply:
                 os.unlink(self.path(".cache/pip"))
-                os.symlink(self.path(".cache/other"), self.path(".cache/pip"))
+                os.symlink(self.path(".cache/composer"), self.path(".cache/pip"))
             return r
 
         with mock.patch("pcclib.delete.sweep", evil):
             code, _, err = self.cmd("clear-folder", "--path", self.path(".cache/pip"), "--apply")
         self.assertEqual(code, 2)
         self.assertIn("changed", err)
-        self.assertTrue(os.path.exists(self.path(".cache/other/keep")))
-        self.assertTrue(os.path.exists(self.path(".cache/real/sub/a")))
+        self.assertTrue(os.path.exists(self.path(".cache/composer/keep")))
+        self.assertTrue(os.path.exists(self.path(".cache/yarn/sub/a")))
 
     def test_other_file_system_is_not_entered(self):
         t = self.target()
@@ -365,34 +368,34 @@ class CleanOldFiles(Base):
         return mock.patch("pcclib.delete.time.time", return_value=now)
 
     def test_only_old_files(self):
-        self.file(".cache/t/old", days_old=30)
-        self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")[0], 0)
+        self.file(".cache/yarn/old", days_old=30)
+        self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--apply")[0], 0)
         # mtime 很舊、但剛放進來（ctime 是現在）：保留
-        self.assertTrue(os.path.exists(self.path(".cache/t/old")))
-        self.file(".cache/t/d/new")
-        os.symlink(self.home, self.path(".cache/t/link"))
-        os.makedirs(self.path(".cache/t/empty"))
+        self.assertTrue(os.path.exists(self.path(".cache/yarn/old")))
+        self.file(".cache/yarn/d/new")
+        os.symlink(self.home, self.path(".cache/yarn/link"))
+        os.makedirs(self.path(".cache/yarn/empty"))
         with self.later(10):
-            os.utime(self.path(".cache/t/d/new"), (time.time(), time.time() + 9 * 86400))
+            os.utime(self.path(".cache/yarn/d/new"), (time.time(), time.time() + 9 * 86400))
             before = self.tree()
-            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--older-than-days", "7")[0], 0)
+            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--older-than-days", "7")[0], 0)
             self.assertEqual(self.tree(), before | {k: v for k, v in self.tree().items() if k.startswith(self.session())})
-            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--older-than-days", "7", "--exclude-top-level", "emp*", "--apply")[0], 0)
-        self.assertEqual(sorted(os.listdir(self.path(".cache/t"))), ["d", "empty", "link"])
+            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--older-than-days", "7", "--exclude-top-level", "emp*", "--apply")[0], 0)
+        self.assertEqual(sorted(os.listdir(self.path(".cache/yarn"))), ["d", "empty", "link"])
         a = self.actions()[-1]
         with open(os.path.join(self.session(), a["evidence"]), encoding="utf-8") as f:
             self.assertRegex(f.read(), r"DELETED\t\d+\t.*/old\n")
 
     def test_empty_old_folders_are_removed(self):
-        self.file(".cache/t/a/b/c")
+        self.file(".cache/yarn/a/b/c")
         with self.later(10):
-            self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")
-        self.assertEqual(os.listdir(self.path(".cache/t")), [])
+            self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--apply")
+        self.assertEqual(os.listdir(self.path(".cache/yarn")), [])
 
     def test_hard_links_same_result_as_dry_run(self):
         """刪掉一個硬連結會更新另一個的 ctime；實際執行仍要和試跑一樣兩個都刪。"""
-        a = self.file(".cache/t/a", 8192)
-        os.link(a, self.path(".cache/t/b"))
+        a = self.file(".cache/yarn/a", 8192)
+        os.link(a, self.path(".cache/yarn/b"))
         size, real, now = os.stat(a).st_blocks * 512, os.stat, time.time()
 
         class Newer:
@@ -407,11 +410,21 @@ class CleanOldFiles(Base):
             return Newer(st) if p == "b" and st.st_nlink == 1 else st
 
         with mock.patch("pcclib.delete.time.time", return_value=now + 10 * 86400), mock.patch("os.stat", stat_later):
-            _, out, _ = self.cmd("clean-old-files", "--path", self.path(".cache/t"))
+            _, out, _ = self.cmd("clean-old-files", "--path", self.path(".cache/yarn"))
             self.assertIn("2 files", out)
-            self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")
-        self.assertEqual(os.listdir(self.path(".cache/t")), [])
+            self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--apply")
+        self.assertEqual(os.listdir(self.path(".cache/yarn")), [])
         self.assertEqual(self.actions()[-1]["bytesFreed"], size)
+
+    def test_unknown_cache_stays_with_apply(self):
+        """名單外的快取：加了 --apply 也不永久刪除，並記下沒有執行。"""
+        keep = [self.file(x, days_old=99) for x in (".cache/some-app/a", "Library/Caches/some-app/a", ".cache/chrome-devtools-mcp/chrome-profile/Default/Cookies", ".var/app/org.x/cache/y/a")]
+        for p in keep:
+            for name in ("clear-folder", "clean-old-files"):
+                with self.later(100):
+                    self.assertEqual(self.cmd(name, "--path", os.path.dirname(p), "--apply")[0], 2, p)
+            self.assertTrue(os.path.exists(p), p)
+        self.assertEqual({a["result"] for a in self.actions()}, {"skipped"})
 
     def test_personal_folder_is_refused(self):
         self.file("Downloads/a")
@@ -420,7 +433,7 @@ class CleanOldFiles(Base):
         self.assertTrue(os.path.exists(self.path("Downloads/a")))
 
     def test_negative_days(self):
-        self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--older-than-days", "-1")[0], 2)
+        self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/yarn"), "--older-than-days", "-1")[0], 2)
 
 
 class Trash(Base):
@@ -611,6 +624,35 @@ class Trash(Base):
         self.assertIn(where, a["note"])
         self.assertIn(f"mv -n {where} {p}", a["undoHint"])
         self.assertTrue(os.path.exists(where))
+
+    def test_interrupt_stops_before_the_next_item(self):
+        """第一項失敗、途中收到 SIGTERM：以前走 continue 會跳過檢查，第二項照樣搬走。"""
+        for error in (trash.TrashError("x"), trash.Stranded("x"), None):
+            with self.subTest(type(error).__name__):
+                a, b, real, n = self.file("Downloads/a"), self.file("Downloads/b"), trash.move_to_trash, []
+
+                def move(*args, n=n, real=real, error=error):
+                    n.append(1)
+                    interrupt._handler(signal.SIGTERM, None)
+                    if error:
+                        raise error
+                    return real(*args)
+
+                with mock.patch("pcclib.trash.move_to_trash", move):
+                    self.assertEqual(self.cmd("trash", "--path", a, "--path", b, "--apply")[0], 130)
+                self.assertEqual(len(n), 1)
+                self.assertTrue(os.path.exists(b))
+
+    def test_app_that_owns_the_cache_is_checked(self):
+        """trash 也要檢查擁有這個快取的程式，使用者沒有指定名稱也一樣。"""
+        rel = "Library/Caches/Google/Chrome" if IS_MAC else ".cache/google-chrome"
+        self.file(rel + "/x")
+        other = os.path.dirname(rel) + "/some-app" if not IS_MAC else "Library/Caches/some-app"
+        self.file(other + "/x")
+        for p, name in ((rel, "chrome"), (other, "some-app")):
+            with mock.patch("pcclib.delete.list_procs", return_value=[Proc(pid=99999999, ppid=1, uid=0, name=name, exe="/opt/x/" + name, cmd=[name], start=0.0, rss=0)]):
+                self.assertEqual(self.cmd("trash", "--path", self.path(p), "--apply")[0], 3)
+            self.assertTrue(os.path.exists(self.path(p, "x")))
 
     def test_not_moved_when_the_log_cannot_be_written(self):
         p = self.file("Downloads/a")

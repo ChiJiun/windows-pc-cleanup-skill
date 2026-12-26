@@ -126,16 +126,19 @@ def _load(session: str, name: str) -> dict | None:
 
 
 def drop_resolved(acts: list[dict]) -> list[dict]:
-    """trash 搬移前先寫一筆 pending，搬完再寫結果：後面已經有同一個動作的結果時，不重複列出 pending。"""
-    res, later = [], set()
-    for a in reversed(acts):
+    """trash 搬移前先寫一筆 pending，搬完再寫結果：一筆結果只抵銷它前面最近的一筆 pending，其餘的 pending 照樣列出。
+
+    skipped 不是搬移的結果（例如第二次執行時程式正在使用），不能把上一次中斷留下的 pending 蓋掉。
+    """
+    waiting: dict = {}
+    drop = set()
+    for i, a in enumerate(acts):
         key = tuple(str(a.get(k)) for k in ("action", "target", "command"))
-        if a.get("result") == "pending" and key in later:
-            continue
-        if a.get("result") != "pending":
-            later.add(key)
-        res.append(a)
-    return res[::-1]
+        if a.get("result") == "pending":
+            waiting.setdefault(key, []).append(i)
+        elif a.get("result") in ("done", "partial", "failed") and waiting.get(key):
+            drop.add(waiting[key].pop())
+    return [a for i, a in enumerate(acts) if i not in drop]
 
 
 def render(session: str, title: str, now_drives: list[dict]) -> str:

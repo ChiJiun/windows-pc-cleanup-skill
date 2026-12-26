@@ -351,14 +351,6 @@ def exists(path: str) -> bool:
     return os.path.lexists(path)
 
 
-def child_names(path: str) -> list[str]:
-    """資料夾裡的名稱；讀不到時是空清單。path 必須在本機檔案系統上。"""
-    try:
-        return sorted(os.listdir(path))
-    except OSError:
-        return []
-
-
 # ---- 磁碟容量 ----
 
 def disks(mounts: MountTable) -> list[dict]:

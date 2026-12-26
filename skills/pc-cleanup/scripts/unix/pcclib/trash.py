@@ -16,7 +16,7 @@ from urllib.parse import quote_from_bytes
 
 from . import interrupt
 from .common import IS_MAC, PccError, env_path, fmt_size, home_dir, log_action, out, text_safe
-from .delete import EXIT_OK, EXIT_PARTIAL, EXIT_RUNNING, busy, require_not_root, split_names
+from .delete import EXIT_OK, EXIT_PARTIAL, EXIT_RUNNING, busy, known_procs, require_not_root, split_names
 from .fsutil import DIR_FLAGS, MountTable, ResolveError, measure, resolve_local
 from .guard import TRASH, Guard, Target
 from .i18n import msg
@@ -193,6 +193,8 @@ def trash(args, session: str) -> int:
     category = msg("清理", "Cleanup")
     code = EXIT_OK
     for raw in args.path:
+        if interrupt.hit():  # 上一項不論成功、失敗或略過，收到中斷就不再開始下一項
+            raise KeyboardInterrupt
         action = msg("移到垃圾桶", "Move to Trash")
         command = f"pc_cleanup.py trash --path {shlex.quote(text_safe(raw))} --apply"
 
@@ -214,7 +216,7 @@ def trash(args, session: str) -> int:
             out(msg(f"有 {stats.errors} 個項目讀不到，不在數字裡。", f"{stats.errors} items could not be read and are not counted."))
         for n in target.notes:
             out(msg("注意：", "Note: ") + n)
-        using = busy(runner, names, target.path)
+        using = busy(runner, names + [n for n in known_procs(target.path) if n not in names], target.path)
         if using:
             text = ", ".join(using)
             out(msg(f"略過：{text} 正在執行或正在使用這個項目，請先關閉。", f"Skipped: {text} is running or using this item. Close it first."))
@@ -249,8 +251,8 @@ def trash(args, session: str) -> int:
             record("done", target.path, reversible="recycle-bin", undo_hint=_undo_hint(target.path, where),
                    note=msg(f"大小 {size}，清空垃圾桶後才會釋放空間。垃圾桶裡的位置：{where}", f"Size {size}; space is freed only after the Trash is emptied. Location in the Trash: {where}"))
         out(msg(f"已移到垃圾桶：{where}（清空垃圾桶後才會釋放 {size}）", f"Moved to the Trash: {where} ({size} is freed only after the Trash is emptied)"))
-        if interrupt.hit():
-            raise KeyboardInterrupt
+    if interrupt.hit():
+        raise KeyboardInterrupt
     if not args.apply:
         out(msg("試跑模式：沒有移動任何檔案。確認後加上 --apply 執行。", "Dry run: nothing was moved. Add --apply after confirming."))
     return code

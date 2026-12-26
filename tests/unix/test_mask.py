@@ -33,12 +33,18 @@ MASK = [
     ('azcopy copy "https://acc.blob.core.windows.net/c?sv=2022-11-02&sig=abcDEF123%3D&se=2026" x', "abcDEF123%3D"), ('curl -H "Cookie: session=abc123xyz; other=val456" https://x', "abc123xyz"),
     ('curl -H "Cookie: session=abc123xyz; other=val456" https://x', "val456"), ("curl -H Cookie:session=abc123xyz https://x", "abc123xyz"),
     (f"tool {GHP} arg", GHP), (f"tool {GHO}", GHO), (f"git clone https://x/{PAT}", PAT), (f"tool --flag {SK}", SK), (f"slack {XOX}", XOX), (f"tool {HF}", HF), (f"tool {JWT} x", JWT), (f"tool {JWT} x", JWT[-12:]), (f"tool --x={JWT}", JWT),
+    ("curl -b sid=abc123xyz https://x", "abc123xyz"), ('curl -sb "sid=abc123xyz; t=1" https://x', "abc123xyz"), ("ldapsearch -x -D cn=a -w hunter2pw -b dc=x", "hunter2pw"), ("ldapadd -whunter2pw", "hunter2pw"),
+    ("smbclient //srv/share -U bob%hunter2pw", "hunter2pw"), ("smbclient -U 'DOM/bob%hunter2pw' //s/x", "hunter2pw"), ("rpcclient --user=bob%hunter2pw srv", "hunter2pw"),
+    ("openssl enc -aes-256-cbc -k hunter2pw -in a", "hunter2pw"), ("openssl enc -aes-256-cbc -K 00112233aabb -iv 0 -in a", "00112233aabb"), ("openssl rsa -passin pass:hunter2pw -in k", "hunter2pw"),
+    ("npm publish --otp 123456", "123456"), ("npm publish --otp=123456", "123456"), ("curl https://b.s3.amazonaws.com/k?X-Amz-Date=1&X-Amz-Signature=abcdef0123&x=1", "abcdef0123"),
+    ("curl https://d.cloudfront.net/k?Signature=abcdef0123&x=1", "abcdef0123"), ("git clone https://bob:p@ss9word@host/x", "ss9word"), ("psql postgres://bob:a@b@cSECRET@db:5432/x", "cSECRET"),
     ("sshpass -p 123456 ssh h", "123456"), ("/usr/bin/sshpass -p 8080 ssh -p 22 h", "8080"), ("sshpass -p123456 ssh h", "123456"),
 ]
 KEEP = [
     "node --no-auth server.js", "llm --tokens 5", "llm --max-tokens=4096 --max_tokens 100", "git credential fill", "gh auth login", "docker run -p 8080:80 -p 8080 img", "node --disable-auth app.js --port 3000",
     "gcc -pthread -pipe -p8080 a.c", "tool -p8080", "mysql -u root db", "mysql -P3306 -h host db", "docker run -u 1000:1000 img", "git push -u origin main", "tool -u https://host:8080/x", "curl -u bob https://x",
     "tool -ufoo:bar", 'git commit -m "first pass at parser"', "tool --bypass cache", "compass run x", "cd /dev/pass store", "tool --passes 3", 'ffmpeg -i a.mp4 -pass 1 -af "highpass=f=200, lowpass=f=3000" out.mp4', "x264 --pass 2 in.y4m",
+    "curl -o b https://x/-b", "grep -w word file", "git log -k x", "docker run -w /app img", "tool -b value", "ssh -b 10.0.0.1 h", "openssl s_client -connect h:443 -key k.pem", "smbclient -U bob //srv/share", "curl https://medium.com/@bob/x",
     "tool --path /x --pattern abc", "tool task-0123456789-0123456789-abc", "tool design=abc", "python -m pip install passlib", "git format-patch -1", "tool sk-short", "tool ghp_short",
     "7z a a.7z -mx9 path/file", "rar a -r a.rar path", "redis-cli -h host ping", "tool -a value", "curl -sSu bob https://x", "curl -sSLo out.txt https://x:8080/a", "tar -xvu a:b", "tool --author bob", 'grep -P "a+b" file', "tool -P 5432",
 ]
@@ -85,7 +91,7 @@ class MaskSecrets(Base):
     def test_argv_boundaries_mask_values_with_spaces(self):
         """/proc/<pid>/cmdline 保留參數邊界：值裡有空白、引號時整段都要遮。"""
         for argv in (["tool", "--password", "aa SECRETX bb"], ["tool", "--password=aa SECRETX bb"], ["tool", "--password", 'aa" SECRETX bb'], ["tool", "PASSWORD=it's SECRETX x"],
-                     ["mysql", "-p", "aa SECRETX"], ["curl", "-u", "bob:aa SECRETX"], ["curl", "-H", "Authorization: Bearer SECRETX"], ["curl", "-H", "Cookie: a=b; c=SECRETX"], ["tool", "--token", "line1\nSECRETX"]):
+                     ["mysql", "-p", "aa SECRETX"], ["curl", "-u", "bob:aa SECRETX"], ["smbclient", "//s/x", "-U", "bob%aa SECRETX"], ["curl", "-b", "a=b; c=SECRETX"], ["ldapsearch", "-w", "aa SECRETX"], ["openssl", "enc", "-k", "aa SECRETX"], ["curl", "-H", "Authorization: Bearer SECRETX"], ["curl", "-H", "Cookie: a=b; c=SECRETX"], ["tool", "--token", "line1\nSECRETX"]):
             with self.subTest(argv):
                 self.assertNotIn("SECRETX", mask.protect_command(argv))
         self.assertEqual(mask.protect_command(["tool", "--name", "a b", "--x=1"]), 'tool --name "a b" --x=1')
@@ -108,10 +114,10 @@ class MaskSecrets(Base):
 
     def test_long_input_is_fast(self):
         t0 = time.monotonic()
-        for s in ("ab-" * 10000, "pass-" * 6000, "sk-" * 10000, "token_" * 5000, "pass=" * 1000, "token " * 1000):
+        for s in ("ab-" * 10000, "pass-" * 6000, "sk-" * 10000, "token_" * 5000, "pass=" * 1000, "token " * 1000, "token=" * 40000, "cookie:" * 9000, "-p token=" * 9000, "https://a@" * 9000):
             mask.protect_command(s)
             mask.protect_command([s])
-        self.assertLess(time.monotonic() - t0, 10)
+        self.assertLess(time.monotonic() - t0, 10)  # 本機約 1 秒；以前重複的 token= 就要 4 秒
 
 
 class HideUser(Base):

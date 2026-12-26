@@ -18,21 +18,21 @@ def _handler(_sig, _frame) -> None:
 
 
 def install() -> None:
+    global _hit
+    _hit = False
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(s) != signal.SIG_IGN:  # 用 nohup 執行時 SIGHUP 本來就忽略，維持原樣
             signal.signal(s, _handler)
 
 
 def hit() -> bool:
-    """hold() 期間收到過中斷。"""
+    """收到過中斷。只要收到就一直是 True：處理多個項目的迴圈每一項開始前都要檢查，不能再開始下一項。"""
     return _hit
 
 
 @contextlib.contextmanager
 def hold():
-    global _held, _hit
-    if not _held:
-        _hit = False
+    global _held
     _held += 1
     try:
         yield

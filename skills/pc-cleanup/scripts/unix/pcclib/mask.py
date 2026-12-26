@@ -15,24 +15,26 @@ _I = re.IGNORECASE
 _VAL = r'''"[^"]*(?:"|\Z)|'[^']*(?:'|\Z)|[^\s"']+'''
 _NOT_PASS = "".join(f"(?<!{w})" for w in ("by", "com", "sur", "tres", "band", "low", "high", "all"))
 _KW1 = rf"passphrase|password|passwd|{_NOT_PASS}pass|pwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|account[-_]?key"
-_KW2 = r"auth|credential|bearer|cookie|pw|pat"
+_KW2 = r"auth|credential|bearer|cookie|pw|pat|otp"
 
-# 名稱含 token／password／secret／key／auth 等字的參數。值放在 lookahead 裡，下一次比對從值的開頭開始：
+# 名稱含 token／password／secret／key／auth 等字的參數。這裡不含值，下一次比對從值的開頭開始：
 # 值本身又是參數名稱時（--cookie-jar --token 值），分不出哪個才是機密，兩個都遮。
 _PARAM = re.compile(
     r"(?<![\w-])(?!(?:--?|/)(?:no|disable|disabled|skip|without|ignore)[-_][a-z0-9_-]*(?=\s|$))"
     r"(?!(?:auth|credentials?)[ \t]+(?-i:[a-z]+(?:-[a-z]+)*)(?=\s|$))(?!(?:pass|pw|pat)[ \t])"
     r"(?:--?|/)?\b_{0,2}(?P<name>(?:[a-z0-9]+[-_]){0,32}(?:[a-z0-9]*?(?P<kw1>" + _KW1 + r")|(?P<kw2>" + _KW2 + r"))(?P<pl>s)?"
-    r"(?:[-_][a-z0-9]+){0,32})\b[\"']?\s*[=:\s]\s*(?=(?P<val>" + _VAL + r"))", _I)
+    r"(?:[-_][a-z0-9]+){0,32})\b[\"']?\s*[=:\s]\s*(?=\S)", _I)
+_VALUE = re.compile(_VAL)
 _AUTH_HEADER = re.compile(r"""(\bauthorization["']?\s*[:=]\s*)(?:[a-z]+\s+)?[^\s"']+""", _I)
 _BARE_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
     r"|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{20,}|AKIA[A-Z0-9]{16}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}"
     r"|eyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*){2,4})")  # 最後一個是 JWT：{" 開頭的 JSON 用 base64url 編碼後是 eyJ
+_COOKIE_HEADER = re.compile(r"cookie[\"']?\s*:\s*$", _I)
 _COUNT_NAME = re.compile(r"(^|[-_])(max|min|num|n|limit|count|budget|size|length|len|window)([-_]|$)", _I)
 _TAIL_FLAG = re.compile(r"(?<![\w-])(?:-[pau]|--(?:proxy-)?user)$", _I)
-_SIG = re.compile(r"(?<![A-Za-z0-9_])(sig=)[^&\s\"';]+", _I)
-_URL_CRED = re.compile(r"([a-z0-9+.-]://)[^/\s@]+@", _I)
+_SIG = re.compile(r"(?<![A-Za-z0-9_])(sig(?:nature)?=)[^&\s\"';]+", _I)   # Azure 的 sig=、AWS 的 X-Amz-Signature= 等
+_URL_CRED = re.compile(r"([a-z0-9+.-]://)[^/\s\"']+@", _I)   # 密碼裡可能有沒編碼的 @，取最後一個
 _USER_PASS = (r'''(?:"(?P<u1>[^":\s]{2,}):(?!//)(?P<p1>[^"]*)(?:"|\Z)|'(?P<u2>[^':\s]{2,}):(?!//)(?P<p2>[^']*)(?:\'|\Z)'''
               r'''|(?P<u3>[^\s:"']{2,}):(?!//)(?P<p3>[^\s"']+))''')
 _U_FLAG = re.compile(r"(?<![\w-])(?P<pre>(?:(?-i:-u)|--user|--proxy-user)(?:\s+|=))" + _USER_PASS, _I)
@@ -53,6 +55,13 @@ _PROG_SSHPASS = _prog("sshpass")
 _PROG_SQLCMD = _prog("sqlcmd|osql|bcp")
 _PROG_REDIS = _prog("redis-cli")
 _PROG_CURL = _prog("curl")
+_CURL_B = re.compile(r"(?<![\w-])(-[0-46aBfgGiIjJklLnNOpqRsSvVZ#]{0,12}b\s*)(?:" + _VAL + ")")
+_PROG_LDAP = _prog(r"ldap[a-z]+")
+_LDAP_W = re.compile(r"(?<![\w-])(-w\s*)(?:" + _VAL + ")")
+_PROG_SMB = _prog(r"smb[a-z]+|rpcclient|net|winexe")
+_SMB_U = re.compile(r"""(?<![\w-])(?P<pre>-U\s*|--user(?:\s+|=))(?:"(?P<d>[^"%]+)%[^"]*|'(?P<s>[^'%]+)%[^']*|(?P<u>[^\s"'%]+)%[^\s"']+)""")
+_PROG_OPENSSL = _prog("openssl")
+_OPENSSL_K = re.compile(r"(?<![\w-])(-(?:[kK]|pass|passin|passout)\s+)(?:" + _VAL + ")")
 
 
 def _user_pass(m: re.Match) -> str:
@@ -75,10 +84,18 @@ def mask_secrets(s: str, loose: bool = False) -> str:
     s = _AUTH_HEADER.sub(r"\1***", s)
     s = _BARE_TOKEN.sub("***", s)
     flags = [m.start() for m in re.finditer(r"\s(?=-)", s)] if loose else []
+    stops = set(flags)
     res, done = [], 0
     for m in _PARAM.finditer(s):
-        start, end = m.span("val")
-        val, name = m.group("val"), m.group("name")
+        start, name = m.end(), m.group("name")
+        cookie = _COOKIE_HEADER.search(m.group(0)) if "cookie" in name.lower() else None
+        if start < done and s[start] not in "\"'":
+            # 值的開頭與結尾都在已經遮掉的範圍裡就跳過，否則重複的 token= 會是平方時間
+            ends = "\"'\r\n" if cookie else "\"'"
+            if done == len(s) or s[done] in ends or (not cookie and (done in stops if loose else s[done].isspace())):
+                continue
+        v = _VALUE.match(s, start)
+        val, end = v.group(0), v.end()
         kw = (m.group("kw1") or m.group("kw2")).lower()
         # 數量不是機密：--tokens 5、--max-tokens=4096
         if kw == "token" and re.match(r'''^["']?\d{1,9}["']?$''', val) and (m.group("pl") or _COUNT_NAME.search(name)):
@@ -86,7 +103,7 @@ def mask_secrets(s: str, loose: bool = False) -> str:
         # 編碼的第幾遍不是機密：ffmpeg -pass 1
         if name.lower() == "pass" and val in ("1", "2", "3"):
             continue
-        if val[0] not in "\"'" and re.search(r"cookie[\"']?\s*:\s*$", m.group(0), _I):
+        if val[0] not in "\"'" and cookie:
             # Cookie: a=b; c=d 標頭：值裡有空白與分號，遮到引號或行尾
             stop = re.compile("[\"'\r\n]").search(s, start)
             end = stop.start() if stop else len(s)
@@ -119,6 +136,13 @@ def mask_secrets(s: str, loose: bool = False) -> str:
         s = _A_FLAG.sub(r"\1***", s)
     if _PROG_CURL.search(full):
         s = _CURL_U.sub(_user_pass, s)
+        s = _CURL_B.sub(r"\1***", s)
+    if _PROG_LDAP.search(full):
+        s = _LDAP_W.sub(r"\1***", s)
+    if _PROG_SMB.search(full):
+        s = _SMB_U.sub(lambda m: m.group("pre") + ('"' + m.group("d") if m.group("d") else "'" + m.group("s") if m.group("s") else m.group("u")) + "%***", s)
+    if _PROG_OPENSSL.search(full):
+        s = _OPENSSL_K.sub(r"\1***", s)
     return s
 
 

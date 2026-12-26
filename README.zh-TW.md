@@ -1,6 +1,6 @@
 [English](README.md) | 繁體中文
 
-# windows-pc-cleanup-skill
+# pc-cleanup-skill
 
 給 Claude Code 使用的 Windows 電腦清理與健康檢查 skill。它會先完整掃描、分級列出建議，**每一個會改動電腦的步驟都先徵求你的確認**，所有動作都有紀錄可以溯源、可以還原，最後產生一份 HTML 總整報告。
 
@@ -31,13 +31,29 @@
 **方法一：Claude Code plugin marketplace**
 
 ```
-/plugin marketplace add ChiJiun/windows-pc-cleanup-skill
-/plugin install windows-pc-cleanup@windows-pc-cleanup-skill
+/plugin marketplace add ChiJiun/pc-cleanup-skill
+/plugin install pc-cleanup@pc-cleanup-skill
 ```
 
 **方法二：手動複製**
 
-把 `skills/windows-pc-cleanup` 整個資料夾複製到 `%USERPROFILE%\.claude\skills\`。
+把 `skills/pc-cleanup` 整個資料夾複製到 `%USERPROFILE%\.claude\skills\`。
+
+### 從 windows-pc-cleanup 升級
+
+這個專案原本叫 `windows-pc-cleanup-skill`，現在 plugin 和 skill 都改名為 `pc-cleanup`。裝過舊 plugin 的話，先移除舊 plugin 與舊 marketplace，再安裝新的。在終端機執行：
+
+```
+claude plugin uninstall windows-pc-cleanup@windows-pc-cleanup-skill
+claude plugin marketplace remove windows-pc-cleanup-skill
+claude plugin marketplace add ChiJiun/pc-cleanup-skill
+claude plugin install pc-cleanup@pc-cleanup-skill
+```
+
+- 第一個指令如果說 plugin 沒有安裝，直接執行第二個：移除舊 marketplace 時會一併移除從它安裝的 plugin。當初安裝在專案範圍的話，第一個指令要加 `--scope project`。
+- 完成後重新啟動 Claude Code，或在已經開著的工作階段執行 `/reload-plugins`。
+- 手動複製的話，刪除 `%USERPROFILE%\.claude\skills\windows-pc-cleanup`，改複製 `skills/pc-cleanup`。兩個資料夾都在時，兩個 skill 都會載入。
+- `%USERPROFILE%\PCCleanup` 裡的工作階段資料夾與紀錄會保留，仍可使用。桌面版不受影響：程式名稱、設定與 MCP server 名稱 `windows-pc-cleanup` 都沒有改，不用重新連結。
 
 ### 其他 AI agent（MCP／命令列）
 
@@ -53,19 +69,19 @@
 - 「整理我的下載資料夾」
 - 「檢查電腦健康，看工作管理員有沒有異常」
 
-也可以單獨執行腳本（都在 `skills/windows-pc-cleanup/scripts/`）：
+也可以單獨執行腳本（都在 `skills/pc-cleanup/scripts/windows/`）：
 
 ```powershell
-$S = powershell -ExecutionPolicy Bypass -File scripts\new-session.ps1 -Lang zh-TW
-powershell -ExecutionPolicy Bypass -File scripts\scan-cleanup-targets.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-large-items.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-system-items.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-installed-apps.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-app-data.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\scan-git-projects.ps1 -SessionDir $S   # 只看檔案系統，不執行 git
-powershell -ExecutionPolicy Bypass -File scripts\scan-dev-artifacts.ps1 -SessionDir $S  # 建置產物、AI 工具工作區、大型映像；不執行 git
-powershell -ExecutionPolicy Bypass -File scripts\health-check.ps1 -SessionDir $S
-powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
+$S = powershell -ExecutionPolicy Bypass -File scripts\windows\new-session.ps1 -Lang zh-TW
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-cleanup-targets.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-large-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-system-items.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-installed-apps.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-app-data.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-git-projects.ps1 -SessionDir $S   # 只看檔案系統，不執行 git
+powershell -ExecutionPolicy Bypass -File scripts\windows\scan-dev-artifacts.ps1 -SessionDir $S  # 建置產物、AI 工具工作區、大型映像；不執行 git
+powershell -ExecutionPolicy Bypass -File scripts\windows\health-check.ps1 -SessionDir $S
+powershell -ExecutionPolicy Bypass -File scripts\windows\build-report.ps1 -SessionDir $S
 ```
 
 會改動檔案的腳本（`clean-old-files.ps1`、`clear-folder.ps1`、`organize-apply.ps1`、`organize-undo.ps1`）**不加 `-Apply` 只會試跑**。沒有任何腳本會刪除整個 git 專案。
@@ -78,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-report.ps1 -SessionDir $S
   2. 工作階段 `baseline.json` 裡記錄的語言（由 `new-session.ps1 -Lang` 寫入）
   3. 系統介面語言（`zh*` 用 `zh-TW`，其他用 `en`）
 - 檔案整理規則有兩份：`assets/organize-rules.default.json`（中文資料夾名稱，例如「文件」「圖片」）和 `assets/organize-rules.en.json`（英文資料夾名稱，例如 Documents、Images）。沒有用 `-RulesFile` 指定時依語言自動選擇。
-- skill 本身以英文的 `SKILL.md` 為主，繁中對照版是 [SKILL.zh-TW.md](skills/windows-pc-cleanup/SKILL.zh-TW.md)；參考文件的繁中版在 [`references/zh-TW/`](skills/windows-pc-cleanup/references/zh-TW/)。
+- skill 本身以英文的 `SKILL.md` 為主，繁中對照版是 [SKILL.zh-TW.md](skills/pc-cleanup/SKILL.zh-TW.md)；參考文件的繁中版在 [`references/zh-TW/`](skills/pc-cleanup/references/zh-TW/)。
 
 ## 溯源與還原
 
@@ -109,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
 
 ## 參考
 
-設計時參考了 BleachBit、WinDirStat、FluentCleaner、sifty、kondo、npkill、幾個 macOS 清理 skill，以及 Playwright、JetBrains、Ollama 與 Microsoft 的官方清理說明，詳見 [prior-art.md](skills/windows-pc-cleanup/references/zh-TW/prior-art.md)。
+設計時參考了 BleachBit、WinDirStat、FluentCleaner、sifty、kondo、npkill、幾個 macOS 清理 skill，以及 Playwright、JetBrains、Ollama 與 Microsoft 的官方清理說明，詳見 [prior-art.md](skills/pc-cleanup/references/zh-TW/prior-art.md)。
 
 ## 授權
 

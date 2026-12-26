@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Windows PC Cleanup: scan, tiered cleanup, file organization and health check, with confirmation before every change"
 authors = ["ChiJiun"]
 license = "MIT"
-repository = "https://github.com/ChiJiun/windows-pc-cleanup-skill"
+repository = "https://github.com/ChiJiun/pc-cleanup-skill"
 edition = "2024"
 # 有兩個執行檔（桌面版 pc-cleanup 與主控台版 pc-cleanup-cli），cargo run／tauri dev 預設執行桌面版
 default-run = "pc-cleanup"

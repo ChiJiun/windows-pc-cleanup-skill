@@ -1,5 +1,5 @@
 {
-  "name": "windows-pc-cleanup",
+  "name": "pc-cleanup",
   "version": "0.2.0",
   "description": "Scan, tiered cleanup, file organization, and hardware/software health check for Windows. Confirms before every change and ends with a traceable HTML report. English and Traditional Chinese (Windows 電腦清理與健康檢查，中英雙語).",
   "author": {

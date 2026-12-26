@@ -11,7 +11,7 @@ from unittest import mock
 
 from helper import IS_LINUX, IS_MAC, Base
 
-from pcclib import docker, health, scan_dev, scan_memory, scan_startup, scan_system
+from pcclib import common, docker, health, scan_dev, scan_memory, scan_startup, scan_system
 from pcclib.ctx import Ctx
 from pcclib.fsutil import MountTable
 from pcclib.procs import Proc
@@ -86,6 +86,41 @@ class ReadOnly(Base):
         # 清理子命令不接受這種位置，所以掃描要標成 manual，不能說可以用 clear-folder
         self.assertEqual((t["pip"]["Action"], t["hf-hub"]["Action"]), ("manual", "manual"))
         self.assertIn("cache", t["hf-hub"]["ActionReason"])
+
+    def test_cache_setting_that_points_to_personal_files(self):
+        """PIP_CACHE_DIR、UV_CACHE_DIR 指到個人資料夾：不能標成 A，也不能叫人執行清除指令。"""
+        self.file("Documents/thesis.docx", 1 << 20)
+        with mock.patch.dict(os.environ, PIP_CACHE_DIR=self.path("Documents"), UV_CACHE_DIR=self.path("Downloads/uv"), YARN_CACHE_FOLDER=self.home):
+            self.file("Downloads/uv/x", 1 << 20)
+            self.cmd("scan-cleanup-targets")
+        t = {x["Id"]: x for x in self.load("cleanup-targets.json")["targets"]}
+        for i in ("pip", "uv", "yarn"):
+            self.assertEqual((t[i]["Risk"], t[i]["Action"], t[i]["ReclaimableBytes"]), ("B", "manual", 0), i)
+            self.assertIn("unusual setting", t[i]["Method"])
+            self.assertNotIn("purge", t[i]["Method"])
+
+    def test_cache_that_cannot_be_rebuilt_is_not_recommended(self):
+        self.file(".cache/rclone/vfs/r/a", 60 << 20)
+        self.cmd("scan-cleanup-targets")
+        r = next(x for x in self.load("cleanup-targets.json")["targets"] if x["Path"] == self.path(".cache/rclone"))
+        self.assertEqual(r["Action"], "manual")
+        self.assertIn("uploaded", r["Method"])
+        self.assertNotIn("clear-folder", r["Method"])
+
+    def test_trash_suggestions_match_the_guard(self):
+        """只有 trash 會接受的項目，Method 才叫使用者用 trash。"""
+        self.fill()
+        self.file("VMs/disk.iso", 5 << 20)
+        self.cmd("scan-dev-artifacts", "--min-image-mb", "1", "--min-item-mb", "1")
+        items = self.load("dev-artifacts.json")["items"]
+        said = {i["Path"] for i in items if "trash" in i["Method"] and "not handled" not in i["Method"]}
+        self.assertIn(self.path("code/app/node_modules"), said)
+        self.assertIn(self.path("Downloads/old.iso"), said)
+        self.assertNotIn(self.path("VMs/disk.iso"), said)
+        with mock.patch("pcclib.delete.list_procs", return_value=[]):
+            for i in items:
+                if i["Kind"] != "rust-target" and i["Kind"] != "claude-session":
+                    self.assertEqual(self.cmd("trash", "--allow-git-repos", "--path", i["Path"])[0], 0 if i["Path"] in said else 2, i["Path"])
 
     def test_scan_action_matches_cleaner(self):
         """掃描說可以用 clear-folder 的位置，clear-folder 試跑一定接受。"""
@@ -294,6 +329,25 @@ class Report(Base):
     def html(self) -> str:
         with open(os.path.join(self.session(), "report.html"), encoding="utf-8") as f:
             return f.read()
+
+    def test_huge_numbers(self):
+        """紀錄被改過、數字大到超出範圍時，報告仍然產生得出來。"""
+        s = self.session()
+        big = 10 ** 4000
+        self.cmd("log-action", "--category", "c", "--action", "a", "--bytes-freed", str(big))
+        for name, d in (("baseline", {"drives": [{"Drive": "/", "FreeBytes": big}]}), ("cleanup-targets", {"targets": [{"Name": "x", "Bytes": big}], "recycleBin": {"Count": big, "Bytes": big}}),
+                        ("memory", {"system": {"swapUsedBytes": big}, "apps": [{"PrivateBytes": big}]})):
+            common.save_json(s, name + ".json", d)
+        code, _, err = self.cmd("build-report")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Total freed", self.html())
+
+    def test_pending_is_listed_only_when_unresolved(self):
+        for result, target in (("pending", "/moved"), ("done", "/moved"), ("pending", "/lost")):
+            self.cmd("log-action", "--category", "c", "--action", "Move", "--target", target, "--command", "x", "--result", result)
+        self.cmd("build-report")
+        page = self.html()
+        self.assertEqual((page.count("/moved"), page.count("/lost")), (1, 1))
 
     def test_everything_is_escaped(self):
         self.file("code/lib/Cargo.toml", 10)

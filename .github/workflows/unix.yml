@@ -73,5 +73,11 @@ jobs:
           code=0; pcc clear-folder --session-dir "$s" --path "$HOME/Downloads" --apply || code=$?
           test "$code" = 2
           test -f "$HOME/Downloads/keep.txt"
+          mkdir -p "$HOME/Dropbox/work" "$HOME/.config/mozilla/firefox/ab.default"
+          echo keep > "$HOME/Dropbox/work/report.txt"
+          code=0; pcc trash --session-dir "$s" --path "$HOME/Dropbox/work/report.txt" --path "$HOME/.config/mozilla/firefox/ab.default" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/Dropbox/work/report.txt"
+          test -d "$HOME/.config/mozilla/firefox/ab.default"
           pcc build-report --session-dir "$s"
           cat "$s/actions.jsonl"

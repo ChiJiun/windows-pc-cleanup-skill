@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from .common import IS_MAC, env_path
+from .common import IS_MAC, env_path, norm
 from .ctx import Ctx
 from .i18n import msg
 
@@ -39,7 +39,7 @@ def go_env_file(ctx: Ctx) -> dict[str, str]:
                 for line in f.read(65536).split("\n"):
                     k, _, v = line.partition("=")
                     if k in ("GOCACHE", "GOMODCACHE", "GOPATH") and v.startswith("/"):
-                        res[k] = os.path.normpath(v)
+                        res[k] = norm(v)
         except OSError:
             pass
     return res
@@ -56,7 +56,7 @@ TOOL_QUERIES = {
 def query_tool(ctx: Ctx, tool: str) -> str | None:
     r = ctx.runner.run(TOOL_QUERIES[tool], timeout=20)
     line = r.out.strip().split("\n")[-1] if r.ok else ""
-    return os.path.normpath(line) if line.startswith("/") else None
+    return norm(line) if line.startswith("/") else None
 
 
 def dev_tool_entries(ctx: Ctx, queries: bool) -> list[Entry]:
@@ -163,7 +163,7 @@ def app_entries(ctx: Ctx) -> list[Entry]:
                   msg("在 Xcode 的 Window > Organizer 刪除不需要的封存；已上架版本的封存含 dSYM，刪掉就無法解析當機紀錄",
                       "delete unneeded archives in Xcode > Window > Organizer; archives of released versions hold the dSYMs needed to read crash logs"), action=MANUAL),
             Entry("xcode-devicesupport", "Xcode iOS DeviceSupport", os.path.join(dev, "Xcode/iOS DeviceSupport"), "B",
-                  msg("確認不再偵錯那些 iOS 版本後，個別資料夾可用 trash；接上裝置時會重新產生", "individual folders can go to the Trash once those iOS versions are no longer debugged; regenerated when a device is connected"), action=MANUAL),
+                  msg("確認不再偵錯那些 iOS 版本後，由使用者在 Finder 刪除個別資料夾；接上裝置時會重新產生", "once those iOS versions are no longer debugged, the user can delete individual folders in Finder; regenerated when a device is connected"), action=MANUAL),
             Entry("simulators", msg("iOS 模擬器裝置", "iOS simulator devices"), os.path.join(dev, "CoreSimulator/Devices"), "B",
                   msg("xcrun simctl delete unavailable（刪掉已無法使用的模擬器），或在 Xcode 的 Devices and Simulators 個別刪除；裡面有測試資料",
                       "xcrun simctl delete unavailable (removes simulators that can no longer run), or delete them one by one in Xcode; they hold test data"), action=MANUAL),

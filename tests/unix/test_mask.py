@@ -10,6 +10,7 @@ from helper import Base, mask
 GHP, GHO = "ghp_" + "a1B2" * 9, "gho_" + "c3D4" * 9
 PAT, SK, XOX = "github_pat_" + "a1B2_" * 8, "sk-" + "proj-Ab12" * 3, "xoxb-" + "1234-abcd-" * 3
 HF = "hf_" + "Ab1c" * 9
+JWT = "eyJ" + "hbGci" * 4 + ".eyJ" + "zdWIi" * 4 + "." + "s1G_-" * 6
 
 MASK = [
     ("tool --secret-key=xyz123secret", "xyz123secret"), ("git clone https://ghp_abc123tok@github.com/o/r.git", "ghp_abc123tok"), ("mysql -u root -p hunter2pw", "hunter2pw"),
@@ -31,7 +32,8 @@ MASK = [
     ("tool Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=n;SharedAccessKey=abcDEF123=", "abcDEF123="),
     ('azcopy copy "https://acc.blob.core.windows.net/c?sv=2022-11-02&sig=abcDEF123%3D&se=2026" x', "abcDEF123%3D"), ('curl -H "Cookie: session=abc123xyz; other=val456" https://x', "abc123xyz"),
     ('curl -H "Cookie: session=abc123xyz; other=val456" https://x', "val456"), ("curl -H Cookie:session=abc123xyz https://x", "abc123xyz"),
-    (f"tool {GHP} arg", GHP), (f"tool {GHO}", GHO), (f"git clone https://x/{PAT}", PAT), (f"tool --flag {SK}", SK), (f"slack {XOX}", XOX), (f"tool {HF}", HF),
+    (f"tool {GHP} arg", GHP), (f"tool {GHO}", GHO), (f"git clone https://x/{PAT}", PAT), (f"tool --flag {SK}", SK), (f"slack {XOX}", XOX), (f"tool {HF}", HF), (f"tool {JWT} x", JWT), (f"tool {JWT} x", JWT[-12:]), (f"tool --x={JWT}", JWT),
+    ("sshpass -p 123456 ssh h", "123456"), ("/usr/bin/sshpass -p 8080 ssh -p 22 h", "8080"), ("sshpass -p123456 ssh h", "123456"),
 ]
 KEEP = [
     "node --no-auth server.js", "llm --tokens 5", "llm --max-tokens=4096 --max_tokens 100", "git credential fill", "gh auth login", "docker run -p 8080:80 -p 8080 img", "node --disable-auth app.js --port 3000",
@@ -92,6 +94,17 @@ class MaskSecrets(Base):
         """macOS 的 ps 沒有參數邊界：密碼裡有空白時，要遮到下一個旗標。"""
         self.assertEqual(mask.protect_command("tool --password aa SECRETX bb --port 80"), "tool --password *** --port 80")
         self.assertNotIn("SECRETX", mask.protect_command("tool --token=aa SECRETX"))
+
+    def test_long_values_are_masked_before_truncation(self):
+        """值很長而且含空白：先截短的話找不到結尾，開頭會露出來。"""
+        for n in (900, 5000, 40000):
+            long = "SECRETX " + "ab cd " * (n // 6)
+            for argv in (["tool", "--password", long], ["tool", f"--password={long}"], ["sh", "-c", f"tool --password '{long}' --x"], ["tool", "--conn", f"Pwd={long};x"], ["mysql", "-p", long], ["curl", "-u", "bob:" + long]):
+                with self.subTest(argv[1], n=n):
+                    self.assertNotIn("SECRETX", mask.protect_command(argv))
+            for line in (f"tool --password {long}", f'tool --password "{long}', f"tool --password '{long}' --x", f'curl -u "bob:{long}'):
+                self.assertNotIn("SECRETX", mask.protect_command(line))
+            self.assertNotIn("SECRETX", mask.mask_secrets(f'tool --password "{long}'))
 
     def test_long_input_is_fast(self):
         t0 = time.monotonic()

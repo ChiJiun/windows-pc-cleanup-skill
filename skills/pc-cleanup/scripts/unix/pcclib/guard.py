@@ -1,11 +1,14 @@
-"""清理前的安全檢查：哪些位置不能清、為什麼。
+"""清理前的安全檢查：哪些位置能清、哪些不能、為什麼。
 
-流程（每次都做兩遍：試跑時一次、真的要刪之前再一次）：
-1. 只看字串：形式、系統資料夾、家目錄、個人資料夾、機密、設定與瀏覽器設定檔、工具自己管理的位置。
-2. 逐層解析實際位置（不碰網路磁碟），對實際位置和經由其他掛載點的別名再做一次同樣的字串檢查。
-3. 用裝置與 inode 編號比對受保護的資料夾，擋下大小寫、Unicode 組合方式、firmlink、bind mount 造成的別名。
-4. 檢查檔案系統、掛載點、擁有者、git 專案。
-5. 永久刪除（clear-folder、clean-old-files）另外要求它看起來真的是快取或暫存，否則拒絕。
+兩層都要通過，而且每次做兩遍（試跑時一次、真的要動之前再一次）：
+1. 白名單：只接受認得的位置。
+   - 永久刪除（clear-folder、clean-old-files）：已知的快取根目錄底下（KNOWN_CACHE 的說明在 Guard._known_cache）、系統暫存，
+     以及 __pycache__ 這類名稱本身就明確的產物。不會因為路徑裡剛好有 cache 這個字就接受。
+   - trash：上面這些、認得出的開發產物（artifacts.py），以及下載、桌面、文件、圖片、音樂、影片「裡面」的項目。
+2. 黑名單：就算落在白名單裡，系統、家目錄本身、同步資料夾、機密、瀏覽器設定檔、放了不可重建資料的快取等仍然拒絕。
+
+檢查的對象依序是：使用者給的字串、解析連結後的實際位置、經由其他掛載點的別名；環境變數（XDG_CONFIG_HOME 等）或連結把資料夾
+搬到別處時，換算回標準位置再查一次；最後用裝置與 inode 編號比對受保護的資料夾，擋下大小寫、Unicode、firmlink 造成的別名。
 
 比對名稱時一律不分大小寫與 Unicode 組合方式，在大小寫有別的 Linux 上會多擋一些，這是刻意的。
 """
@@ -17,9 +20,11 @@ import re
 import stat
 from dataclasses import dataclass, field
 
-from .common import PccError, home_dir, printable
+from .artifacts import match, rules
+from .common import IS_MAC, PccError, env_path, home_dir, norm, printable
 from .fsutil import MountTable, ResolveError, WalkStats, fold, resolve_local, walk
 from .i18n import msg
+from .runcmd import Runner
 
 CLEAR, OLD, TRASH = "clear", "old", "trash"
 
@@ -31,12 +36,22 @@ SYSTEM_TOP = {"usr", "etc", "bin", "sbin", "boot", "opt", "var", "sys", "proc", 
 # 只擋本身：底下是各使用者、各磁碟或暫存
 TOP_SELF_ONLY = {"home", "users", "mnt", "media", "volumes", "tmp"}
 
-PERSONAL = {"documents", "desktop", "downloads", "pictures", "movies", "music", "videos", "public", "templates", "dropbox", "onedrive",
-            "google drive", "googledrive", "my drive", "nextcloud", "owncloud", "box", "box sync", "sync", "pcloud drive", "pclouddrive", "mega",
-            "megasync", "proton drive", "icloud drive", "creative cloud files", "syncthing", "seafile",
-            "文件", "桌面", "下載", "圖片", "影片", "音樂", "公共", "範本", "模板", "视频", "图片", "音乐", "下载", "文档"}
-PERSONAL_PREFIX = ("dropbox", "onedrive", "google drive", "creative cloud")
+# 個人資料夾：本身不能動，裡面的東西不能永久刪除。trash 只處理 PERSONAL_ITEMS 這幾個「裡面」的項目
+PERSONAL_ITEMS = {"documents", "desktop", "downloads", "pictures", "movies", "music", "videos",
+                  "文件", "桌面", "下載", "圖片", "影片", "音樂", "视频", "图片", "音乐", "下载", "文档"}
+PERSONAL = PERSONAL_ITEMS | {"public", "templates", "公共", "範本", "模板"}
+_PERSONAL_XDG = ("DESKTOP", "DOWNLOAD", "DOCUMENTS", "MUSIC", "PICTURES", "VIDEOS")
+
+# 雲端同步資料夾：在這裡移走檔案，雲端與其他裝置上的也會一起消失，所以本身與底下對三種用途都拒絕
+_CLOUD = re.compile(r"(?:dropbox|one ?drive|google ?drive|my drive|nextcloud|owncloud|proton ?drive|icloud ?drive|pcloud ?drive|megasync|box sync|"
+                    r"creative cloud(?: files)?|synology ?drive|syncthing|seafile)(?:[ (\d].*)?$")
+# 家目錄或個人資料夾的第一層另外擋這些（名稱太普通，放在別的地方不一定是同步資料夾）與任何以同步服務開頭的名稱
+_CLOUD_TOP = {"box", "sync", "mega"}
+_CLOUD_PREFIX = ("dropbox", "onedrive", "google drive", "googledrive", "nextcloud", "owncloud", "creative cloud", "synologydrive")
 SYNCED = [("library", "mobile documents"), ("library", "cloudstorage")]
+# 同步程式在它的資料夾裡留下的檔案：使用者把同步資料夾改了名稱或放在「文件」裡時，靠這些認出來
+_SYNC_MARKS = {".stfolder", ".dropbox.cache", ".owncloudsync.log", ".nextcloudsync.log", ".tmp.drivedownload", ".tmp.driveupload", ".synologyworkingdirectory"}
+_SYNC_DB = re.compile(r"\._?sync_[0-9a-f]+\.db$")
 
 # 機密、身分與不能重建的程式資料：本身與底下都不能動
 SECRET = [(".ssh",), (".gnupg",), (".pki",), (".aws",), (".azure",), (".kube",), (".docker",), (".password-store",), (".netrc",), (".npmrc",),
@@ -50,18 +65,20 @@ SECRET = [(".ssh",), (".gnupg",), (".pki",), (".aws",), (".azure",), (".kube",),
 
 # 整層不能清、也不能丟垃圾桶；只能處理底下某個程式的資料夾
 WHOLE_ONLY = [(".config",), (".local",), (".local", "bin"), (".local", "share"), (".local", "state"), (".local", "lib"), (".cache",), (".cache", "google"), ("library", "caches", "google"), (".var",),
+              (".config", "mozilla"), (".config", "mozilla", "firefox"), (".local", "share", "mozilla"),
               (".var", "app"), ("snap",), (".mozilla",), (".mozilla", "firefox"), ("library",), ("library", "caches"),
               ("library", "application support"), ("library", "containers"), ("library", "group containers"), ("library", "developer"),
               ("library", "developer", "xcode"), ("library", "developer", "coresimulator"), ("library", "launchagents"), ("library", "fonts"),
               ("library", "services"), ("library", "logs")]
 
-# 瀏覽器的使用者資料根目錄：書籤、密碼、登入狀態都在裡面，只有下面 CACHE_NAMES 的快取資料夾可以清
+# 瀏覽器的使用者資料根目錄：書籤、密碼、登入狀態都在裡面，只有 _known_cache 認得的快取資料夾可以清
 BROWSER_ROOTS = [(".config", n) for n in ("google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "microsoft-edge",
                                           "microsoft-edge-beta", "microsoft-edge-dev", "vivaldi", "opera", "bravesoftware")]
 BROWSER_ROOTS += [("library", "application support", *n) for n in (
     ("google",), ("chromium",), ("microsoft edge",), ("bravesoftware",), ("vivaldi",), ("com.operasoftware.opera",), ("arc",), ("firefox",),
     ("librewolf",), ("orion",), ("zen",), ("thunderbird",))]
-BROWSER_ROOTS += [(".mozilla", "firefox"), (".librewolf",), (".thunderbird",), (".zen",), ("snap", "firefox"), ("snap", "chromium"), ("snap", "thunderbird")]
+# Firefox 147 起，新安裝的設定檔可能在 ~/.config/mozilla/firefox
+BROWSER_ROOTS += [(".config", "mozilla"), (".mozilla", "firefox"), (".librewolf",), (".thunderbird",), (".zen",), ("snap", "firefox"), ("snap", "chromium"), ("snap", "thunderbird")]
 
 # 由工具自己管理、直接刪檔會壞掉或官方要求用指令清的位置：不給 clear-folder／clean-old-files，改用官方指令
 TOOL_MANAGED = [
@@ -73,18 +90,48 @@ TOOL_MANAGED = [
     ((".local", "share", "flatpak"), "flatpak uninstall --unused"), ((".ollama",), "ollama rm <model>"), ((".conda",), "conda clean --all"),
     ((".cache", "pre-commit"), "pre-commit clean"), ((".cache", "bazel"), "bazel clean --expunge"), (("library", "caches", "bazel"), "bazel clean --expunge"),
     # JetBrains 與 Android Studio 的「快取」裡有本機歷程（Local History），刪了救不回來
+    ((".cache", "pypoetry"), "poetry cache clear --all <name>"), (("library", "caches", "pypoetry"), "poetry cache clear --all <name>"),  # 專案的 venv 也在裡面
     ((".cache", "jetbrains"), "IDE > File > Invalidate Caches"), (("library", "caches", "jetbrains"), "IDE > File > Invalidate Caches"),
 ]
 
-# ~/Library/Caches 裡由 macOS 自己管理、名稱不是 com.apple. 開頭的資料夾
-APPLE_CACHES = {"cloudkit", "familycircle", "familycircled", "geoservices", "passkit", "gamekit", "askpermissiond"}
+# 放在快取位置、但刪了救不回來的資料：三種用途都拒絕
+_UPLOADS = lambda: msg("裡面可能有還沒上傳的修改（rclone 的 VFS 快取等）", "it may hold changes that have not been uploaded yet (such as the rclone VFS cache)")  # noqa: E731
+_HISTORY = lambda: msg("常被設定成放歷史紀錄或未存檔的備份，刪了無法重建", "often configured to hold history or unsaved backups, which cannot be rebuilt")  # noqa: E731
+NOT_REBUILDABLE = [
+    ((".cache", "rclone"), _UPLOADS), (("library", "caches", "rclone"), _UPLOADS), ((".cache", "onedriver"), _UPLOADS),
+    ((".cache", "lm-studio"), lambda: msg("LM Studio 舊版把對話紀錄放在這裡", "older LM Studio versions keep conversations here")),
+    ((".cache", "zsh"), _HISTORY), ((".cache", "bash"), _HISTORY), ((".cache", "vim"), _HISTORY),
+]
 
-# 一看就知道是產生出來的快取：不論在哪裡，路徑中有這個名稱就算
-GENERATED_NAMES = {"code cache", "gpucache", "shadercache", "grshadercache", "graphitedawncache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
-                   "cacheddata", "cachedextensionvsixs", "startupcache", "_cacache", "deriveddata", "__pycache__", ".pytest_cache", ".mypy_cache",
-                   ".ruff_cache", ".parcel-cache", ".turbo"}
-# 一般的快取名稱：專案的原始碼裡也可能有叫 cache 的資料夾，所以只有在家目錄的程式資料區（. 開頭的資料夾、~/Library、~/snap）裡才算
-CACHE_NAMES = GENERATED_NAMES | {".cache", "cache", "caches", "cache2", "go-build"}
+# ~/Library/Caches 裡由 macOS 自己管理、名稱不是 com.apple. 開頭的資料夾
+APPLE_CACHES = {"cloudkit", "familycircle", "familycircled", "geoservices", "passkit", "gamekit", "askpermissiond", "metadata", "temporaryitems"}
+
+# 名稱本身就明確、一定可以重新產生：不論在哪裡、是不是在 git 專案裡都算
+ALWAYS_REBUILT = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".parcel-cache"}
+# Chromium／Electron 程式在設定資料夾裡的快取名稱。「Cache」太普通，只有認得的程式才算
+_CHROMIUM_CACHES = {"code cache", "gpucache", "shadercache", "grshadercache", "graphitedawncache", "dawncache", "dawngraphitecache", "dawnwebgpucache",
+                    "cacheddata", "cachedextensionvsixs"}
+_CHROMIUM_APPS = {"google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "microsoft-edge", "microsoft-edge-beta", "microsoft-edge-dev",
+                  "vivaldi", "opera", "bravesoftware", "google", "microsoft edge", "arc", "com.operasoftware.opera", "code", "code - insiders", "vscodium",
+                  "cursor", "windsurf", "slack", "discord", "claude"}
+# 程式資料夾與快取之間可以出現的層級：產品名稱與使用者設定檔
+_PROFILE = re.compile(r"(?:default|guest profile|system profile|profile \d+|partitions|chrome(?: beta| canary)?|brave-browser(?:-beta|-nightly)?|user data)$")
+
+# 環境變數把資料夾搬到別處時，對應的標準位置（黑名單照標準位置的規則查）
+ENV_ALIASES = [("XDG_CONFIG_HOME", (".config",)), ("XDG_DATA_HOME", (".local", "share")), ("XDG_STATE_HOME", (".local", "state")), ("XDG_CACHE_HOME", (".cache",)),
+               ("HF_HOME", (".cache", "huggingface")), ("RCLONE_CACHE_DIR", (".cache", "rclone")), ("GNUPGHOME", (".gnupg",)), ("PASSWORD_STORE_DIR", (".password-store",)),
+               ("DOCKER_CONFIG", (".docker",)), ("CLAUDE_CONFIG_DIR", (".claude",)), ("CODEX_HOME", (".codex",)), ("CARGO_HOME", (".cargo",)), ("RUSTUP_HOME", (".rustup",)),
+               ("GRADLE_USER_HOME", (".gradle",))]
+# 這些資料夾如果是連到別處的符號連結，實際位置照同樣的規則查
+LINKED = (".config", ".local", ".local/share", ".local/state", ".cache", ".var", ".mozilla", "snap", "Library", "Library/Caches", "Library/Application Support",
+          "Library/Developer", "Library/Developer/Xcode/DerivedData")
+
+# 任何地方出現都拒絕的名稱
+_SECRET_ANYWHERE = {".ssh", ".gnupg", ".password-store", "keychains", "keyrings"}
+# 看起來是一個檔案、其實是整個圖庫或專案的套件：不能從裡面拿走東西，整個移走也會影響同步
+_BUNDLES = (".photoslibrary", ".migratedphotolibrary", ".musiclibrary", ".tvlibrary", ".imovielibrary", ".fcpbundle", ".aplibrary", ".lrlibrary")
+# 家目錄第一層以 . 開頭、但放的是使用者專案環境的資料夾
+DOT_PROJECTS = {".virtualenvs", ".venvs", ".worktrees"}
 
 
 @dataclass
@@ -96,6 +143,7 @@ class Target:
     is_link: bool
     fs_dev: int
     git_repos: list = field(default_factory=list)
+    notes: list = field(default_factory=list)   # 不拒絕、但要告訴使用者的事
 
 
 def _parts(path: str) -> tuple[str, ...]:
@@ -108,23 +156,32 @@ def _parts(path: str) -> tuple[str, ...]:
     return p
 
 
-def is_personal(name: str) -> bool:
-    return name in PERSONAL or name.startswith(PERSONAL_PREFIX)
+def cloud_name(name: str, top: bool) -> bool:
+    return bool(_CLOUD.match(name)) or (top and (name in _CLOUD_TOP or name.startswith(_CLOUD_PREFIX)))
 
 
-def _user_dirs(home: str) -> list[tuple[str, ...]]:
-    """~/.config/user-dirs.dirs 裡的個人資料夾（名稱可能是「文件」「下載」等）。只取 XDG_*_DIR 的路徑。"""
+def is_sync_mark(name: str) -> bool:
+    f = fold(name)
+    return f in _SYNC_MARKS or bool(_SYNC_DB.match(f))
+
+
+def _under(p: tuple, base: tuple) -> bool:
+    return p[:len(base)] == base
+
+
+def _user_dirs(home: str) -> list[tuple[tuple[str, ...], bool]]:
+    """~/.config/user-dirs.dirs 裡的個人資料夾（名稱可能是「文件」「下載」等）：（路徑, trash 能不能處理裡面的項目）。"""
     res = []
     try:
         cfg = os.path.join(home, ".config", "user-dirs.dirs")
         with open(cfg, encoding="utf-8", errors="surrogateescape") as f:
             for line in f.read(65536).split("\n"):
-                m = re.match(r'^\s*XDG_[A-Z]+_DIR="(.*)"\s*$', line)
+                m = re.match(r'^\s*XDG_([A-Z]+)_DIR="(.*)"\s*$', line)
                 if m:
-                    p = m.group(1).replace("$HOME", home)
+                    p = m.group(2).replace("$HOME", home)
                     # 設定成家目錄本身表示「沒有這個資料夾」
-                    if p.startswith("/") and os.path.normpath(p) != home:
-                        res.append(_parts(os.path.normpath(p)))
+                    if p.startswith("/") and norm(p) != home:
+                        res.append((_parts(norm(p)), m.group(1) in _PERSONAL_XDG))
     except OSError:
         pass
     return res
@@ -138,7 +195,7 @@ class Guard:
         candidates = [home_dir()]
         try:
             # HOME 被改過時，帳號資料裡真正的家目錄一樣要保護
-            candidates.append(os.path.normpath(pwd.getpwuid(self.uid).pw_dir))
+            candidates.append(norm(pwd.getpwuid(self.uid).pw_dir))
         except KeyError:
             pass
         for h in candidates:
@@ -153,7 +210,40 @@ class Guard:
         self.home_parts = [_parts(h) for h in self.homes]
         self.extra_personal = [p for h in self.homes for p in _user_dirs(h)]
         self.sessions = [_parts(s) for s in ([session, os.path.realpath(session)] if session else [])]
-        self._idents: dict | None = None
+        self.aliases = self._find_aliases()
+        self._idents: tuple | None = None
+        self._icloud: bool | None = None
+
+    def _find_aliases(self) -> list[tuple[tuple, tuple, bool]]:
+        """（實際位置, 標準位置, 能不能當成白名單）。
+
+        搬到別處的快取資料夾，自己的名稱裡要有 cache 才當成白名單：XDG_CACHE_HOME 指到一般資料夾、~/.cache 連到整顆資料碟時，
+        裡面的東西不能都當成快取。黑名單不受這個限制。
+        """
+        found = [(env_path(k), canon) for k, canon in ENV_ALIASES]
+        for h in self.homes:
+            found += [(os.path.join(h, *rel.split("/")), tuple(fold(rel).split("/"))) for rel in LINKED]
+        res = []
+        for path, canon in found:
+            if not path:
+                continue
+            forms = [path]
+            try:
+                forms.append(resolve_local(path, self.mounts))
+            except (ResolveError, KeyError):
+                pass
+            for p in map(_parts, forms):
+                own = any(p == hp + canon for hp in self.home_parts)
+                if not p or own or any(hp[:len(p)] == p for hp in self.home_parts) or any(p == a[0] and canon == a[1] for a in res):
+                    continue
+                res.append((p, canon, "cache" in p[-1] or p[-1] == "deriveddata"))
+        return res
+
+    def _forms(self, p: tuple) -> list[tuple[tuple, bool]]:
+        """這個位置換算成家目錄底下的標準位置：（相對路徑, 能不能當成白名單）。不在家目錄、也不是搬走的資料夾時是空的。"""
+        homes = [hp for hp in self.home_parts if _under(p, hp)]
+        res = [(p[len(max(homes, key=len)):], True)] if homes else []
+        return res + [(canon + p[len(base):], trusted) for base, canon, trusted in self.aliases if _under(p, base)]
 
     # ---- 1. 字串規則 ----
 
@@ -182,14 +272,37 @@ class Guard:
         for sp in self.sessions:
             if p[:len(sp)] == sp or sp[:len(p)] == p:
                 return msg("這次清理的工作階段資料夾（紀錄在裡面）或它的上層", "this cleanup's session folder (it holds the logs) or one of its parents")
-        homes = [hp for hp in self.home_parts if p[:len(hp)] == hp]
-        for ep in self.extra_personal:
-            if p == ep or ep[:len(p)] == p or (purpose != TRASH and p[:len(ep)] == ep):
+        why = self._cloud_reason(p)
+        if why:
+            return why
+        for base, _canon, _t in self.aliases:
+            if len(p) < len(base) and _under(base, p):
+                return msg("程式資料資料夾的上層", "a parent of an app data folder")
+        for ep, _items in self.extra_personal:
+            if p == ep or _under(ep, p) or (purpose != TRASH and _under(p, ep)):
                 return self._personal(purpose)
-        if homes:
-            hp = max(homes, key=len)
-            return self._home_reason(p[len(hp):], purpose)
-        return self._system_reason(p, purpose)
+        if any(x in _SECRET_ANYWHERE for x in p):
+            return self._secret()
+        if any(x.endswith(_BUNDLES) for x in p):
+            return msg("照片、音樂或影片程式的資料庫", "a photo, music or video app's library")
+        forms = self._forms(p)
+        if not any(_under(p, hp) for hp in self.home_parts):
+            why = self._system_reason(p, purpose)
+        return why or next(filter(None, (self._home_reason(r, purpose) for r, _t in forms)), None)
+
+    def _cloud_reason(self, p: tuple) -> str | None:
+        """路徑中任何一層是同步資料夾就拒絕。"""
+        homes = [hp for hp in self.home_parts if _under(p, hp)]
+        r = p[len(max(homes, key=len)):] if homes else p
+        hit = any(_under(r, e) for e in SYNCED) if homes else False
+        if not hit and not (homes and (r[0].startswith(".") or r[0] in ("library", "snap"))):
+            hit = any(cloud_name(x, bool(homes) and (i == 0 or (i == 1 and r[0] in PERSONAL))) for i, x in enumerate(r))
+        return self._cloud() if hit else None
+
+    @staticmethod
+    def _cloud() -> str:
+        return msg("雲端同步資料夾，移走或刪除會同時影響雲端與其他裝置上的檔案；請使用者自己在同步程式或網頁上處理",
+                   "a cloud sync folder; moving or deleting items also removes them from the cloud and other devices. The user should do it in the sync app or on its website")
 
     @staticmethod
     def _personal(purpose: str) -> str:
@@ -216,9 +329,6 @@ class Guard:
             return self._temp_reason(p[1:], purpose)
         if p[0] in ("home", "users") and len(p) == 2:
             return msg("其他使用者的家目錄", "another user's home folder")
-        # 掛到其他地方的個人資料夾、機密（例如 /mnt/data/Documents、/home/別人/.ssh）
-        if any(x in (".ssh", ".gnupg", "keychains", "keyrings") for x in p):
-            return self._secret()
         return None
 
     @staticmethod
@@ -239,10 +349,8 @@ class Guard:
         def under(entry: tuple) -> bool:
             return r[:len(entry)] == entry
 
-        if is_personal(r[0]) and (purpose != TRASH or len(r) == 1):
+        if r[0] in PERSONAL and (purpose != TRASH or len(r) == 1):
             return self._personal(purpose)
-        if any(under(e) for e in SYNCED):
-            return msg("iCloud 或其他雲端硬碟的同步資料夾，移走會同步刪除雲端與其他裝置上的檔案", "an iCloud or other cloud sync folder; removing items also removes them from the cloud and other devices")
         if purpose == OLD and r == ("library", "logs"):
             return None  # 只刪舊的紀錄檔，資料夾本身與新檔案都會留著
         if r in WHOLE_ONLY:
@@ -257,19 +365,23 @@ class Guard:
         if under((".trash",)) or under((".local", "share", "trash")):
             return msg("垃圾桶；清空垃圾桶是永久刪除，請使用者自己在檔案管理員操作", "the Trash; emptying it is permanent and should be done by the user in the file manager")
         # HF_HOME 本身含登入用的 token
-        if r == (".cache", "huggingface") or (r[:2] == (".cache", "huggingface") and r[2] in ("token", "stored_tokens")):
-            return msg("裡面有 Hugging Face 的登入 token；只能處理底下的 hub、xet、assets", "it holds the Hugging Face login token; only hub, xet or assets inside it can be handled")
-        if r[0] == "library" and r[1:2] == ("caches",) and purpose != TRASH and (r[2].startswith("com.apple.") or r[2] in APPLE_CACHES):
+        if r == (".cache", "huggingface") or (r[:2] == (".cache", "huggingface") and r[2] not in ("hub", "xet", "assets")):
+            return msg("裡面有 Hugging Face 的登入 token 或自己錄製的資料集（lerobot）；只能處理底下的 hub、xet、assets",
+                       "it holds the Hugging Face login token or datasets recorded locally (lerobot); only hub, xet or assets inside it can be handled")
+        for e, why in NOT_REBUILDABLE:
+            if under(e) or e[:len(r)] == r:
+                return why()
+        if r[0] == "library" and r[1:2] == ("caches",) and (r[2].startswith("com.apple.") or r[2] in APPLE_CACHES):
             return msg("macOS 自己管理的快取", "a cache managed by macOS itself")
-        if (r[:2] == (".var", "app") or r[0] == "snap") and not any(x in CACHE_NAMES for x in r[2:]):
+        if (r[:2] == (".var", "app") or r[0] == "snap") and not self._known_cache(r):
             return msg("Flatpak 或 snap 程式的資料；請用 flatpak uninstall --delete-data 或 snap remove", "data of a Flatpak or snap app; use flatpak uninstall --delete-data or snap remove")
         if r[0] == "library" and len(r) == 2:
             return msg("系統管理的 ~/Library 資料夾", "a ~/Library folder managed by the system")
         if len(r) >= 3 and r[:2] in (("library", "containers"), ("library", "group containers"), ("library", "application support")) and "com.apple." in r[2] \
-                and not any(x in CACHE_NAMES for x in r[3:]):
+                and not self._known_cache(r):
             return msg("macOS 內建程式的資料", "data of a built-in macOS app")
         for b in BROWSER_ROOTS:
-            if under(b) and not any(x in CACHE_NAMES for x in r[len(b):]):
+            if under(b) and not self._known_cache(r):
                 return msg("瀏覽器或郵件程式的設定檔（書籤、密碼、登入狀態）；只能處理裡面的快取資料夾",
                            "a browser or mail profile (bookmarks, passwords, sign-ins); only cache folders inside it can be handled")
         if purpose != TRASH:
@@ -280,30 +392,111 @@ class Guard:
                     return msg(f"由工具自己管理，請用官方做法：{cmd}", f"managed by its own tool; use the official method: {cmd}")
         return None
 
-    def cache_reason(self, path: str, tag: bool = False) -> str | None:
-        """永久刪除的正向條件：必須在暫存位置，或名稱看起來是快取。"""
+    # ---- 2. 白名單 ----
+
+    @staticmethod
+    def _app_cache(r: tuple) -> bool:
+        """r：設定資料夾（~/.config、~/Library/Application Support）底下，從程式名稱開始的路徑。"""
+        for i, x in enumerate(r[1:], 1):
+            if x in _CHROMIUM_CACHES or (x == "cache" and r[0] in _CHROMIUM_APPS):
+                return all(_PROFILE.match(m) or (n and r[n] == "partitions") for n, m in enumerate(r[1:i]))
+        return False
+
+    @classmethod
+    def _known_cache(cls, r: tuple) -> bool:
+        """r（相對於家目錄）是不是在已知的快取根目錄底下。"""
+        if r[0] == ".cache":
+            return len(r) > 1
+        if r[:2] == ("library", "caches"):
+            return len(r) > 2
+        if r[:2] == ("library", "logs") or r[:4] == ("library", "developer", "xcode", "deriveddata") or r[:3] == (".yarn", "berry", "cache"):
+            return True
+        if r[:2] == (".var", "app"):
+            return r[3:4] == ("cache",) or (r[3:4] == ("config",) and cls._app_cache(r[4:]))
+        if r[0] == "snap":
+            return r[3:4] == (".cache",) or (r[3:4] == (".config",) and cls._app_cache(r[4:]))
+        if r[:2] == ("library", "group containers"):
+            return r[3:5] == ("library", "caches")
+        if r[:2] == ("library", "containers"):
+            return r[3:6] == ("data", "library", "caches") or (r[3:6] == ("data", "library", "application support") and cls._app_cache(r[6:]))
+        if r[0] == ".config":
+            return cls._app_cache(r[1:])
+        return r[:2] == ("library", "application support") and cls._app_cache(r[2:])
+
+    def is_cache(self, path: str) -> bool:
         p = _parts(path)
-        homes = [hp for hp in self.home_parts if p[:len(hp)] == hp]
-        r = p[len(max(homes, key=len)):] if homes else p
-        if not homes and (p[0] == "tmp" or p[:2] in (("var", "tmp"), ("var", "folders"))):
+        if any(x in ALWAYS_REBUILT for x in p):
+            return True
+        if not any(_under(p, hp) for hp in self.home_parts) and (p[0] == "tmp" or p[:2] in (("var", "tmp"), ("var", "folders"))):
+            return True
+        return any(trusted and self._known_cache(r) for r, trusted in self._forms(p))
+
+    def clear_reason(self, path: str) -> str | None:
+        """永久刪除的條件：在已知的快取或暫存位置，而且上層不是 git 專案。"""
+        if not self.is_cache(path):
+            return msg("不在已知的快取或暫存位置，不能永久刪除；專案的產物或個人檔案改用 trash，其他請使用者自己處理",
+                       "not in a known cache or temp location, so it cannot be deleted permanently; use trash for project artifacts or personal files, and let the user handle anything else")
+        if not any(x in ALWAYS_REBUILT for x in _parts(path)):
+            q = os.path.dirname(path)
+            while True:
+                if is_git_repo(q):
+                    return msg(f"在 git 專案裡（{q}），可能是有版本管理的檔案", f"inside a git repository ({q}); it may be a tracked file")
+                if q == "/":
+                    break
+                q = os.path.dirname(q)
+        return None
+
+    def trash_reason(self, path: str, is_dir: bool) -> str | None:
+        """trash 的條件：快取與暫存、認得出的開發產物，或個人資料夾裡面的項目。"""
+        if self.is_cache(path):
             return None
-        if any(x in GENERATED_NAMES for x in r):
+        tops = [r[0] for r, _t in self._forms(_parts(path))]
+        if any(t in ("library", "snap") or (t.startswith(".") and t not in DOT_PROJECTS) for t in tops):
+            return msg("程式的設定或資料，移走可能讓程式壞掉或遺失資料。trash 在這裡只處理已知的快取；請使用者從那個程式裡清除、解除安裝它，或自己在檔案管理員處理",
+                       "app settings or data; moving it may break the app or lose data. Here trash only handles known caches. The user should clear it in that app, uninstall the app, or use the file manager")
+        if self._in_personal(path) or (is_dir and _is_artifact(path)):
             return None
-        app_area = homes and (r[0].startswith(".") or r[0] in ("library", "snap"))
-        if app_area and (any(x in CACHE_NAMES for x in r) or r[:2] == ("library", "logs")):
-            return None
-        # CACHEDIR.TAG：工具自己標記「這個資料夾可以重新產生」（https://bford.info/cachedir/）
-        if tag and os.path.lexists(os.path.join(path, "CACHEDIR.TAG")):
-            return None
-        return msg("看起來不是快取或暫存（路徑中沒有快取資料夾的名稱）；要移除時改用 trash 丟垃圾桶",
-                   "it does not look like a cache or temp folder (no cache folder name in the path); use trash to remove it")
+        return msg("trash 只處理三種項目：已知的快取與暫存、認得出的開發產物（node_modules、target、venv 等），以及下載、桌面、文件、圖片、音樂、影片資料夾裡面的項目。"
+                   "這個位置不屬於這三種；確定不需要時，請使用者自己在檔案管理員刪除",
+                   "trash handles only known caches and temp files, recognized dev artifacts (node_modules, target, venv...), and items inside the Downloads, Desktop, Documents, "
+                   "Pictures, Music and Movies/Videos folders. This is none of those; if it is not needed, the user should delete it in the file manager")
+
+    def _in_personal(self, path: str) -> bool:
+        p = _parts(path)
+        for r, _t in self._forms(p):
+            if r[0] in PERSONAL_ITEMS and len(r) > 1:
+                return True
+        if any(items and len(p) > len(ep) and _under(p, ep) for ep, items in self.extra_personal):
+            return True
+        # ~/Downloads 是連到別處的連結時，實際位置要用編號比對
+        personal = self._protected_idents()[1]
+        q = os.path.dirname(path)
+        while q != "/":
+            try:
+                st = os.lstat(q)
+            except OSError:
+                return False
+            hit = personal.get((st.st_dev, st.st_ino))
+            if hit:
+                return fold(os.path.basename(hit)) in PERSONAL_ITEMS
+            q = os.path.dirname(q)
+        return False
+
+    def misplaced(self, path: str) -> str | None:
+        """工具的快取設定成家目錄、個人資料夾或同步資料夾時，說明原因；一般位置回傳 None。"""
+        p = _parts(path)
+        if not p or any(_under(hp, p) for hp in self.home_parts):
+            return msg("家目錄本身或它的上層", "the home folder itself or one of its parents")
+        if any(r[0] in PERSONAL for r, _t in self._forms(p)) or any(_under(p, ep) or _under(ep, p) for ep, _i in self.extra_personal):
+            return msg("個人資料夾", "a personal folder")
+        return self._cloud_reason(p)
 
     # ---- 3. inode 比對 ----
 
-    def _protected_idents(self) -> tuple[dict, dict]:
-        """受保護資料夾的（裝置, inode）。self_only：只擋本身；deep：本身與底下都擋（不含家目錄這類「底下可以」的）。"""
+    def _protected_idents(self) -> tuple[dict, dict, dict]:
+        """受保護資料夾的（裝置, inode）-> 路徑。self_only：只擋本身；personal：另外擋裡面的永久刪除；deep：本身與底下都擋。"""
         if self._idents is None:
-            self_only, personal = {}, {}
+            self_only, personal, deep = {}, {}, {}
 
             def add(d: dict, path: str) -> None:
                 try:
@@ -325,45 +518,73 @@ class Guard:
                     names = []
                 for n in names:
                     f = fold(n)
-                    if is_personal(f):
-                        add(personal, os.path.join(h, n))
-                    if any(e[0] == f for e in SECRET if len(e) == 1):
+                    if cloud_name(f, True) or (f,) in SECRET:
+                        add(deep, os.path.join(h, n))
+                    elif f in PERSONAL:
                         add(personal, os.path.join(h, n))
                 for n in ("Library/Mobile Documents", "Library/CloudStorage", "Library/Keychains", ".local/share/keyrings"):
-                    add(personal, os.path.join(h, n))
-                for n in (".config", ".local", ".local/share", ".cache", "Library", "Library/Caches", "Library/Application Support"):
-                    add(self_only, os.path.join(h, n))
+                    add(deep, os.path.join(h, n))
+                for n in LINKED:
+                    if n != "Library/Developer/Xcode/DerivedData":
+                        add(self_only, os.path.join(h, n))
             for n in ("/", "/usr", "/etc", "/bin", "/sbin", "/lib", "/boot", "/opt", "/var", "/System", "/Library", "/Applications", "/tmp", "/root"):
                 add(self_only, n)
-            self._idents = (self_only, personal)
+            self._idents = (self_only, personal, deep)
         return self._idents
 
     def _ident_reason(self, path: str, st: os.stat_result, purpose: str) -> str | None:
-        self_only, personal = self._protected_idents()
         me = (st.st_dev, st.st_ino)
-        if me in self_only or me in personal:
-            return msg(f"和受保護的資料夾是同一個位置：{(self_only.get(me) or personal.get(me))}",
-                       f"it is the same location as a protected folder: {(self_only.get(me) or personal.get(me))}")
+        _self_only, personal, deep = self._protected_idents()
+        for d in self._idents:
+            if me in d:
+                return msg(f"和受保護的資料夾是同一個位置：{d[me]}", f"it is the same location as a protected folder: {d[me]}")
         q = os.path.dirname(path)
         while True:
             try:
                 qs = os.lstat(q)
             except OSError:
                 return msg("上層資料夾無法檢查", "a parent folder could not be checked")
-            hit = personal.get((qs.st_dev, qs.st_ino))
-            if hit and (purpose != TRASH or not is_personal(fold(os.path.basename(hit)))):
+            key = (qs.st_dev, qs.st_ino)
+            hit = deep.get(key) or (personal.get(key) if purpose != TRASH else None)
+            if hit:
                 return msg(f"在受保護的資料夾裡：{hit}", f"it is inside a protected folder: {hit}")
             if q == "/":
                 return None
             q = os.path.dirname(q)
 
+    def _sync_reason(self, path: str, is_dir: bool) -> str | None:
+        """本身或任何一層上層有同步程式留下的檔案：使用者自己取名的同步資料夾。"""
+        q = path if is_dir else os.path.dirname(path)
+        while True:
+            try:
+                if any(is_sync_mark(n) for n in os.listdir(q)):
+                    return self._cloud()
+            except OSError:
+                pass  # 只能通過、不能列舉的上層（別人的資料夾）
+            if q == "/":
+                return None
+            q = os.path.dirname(q)
+
+    def _icloud_desktop(self) -> bool:
+        """macOS 的「桌面與文件」iCloud 同步是否看得出已開啟。
+
+        Apple 沒有提供查詢的方法：這裡看 iCloud 雲碟裡有沒有對應的項目，以及 Finder 的設定值。兩個都沒有時不代表沒開，呼叫端要提醒使用者確認。
+        """
+        if self._icloud is None:
+            cloud = [os.path.join(h, "Library/Mobile Documents/com~apple~CloudDocs", n) for h in self.homes for n in ("Desktop", "Documents")]
+            self._icloud = any(os.path.lexists(p) for p in cloud) or \
+                Runner(self.mounts).run(["/usr/bin/defaults", "read", "com.apple.finder", "FXICloudDriveDesktop"], timeout=10).out.strip() == "1"
+        return self._icloud
+
     # ---- 全部檢查 ----
 
     def refuse(self, path: str, why: str) -> PccError:
-        return PccError(msg(f"拒絕處理這個位置：{printable(path)}（{why}）。", f"Refusing to handle this location: {printable(path)} ({why})."))
+        e = PccError(msg(f"拒絕處理這個位置：{printable(path)}（{why}）。", f"Refusing to handle this location: {printable(path)} ({why})."))
+        e.why = why
+        return e
 
-    def check(self, raw: str, purpose: str, allow_git: bool = False) -> Target:
-        """全部通過才回傳 Target；任何一項不符或無法確認就丟出 PccError。"""
+    def check(self, raw: str, purpose: str, allow_git: bool = False, nested: bool = True) -> Target:
+        """全部通過才回傳 Target；任何一項不符或無法確認就丟出 PccError。nested=False：不往裡面找 git 專案與同步資料夾（掃描用，較快）。"""
         path = self.lexical(raw)
         why = self.rule_reason(path, purpose)
         if why:
@@ -407,15 +628,25 @@ class Guard:
         if st.st_uid != self.uid:
             raise self.refuse(real, msg("擁有者不是目前的使用者", "it is not owned by the current user"))
         why = self._ident_reason(real, st, purpose)
-        if not why and purpose != TRASH:
-            why = self.cache_reason(real, tag=True)
+        if not why:
+            why = self._sync_reason(real, is_dir)
         if not why:
             why = self._git_reason(real, is_dir)
+        if not why:
+            why = self.trash_reason(real, is_dir) if purpose == TRASH else self.clear_reason(real)
         if why:
             raise self.refuse(real, why)
         target = Target(raw=raw, path=real, ident=(st.st_dev, st.st_ino), is_dir=is_dir, is_link=is_link, fs_dev=st.st_dev)
-        if is_dir:
-            target.git_repos = find_git(real, self.mounts)
+        if IS_MAC and purpose == TRASH and any(r[0] in ("desktop", "documents") for r, _t in self._forms(_parts(real))):
+            if self._icloud_desktop():
+                raise self.refuse(real, msg("「桌面」與「文件」看起來有開啟 iCloud 同步，", "Desktop and Documents appear to be synced with iCloud: ") + self._cloud())
+            target.notes.append(msg("無法確定「桌面」與「文件」有沒有開啟 iCloud 同步。有開啟時，移到垃圾桶也會從 iCloud 與其他裝置移除；請使用者先到「系統設定 > Apple 帳號 > iCloud > iCloud 雲碟」確認",
+                                    "Cannot tell for sure whether Desktop and Documents are synced with iCloud. If they are, moving an item to the Trash also removes it from iCloud and other devices; "
+                                    "the user should check System Settings > Apple Account > iCloud > iCloud Drive first"))
+        if is_dir and nested:
+            target.git_repos, synced = find_nested(real, self.mounts)
+            if synced:
+                raise self.refuse(real, msg(f"裡面有雲端同步資料夾：{synced[0]}；", f"it contains a cloud sync folder: {synced[0]}; ") + self._cloud())
             if target.git_repos and not allow_git:
                 n = len(target.git_repos)
                 raise self.refuse(real, msg(
@@ -443,22 +674,27 @@ def is_git_repo(path: str) -> bool:
     return all(os.path.lexists(os.path.join(path, n)) for n in ("HEAD", "objects", "refs")) and os.path.isdir(os.path.join(path, "objects"))
 
 
-def find_git(path: str, mounts: MountTable, limit: int = 20) -> list[str]:
-    """資料夾裡（不含本身）的 git 專案，只看名稱。"""
-    res = []
-    for p, depth, dirs, _files in walk(path, mounts, WalkStats()):
-        if depth and is_git_repo(p):
-            res.append(p)
-            if len(res) >= limit:
-                break
-            dirs.clear()
-    return res
-
-
-def precheck(guard: Guard, path: str, purpose: str = CLEAR) -> bool:
-    """掃描時判斷「之後能不能用 clear-folder」，只看字串規則，不丟例外。"""
+def _is_artifact(path: str) -> bool:
     try:
-        p = guard.lexical(path)
-    except PccError:
+        name = os.path.basename(path)
+        return match(name, set(os.listdir(os.path.dirname(path))) - {name}, set(os.listdir(path)), rules()) is not None
+    except OSError:
         return False
-    return guard.rule_reason(p, purpose) is None and guard.cache_reason(p) is None
+
+
+def find_nested(path: str, mounts: MountTable, limit: int = 20) -> tuple[list[str], list[str]]:
+    """資料夾裡（不含本身）的 git 專案與同步資料夾，只看名稱。"""
+    repos, synced = [], []
+    for p, depth, dirs, files in walk(path, mounts, WalkStats()):
+        if any(is_sync_mark(n) for n, _ in dirs) or any(is_sync_mark(n) for n, _ in files):
+            synced.append(p)
+            break
+        if depth and is_git_repo(p):
+            if len(repos) < limit:
+                repos.append(p)
+            dirs.clear()
+    return repos, synced
+
+
+def find_git(path: str, mounts: MountTable) -> list[str]:
+    return find_nested(path, mounts)[0]

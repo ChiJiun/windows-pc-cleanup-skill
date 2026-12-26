@@ -9,9 +9,10 @@ from bisect import bisect_right
 
 from .common import home_dir, host_name, user_name
 
-MAX_LEN = 1000
+MAX_RAW = 16384   # 一個程序最多處理這麼多字：遮蔽在最壞的情況是平方時間
 _I = re.IGNORECASE
-_VAL = r'''"[^"]*"|'[^']*'|[^\s"']+'''
+# 引號沒有收尾（原本就不完整，或被截斷）時一路算到結尾
+_VAL = r'''"[^"]*(?:"|\Z)|'[^']*(?:'|\Z)|[^\s"']+'''
 _NOT_PASS = "".join(f"(?<!{w})" for w in ("by", "com", "sur", "tres", "band", "low", "high", "all"))
 _KW1 = rf"passphrase|password|passwd|{_NOT_PASS}pass|pwd|token|secret|api[-_]?key|access[-_]?key|private[-_]?key|account[-_]?key"
 _KW2 = r"auth|credential|bearer|cookie|pw|pat"
@@ -26,16 +27,17 @@ _PARAM = re.compile(
 _AUTH_HEADER = re.compile(r"""(\bauthorization["']?\s*[:=]\s*)(?:[a-z]+\s+)?[^\s"']+""", _I)
 _BARE_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
-    r"|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{20,}|AKIA[A-Z0-9]{16}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,})")
+    r"|glpat-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{20,}|AKIA[A-Z0-9]{16}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}"
+    r"|eyJ[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]*){2,4})")  # 最後一個是 JWT：{" 開頭的 JSON 用 base64url 編碼後是 eyJ
 _COUNT_NAME = re.compile(r"(^|[-_])(max|min|num|n|limit|count|budget|size|length|len|window)([-_]|$)", _I)
 _TAIL_FLAG = re.compile(r"(?<![\w-])(?:-[pau]|--(?:proxy-)?user)$", _I)
 _SIG = re.compile(r"(?<![A-Za-z0-9_])(sig=)[^&\s\"';]+", _I)
 _URL_CRED = re.compile(r"([a-z0-9+.-]://)[^/\s@]+@", _I)
-_USER_PASS = (r'''(?:"(?P<u1>[^":\s]{2,}):(?!//)(?P<p1>[^"]*)"|'(?P<u2>[^':\s]{2,}):(?!//)(?P<p2>[^']*)\''''
+_USER_PASS = (r'''(?:"(?P<u1>[^":\s]{2,}):(?!//)(?P<p1>[^"]*)(?:"|\Z)|'(?P<u2>[^':\s]{2,}):(?!//)(?P<p2>[^']*)(?:\'|\Z)'''
               r'''|(?P<u3>[^\s:"']{2,}):(?!//)(?P<p3>[^\s"']+))''')
 _U_FLAG = re.compile(r"(?<![\w-])(?P<pre>(?:(?-i:-u)|--user|--proxy-user)(?:\s+|=))" + _USER_PASS, _I)
 _CURL_U = re.compile(r"(?<![\w-])(?P<pre>-[0-46aBfgGiIjJklLnNOpqRsSvVZ#]{0,12}u\s*)" + _USER_PASS)
-_P_FLAG = re.compile(r'''(?<![\w-])(-p\s+)("[^"]*"|'[^']*'|[^\s"']+)''')
+_P_FLAG = re.compile(r"(?<![\w-])(-p\s+)(" + _VAL + ")")
 _PORTISH = re.compile(r'''^["']?[\d.:]{1,21}["']?$''')
 _P_JOINED = re.compile(r"(?<![\w-])(-(?:hp|p))(?:" + _VAL + ")")
 _CAP_P = re.compile(r"(?<![\w-])(-P\s*)(?:" + _VAL + ")")
@@ -47,6 +49,7 @@ def _prog(names: str) -> re.Pattern:
 
 
 _PROG_P = _prog(r"mysql\w*|mariadb[\w-]*|7z[a-z]{0,2}|rar|unrar|winrar")
+_PROG_SSHPASS = _prog("sshpass")
 _PROG_SQLCMD = _prog("sqlcmd|osql|bcp")
 _PROG_REDIS = _prog("redis-cli")
 _PROG_CURL = _prog("curl")
@@ -88,7 +91,7 @@ def mask_secrets(s: str, loose: bool = False) -> str:
             stop = re.compile("[\"'\r\n]").search(s, start)
             end = stop.start() if stop else len(s)
         else:
-            tail = _TAIL_FLAG.search(val)  # 值的結尾是 -p、-u 這類旗標時留著，後面的值由各自的規則處理
+            tail = _TAIL_FLAG.search(val, max(0, len(val) - 16))  # 值的結尾是 -p、-u 這類旗標時留著，後面的值由各自的規則處理
             if tail:
                 end -= len(tail.group(0))
                 if end == start:
@@ -106,6 +109,8 @@ def mask_secrets(s: str, loose: bool = False) -> str:
     s = _URL_CRED.sub(r"\1***@", s)
     s = _U_FLAG.sub(_user_pass, s)
     s = _P_FLAG.sub(lambda m: m.group(0) if m.group(2) == "***" or _PORTISH.match(m.group(2)) else m.group(1) + "***", s)
+    if _PROG_SSHPASS.search(full):  # 純數字的密碼看起來像連接埠；這裡寧可連 ssh -p 的連接埠一起遮
+        s = _P_FLAG.sub(r"\1***", s)
     if _PROG_P.search(full):
         s = _P_JOINED.sub(r"\1***", s)
     if _PROG_SQLCMD.search(full):
@@ -158,27 +163,36 @@ def squeeze(s: str, limit: int) -> str:
     return s if len(s) <= limit else s[:limit] + "…"
 
 
-_KV = re.compile(r"^(-{0,2}_{0,2}[A-Za-z0-9_-]*(?:" + _KW1 + "|" + _KW2 + r")[A-Za-z0-9_-]*=)(.+)$", _I | re.S)
+_KV_NAME = re.compile(r"^-{0,2}_{0,2}[A-Za-z0-9_-]*$")
+_KV_WORD = re.compile(_KW1 + "|" + _KW2, _I)
+_KV_COUNT = re.compile(r"^-*[\w-]*(?:tokens|max|limit|count)", _I)
 
 
 def join_argv(argv: list[str]) -> str:
     """把參數陣列接成一行供遮蔽。含空白的參數加引號（去掉裡面原有的引號），讓「名稱 值」的值整段都被遮掉。"""
-    res = []
+    res, total = [], 0
     for a in argv:
-        a = a[:MAX_LEN]  # 後面反正會截掉；先截短才不會在超長的參數上花太久
-        m = _KV.match(a)
-        if m and not re.match(r"^-*[\w-]*(?:tokens|max|limit|count)", m.group(1), _I) and re.search(r"[\s\"']", m.group(2)):
-            a = m.group(1) + "***"
-        if re.search(r"[\s\"']", a):
-            a = '"' + re.sub(r"[\"']", "", a) + '"'
-        res.append(a)
+        name, eq, val = a.partition("=")
+        # 名稱太長的不是一般的參數名稱；不設限會在沒有意義的長字串上花很多時間
+        if eq and len(name) <= 200 and _KV_NAME.match(name) and _KV_WORD.search(name) and not _KV_COUNT.match(name) and re.search(r"[\s\"']", val):
+            a = name + "=***"
+        elif re.search(r"[\s\"']", a):
+            # 整段指令（sh -c '...'）裡的引號等一下會拿掉，要先用原本的引號判斷值的範圍
+            a = '"' + re.sub(r"[\"']", "", mask_secrets(a[:MAX_RAW])) + '"'
+        res.append(a[:MAX_RAW])
+        total += len(res[-1])
+        if total > MAX_RAW:  # 報告只顯示前 200 字
+            break
     return " ".join(res)
 
 
 def protect_command(cmd: list[str] | str, limit: int = 200) -> str:
-    """命令列轉成可以寫進報告的文字：先截短，再遮機密與使用者名稱、電腦名稱。"""
+    """命令列轉成可以寫進報告的文字：先遮機密與使用者名稱、電腦名稱，最後才截短。
+
+    先截短的話，值的結尾（引號、下一個旗標）會被截掉，機密的開頭就認不出來。超過 MAX_RAW 的部分不處理也不顯示。
+    """
     if not cmd:
         return ""
     if isinstance(cmd, str):
-        return squeeze(hide_user(mask_secrets(squeeze(cmd, MAX_LEN), loose=True)), limit)
-    return squeeze(hide_user(mask_secrets(squeeze(join_argv(cmd), MAX_LEN))), limit)
+        return squeeze(hide_user(mask_secrets(squeeze(cmd, MAX_RAW), loose=True)), limit)
+    return squeeze(hide_user(mask_secrets(join_argv(cmd))), limit)

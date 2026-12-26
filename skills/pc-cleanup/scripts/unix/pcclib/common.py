@@ -68,7 +68,10 @@ def setup_stdio() -> None:
 
 
 def fmt_size(n: float) -> str:
-    n = float(n or 0)
+    try:
+        n = float(n or 0)
+    except OverflowError:  # 被改過的紀錄裡可能有大到不合理的整數
+        return "—"
     if n >= 1 << 30:
         return f"{n / (1 << 30):,.2f} GB"
     if n >= 1 << 20:
@@ -116,13 +119,18 @@ def host_name() -> str:
     return socket.gethostname()
 
 
+def norm(path: str) -> str:
+    """整理絕對路徑。os.path.normpath 會保留開頭的兩個斜線（//home/x），比對與往上找時會出錯，這裡一律收成一個。"""
+    return "/" + os.path.normpath(path).lstrip("/")
+
+
 def home_dir() -> str:
     """目前使用者的家目錄：優先用 HOME（必須是絕對路徑），沒有時查帳號資料。"""
     h = os.environ.get("HOME", "")
     if h.startswith("/") and h.strip("/"):
-        return os.path.normpath(h)
+        return norm(h)
     try:
-        return os.path.normpath(pwd.getpwuid(os.getuid()).pw_dir)
+        return norm(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError:
         raise PccError(msg("找不到家目錄（沒有 HOME，也查不到帳號資料）", "Home directory not found (no HOME and no account entry)"))
 
@@ -130,7 +138,7 @@ def home_dir() -> str:
 def env_path(name: str) -> str | None:
     """環境變數裡的絕對路徑；沒有設定或不是絕對路徑時回傳 None（XDG 規格也要求忽略相對路徑）。"""
     v = os.environ.get(name, "")
-    return os.path.normpath(v) if v.startswith("/") and "\0" not in v else None
+    return norm(v) if v.startswith("/") and "\0" not in v else None
 
 
 # ---- JSON 與檔案寫入 ----
@@ -188,7 +196,7 @@ def open_session(path: str | None) -> str:
     if not path:
         raise PccError(msg("需要 --session-dir。請先執行 new-session 取得工作階段資料夾。",
                            "--session-dir is required. Run new-session first to create a session folder."))
-    path = os.path.abspath(path)
+    path = norm(os.path.abspath(path))
     try:
         st = os.lstat(path)
     except OSError as e:
@@ -203,7 +211,7 @@ def open_session(path: str | None) -> str:
 
 
 def create_session(root: str | None = None) -> str:
-    root = os.path.abspath(root) if root else os.path.join(home_dir(), "PCCleanup")
+    root = norm(os.path.abspath(root)) if root else os.path.join(home_dir(), "PCCleanup")
     try:
         os.mkdir(root, 0o700)
     except FileExistsError:

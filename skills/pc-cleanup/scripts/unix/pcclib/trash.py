@@ -14,6 +14,7 @@ import secrets
 import shlex
 from urllib.parse import quote_from_bytes
 
+from . import interrupt
 from .common import IS_MAC, PccError, env_path, fmt_size, home_dir, log_action, out, text_safe
 from .delete import EXIT_OK, EXIT_PARTIAL, EXIT_RUNNING, busy, require_not_root, split_names
 from .fsutil import DIR_FLAGS, MountTable, ResolveError, measure, resolve_local
@@ -24,6 +25,10 @@ from .runcmd import Runner
 
 class TrashError(Exception):
     """這個項目不能移到垃圾桶；原檔保留。"""
+
+
+class Stranded(TrashError):
+    """項目已經離開原位，而且沒有放回去。"""
 
 
 def trash_dir() -> str:
@@ -62,14 +67,6 @@ def _absent(name: str, fd: int) -> bool:
         return True
 
 
-def _is_item(name: str, fd: int, target: Target) -> bool:
-    try:
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except OSError:
-        return False
-    return (st.st_dev, st.st_ino) == target.ident
-
-
 def _candidates(name: str):
     """垃圾桶裡的檔名：先用原名，重複時加上亂數。檔名連同 .trashinfo 不能超過 255 個位元組。"""
     raw = os.fsencode(name)
@@ -91,9 +88,11 @@ def _move(target: Target, dst_fd: int, dst_name: str) -> None:
         os.rename(name, dst_name, src_dir_fd=src, dst_dir_fd=dst_fd)
         now = os.stat(dst_name, dir_fd=dst_fd, follow_symlinks=False)
         if (now.st_dev, now.st_ino) != target.ident:
-            if _absent(name, src):
-                os.rename(dst_name, name, src_dir_fd=dst_fd, dst_dir_fd=src)
-            raise TrashError(msg("移動途中項目被換掉了，已放回原位", "The item was replaced while being moved; it was put back"))
+            if not _absent(name, src):
+                raise Stranded(msg(f"移動途中項目被換掉了，原位置又出現同名的項目，所以沒有放回；搬走的那個在垃圾桶裡，名稱是 {dst_name}",
+                                   f"The item was replaced while being moved, and another item now has its name, so it was not put back; what was moved is in the Trash as {dst_name}"))
+            os.rename(dst_name, name, src_dir_fd=dst_fd, dst_dir_fd=src)
+            raise TrashError(msg("移動途中項目被換掉了，已把搬走的那個放回原位", "The item was replaced while being moved; what was moved has been put back"))
     except OSError as e:
         if e.errno == errno.EXDEV:
             raise TrashError(_cross_device())
@@ -107,7 +106,7 @@ def _cross_device() -> str:
                "not on the same file system as the Trash; nothing was done, to avoid a permanent deletion. Delete it in the file manager, or move it to the home disk first")
 
 
-def _trash_linux(target: Target, mounts: MountTable) -> str:
+def _trash_linux(target: Target, mounts: MountTable, before) -> str:
     base = trash_dir()
     try:
         os.makedirs(os.path.dirname(base), 0o700, exist_ok=True)
@@ -133,11 +132,17 @@ def _trash_linux(target: Target, mounts: MountTable) -> str:
                 with os.fdopen(fd, "wb") as f:
                     f.write(body)
                 if not _absent(name, files):  # 沒有 .trashinfo 的殘留項目：rename 會蓋掉它，換一個名稱
+                    os.unlink(name + ".trashinfo", dir_fd=info)
                     continue
+            except BaseException:
+                os.unlink(name + ".trashinfo", dir_fd=info)
+                raise
+            try:
+                before(os.path.join(base, "files", name))
                 _move(target, files, name)
                 return os.path.join(base, "files", name)
             finally:
-                if not _is_item(name, files, target):  # 沒有搬成功：收掉這次剛建立的 .trashinfo
+                if _absent(name, files):  # 沒有搬成功：收掉這次剛建立的 .trashinfo
                     os.unlink(name + ".trashinfo", dir_fd=info)
         raise TrashError(msg("垃圾桶裡找不到可用的名稱", "No free name in the Trash"))
     finally:
@@ -145,7 +150,7 @@ def _trash_linux(target: Target, mounts: MountTable) -> str:
             os.close(fd)
 
 
-def _trash_mac(target: Target, mounts: MountTable) -> str:
+def _trash_mac(target: Target, mounts: MountTable, before) -> str:
     base = trash_dir()
     try:
         fd = _open_own_dir(base, True, mounts)
@@ -157,6 +162,7 @@ def _trash_mac(target: Target, mounts: MountTable) -> str:
             raise TrashError(_cross_device())
         for name in _candidates(os.path.basename(target.path)):
             if _absent(name, fd):
+                before(os.path.join(base, name))
                 _move(target, fd, name)
                 return os.path.join(base, name)
         raise TrashError(msg("垃圾桶裡找不到可用的名稱", "No free name in the Trash"))
@@ -164,10 +170,10 @@ def _trash_mac(target: Target, mounts: MountTable) -> str:
         os.close(fd)
 
 
-def move_to_trash(target: Target, mounts: MountTable) -> str:
-    """回傳在垃圾桶裡的位置。失敗時丟出 TrashError，原檔保留。"""
+def move_to_trash(target: Target, mounts: MountTable, before=lambda where: None) -> str:
+    """回傳在垃圾桶裡的位置。失敗時丟出 TrashError，原檔保留。before(位置) 在搬移前一刻呼叫，丟出例外就不搬。"""
     try:
-        return (_trash_mac if IS_MAC else _trash_linux)(target, mounts)
+        return (_trash_mac if IS_MAC else _trash_linux)(target, mounts, before)
     except OSError as e:
         raise TrashError(msg(f"無法移到垃圾桶：{e.strerror}", f"Could not move to the Trash: {e.strerror}"))
 
@@ -206,6 +212,8 @@ def trash(args, session: str) -> int:
         out(msg(f"{target.path}：{size}（{tally.files} 個檔案，估計值）", f"{target.path}: {size} ({tally.files} files, estimate)"))
         if stats.errors:
             out(msg(f"有 {stats.errors} 個項目讀不到，不在數字裡。", f"{stats.errors} items could not be read and are not counted."))
+        for n in target.notes:
+            out(msg("注意：", "Note: ") + n)
         using = busy(runner, names, target.path)
         if using:
             text = ", ".join(using)
@@ -215,20 +223,34 @@ def trash(args, session: str) -> int:
             continue
         if not args.apply:
             continue
-        try:
-            again = guard.check(raw, TRASH, args.allow_git_repos)
-            if (again.path, again.ident) != (target.path, target.ident):
-                raise TrashError(msg("檢查之後位置變了，沒有移動", "The location changed after it was checked; not moved"))
-            where = move_to_trash(again, mounts)
-        except (TrashError, PccError) as e:
-            out(msg(f"沒有移動，原檔保留：{e}", f"Not moved, the original is kept: {e}"))
-            record("failed", target.path, note=str(e))
-            code = max(code, EXIT_PARTIAL)
-            continue
-        # 垃圾桶和原本在同一個磁碟，清空前不會釋放空間，所以 bytesFreed 是 0
-        record("done", target.path, reversible="recycle-bin", undo_hint=_undo_hint(target.path, where),
-               note=msg(f"大小 {size}，清空垃圾桶後才會釋放空間。垃圾桶裡的位置：{where}", f"Size {size}; space is freed only after the Trash is emptied. Location in the Trash: {where}"))
+        def pending(where: str) -> None:
+            # 先記下原位置與垃圾桶裡的名稱：搬完、寫結果之前如果被強制結束或斷電，還查得到從哪裡搬到哪裡
+            record("pending", target.path, reversible="recycle-bin", undo_hint=_undo_hint(target.path, where),
+                   note=msg(f"開始移動。如果後面沒有這個項目的結果，代表中途被中斷：請看它在原位置，還是在 {where}",
+                            f"Move started. If no result follows for this item, it was interrupted: check the original location and {where}"))
+
+        with interrupt.hold():
+            try:
+                again = guard.check(raw, TRASH, args.allow_git_repos)
+                if (again.path, again.ident) != (target.path, target.ident):
+                    raise TrashError(msg("檢查之後位置變了，沒有移動", "The location changed after it was checked; not moved"))
+                where = move_to_trash(again, mounts, pending)
+            except Stranded as e:
+                out(str(e))
+                record("partial", target.path, reversible="recycle-bin", note=str(e))
+                code = max(code, EXIT_PARTIAL)
+                continue
+            except (TrashError, PccError) as e:
+                out(msg(f"沒有移動，原檔保留：{e}", f"Not moved, the original is kept: {e}"))
+                record("failed", target.path, note=str(e))
+                code = max(code, EXIT_PARTIAL)
+                continue
+            # 垃圾桶和原本在同一個磁碟，清空前不會釋放空間，所以 bytesFreed 是 0
+            record("done", target.path, reversible="recycle-bin", undo_hint=_undo_hint(target.path, where),
+                   note=msg(f"大小 {size}，清空垃圾桶後才會釋放空間。垃圾桶裡的位置：{where}", f"Size {size}; space is freed only after the Trash is emptied. Location in the Trash: {where}"))
         out(msg(f"已移到垃圾桶：{where}（清空垃圾桶後才會釋放 {size}）", f"Moved to the Trash: {where} ({size} is freed only after the Trash is emptied)"))
+        if interrupt.hit():
+            raise KeyboardInterrupt
     if not args.apply:
         out(msg("試跑模式：沒有移動任何檔案。確認後加上 --apply 執行。", "Dry run: nothing was moved. Add --apply after confirming."))
     return code

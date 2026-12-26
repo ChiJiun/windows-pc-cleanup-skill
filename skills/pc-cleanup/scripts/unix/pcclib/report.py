@@ -47,7 +47,7 @@ def esc(v) -> str:
 def sz(v) -> str:
     try:
         return fmt_size(v) if v and float(v) > 0 else "—"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "—"
 
 
@@ -125,10 +125,24 @@ def _load(session: str, name: str) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
+def drop_resolved(acts: list[dict]) -> list[dict]:
+    """trash 搬移前先寫一筆 pending，搬完再寫結果：後面已經有同一個動作的結果時，不重複列出 pending。"""
+    res, later = [], set()
+    for a in reversed(acts):
+        key = tuple(str(a.get(k)) for k in ("action", "target", "command"))
+        if a.get("result") == "pending" and key in later:
+            continue
+        if a.get("result") != "pending":
+            later.add(key)
+        res.append(a)
+    return res[::-1]
+
+
 def render(session: str, title: str, now_drives: list[dict]) -> str:
     base, ov, health, targets, large, dev, sysi, startup, mem = (_load(session, n) for n in (
         "baseline", "overview", "health", "cleanup-targets", "large-items", "dev-artifacts", "system-items", "startup", "memory"))
     acts, bad = read_actions(session)
+    acts = drop_resolved(acts)
     result = {"done": msg("完成", "Done"), "partial": msg("部分完成", "Partial"), "skipped": msg("略過", "Skipped"), "failed": msg("失敗", "Failed"), "pending": msg("待決定", "Pending")}
     rev = {"yes": msg("可還原", "Reversible"), "recycle-bin": msg("垃圾桶", "Trash"), "undo-script": msg("還原腳本", "Undo script"), "reinstall": msg("重新安裝", "Reinstall"), "no": msg("不可還原", "Not reversible")}
     sev = {"critical": msg("嚴重", "Critical"), "warn": msg("注意", "Warning"), "info": msg("資訊", "Info")}

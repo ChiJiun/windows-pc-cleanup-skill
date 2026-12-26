@@ -5,10 +5,9 @@
 from __future__ import annotations
 
 import argparse
-import signal
 import sys
 
-from . import VERSION
+from . import VERSION, interrupt
 from .common import RESULTS, REVERSIBLE, PccError, create_session, is_root, log_action, now_iso, open_session, out, printable, save_json, setup_stdio
 from .delete import clean_old_files, clear_folder
 from .fsutil import MountTable, disable_dataless_download, disks
@@ -146,16 +145,12 @@ def _pre_scan(argv: list[str], name: str) -> str | None:
     return None
 
 
-def _interrupt(_sig, _frame) -> None:
-    raise KeyboardInterrupt
-
-
 def main(argv: list[str] | None = None) -> int:
     setup_stdio()
     argv = sys.argv[1:] if argv is None else argv
     set_lang(detect(_pre_scan(argv, "--lang"), _pre_scan(argv, "--session-dir")))
     args = build_parser().parse_args(argv)
-    signal.signal(signal.SIGTERM, _interrupt)
+    interrupt.install()
     try:
         disable_dataless_download()
         session = open_session(args.session_dir) if args.session_mode != "none" and args.session_dir else None

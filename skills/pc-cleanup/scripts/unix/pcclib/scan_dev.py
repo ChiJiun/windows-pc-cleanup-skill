@@ -4,84 +4,29 @@
 """
 from __future__ import annotations
 
-import fnmatch
 import os
 import re
 import stat
 import time
 
-from .common import env_path, fmt_size, is_root, iso, now_iso, out, pad, save_json
+from .artifacts import match, rules as _rules
+from .common import PccError, env_path, fmt_size, is_root, iso, now_iso, out, pad, save_json
 from .ctx import Ctx
 from .fsutil import WalkStats, fold, is_under, list_dir, measure, walk
-from .guard import find_git
+from .guard import DOT_PROJECTS, TRASH, find_git
 from .i18n import msg
 
-LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb")
 IMAGE_EXT = (".img", ".iso", ".vhd", ".vhdx", ".vmdk", ".vdi", ".qcow2", ".raw", ".wim", ".dmg", ".ova", ".utm")
 ARCHIVE_EXT = (".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".xz", ".zst", ".bz2", ".xip")
 
 # 家目錄第一層裡由工具或系統自己管理的資料夾：快取由 scan-cleanup-targets 處理，這裡不進去
 MANAGED_TOP = {"library", "snap", "applications"}
-DOT_ALLOWED = {".virtualenvs", ".venvs", ".worktrees"}
-
-
-def _rules():
-    """（資料夾名稱, 同層要有的檔案, 種類, 風險, 做法, 顯示名稱）。同層檔案是空的時候只看名稱。"""
-    def rebuild(cmd: str) -> str:
-        return msg(f"用 trash 移到垃圾桶；之後用 {cmd} 重新產生", f"move it with trash; regenerate with {cmd}")
-    return [
-        ("node_modules", ("package.json",), "node-modules", "B", rebuild("npm ci / pnpm install / yarn install"), "node_modules"),
-        ("target", ("Cargo.toml",), "rust-target", "A", msg("在專案執行 cargo clean", "run cargo clean in the project"), "Rust target"),
-        ("target", ("pom.xml", "build.sbt"), "project-artifact", "B", rebuild("mvn package / sbt compile"), "Maven／sbt target"),
-        ("__pycache__", (), "python-cache", "A", rebuild("python"), "__pycache__"),
-        (".pytest_cache", (), "python-cache", "A", rebuild("pytest"), ".pytest_cache"),
-        (".mypy_cache", (), "python-cache", "A", rebuild("mypy"), ".mypy_cache"),
-        (".ruff_cache", (), "python-cache", "A", rebuild("ruff"), ".ruff_cache"),
-        (".tox", ("tox.ini", "pyproject.toml", "setup.cfg"), "project-artifact", "B", rebuild("tox"), ".tox"),
-        (".next", ("package.json",), "web-build", "A", rebuild("npm run build"), ".next"),
-        (".nuxt", ("package.json",), "web-build", "A", rebuild("npm run build"), ".nuxt"),
-        (".turbo", ("package.json",), "web-build", "A", rebuild("npm run build"), ".turbo"),
-        (".svelte-kit", ("package.json",), "web-build", "B", rebuild("npm run build"), ".svelte-kit"),
-        (".angular", ("package.json",), "web-build", "B", rebuild("npm run build"), ".angular"),
-        (".parcel-cache", ("package.json",), "web-build", "B", rebuild("npm run build"), ".parcel-cache"),
-        (".gradle", ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"), "gradle", "A", rebuild("gradle build"), ".gradle"),
-        ("build", ("build.gradle", "build.gradle.kts", "CMakeLists.txt", "pubspec.yaml", "setup.py", "pyproject.toml", "package.json", "meson.build"), "build-output", "B",
-         rebuild(msg("專案的建置指令", "the project's build command")), "build"),
-        ("dist", ("package.json", "setup.py", "pyproject.toml"), "build-output", "B", rebuild(msg("專案的建置指令", "the project's build command")), "dist"),
-        ("bin", ("*.csproj", "*.fsproj", "*.vbproj"), "project-artifact", "B", rebuild("dotnet build"), ".NET bin"),
-        ("obj", ("*.csproj", "*.fsproj", "*.vbproj"), "project-artifact", "B", rebuild("dotnet build"), ".NET obj"),
-        (".dart_tool", ("pubspec.yaml",), "project-artifact", "B", rebuild("dart pub get"), ".dart_tool"),
-        ("vendor", ("composer.json",), "project-artifact", "B", rebuild("composer install"), "PHP vendor"),
-        ("Pods", ("Podfile",), "project-artifact", "B", rebuild("pod install"), "CocoaPods"),
-        (".build", ("Package.swift",), "project-artifact", "B", rebuild("swift build"), "SwiftPM .build"),
-        ("Library", ("ProjectSettings",), "project-artifact", "B", rebuild("Unity"), "Unity Library"),
-        (".terraform", (), "project-artifact", "B", rebuild("terraform init"), ".terraform"),
-        (".zig-cache", ("build.zig",), "project-artifact", "B", rebuild("zig build"), ".zig-cache"),
-    ]
-
-
-def match(name: str, siblings: set[str], children: set[str], rules) -> tuple | None:
-    """依名稱與同層檔案判斷這個資料夾是不是產物。children 是它自己第一層的名稱。"""
-    if "pyvenv.cfg" in children:
-        return ("python-venv", "B", msg("先在環境裡執行 pip freeze > requirements.txt 留下清單，再用 trash；之後用 python3 -m venv 重建",
-                                        "save the list first with pip freeze > requirements.txt, then use trash; rebuild with python3 -m venv"), "Python venv")
-    for n, need, kind, risk, method, label in rules:
-        if n == name and (not need or any(fnmatch.filter(siblings, x) for x in need)):
-            if kind == "node-modules":
-                risk = "A" if any(x in siblings for x in LOCKFILES) else "B"
-            return kind, risk, method, label
-    if name == "target" and (".rustc_info.json" in children or "CACHEDIR.TAG" in children):
-        return "rust-target", "A", msg("在專案執行 cargo clean", "run cargo clean in the project"), "Rust target"
-    if "CACHEDIR.TAG" in children:
-        return ("tagged-cache", "B", msg("CACHEDIR.TAG 表示可以重新產生，但可能由多個專案共用；先確認是哪個工具在用", "CACHEDIR.TAG means it can be regenerated, but several projects may share it; check which tool uses it"),
-                "CACHEDIR.TAG")
-    return None
 
 
 def _reasons(ctx: Ctx, path: str, project: str | None, newest: float, hours: int) -> list[str]:
     text = {"cwd": msg("工作目錄在這裡", "working folder is here"), "exe": msg("正在執行裡面的程式", "running a program inside it"),
             "cmd": msg("命令列指向這裡", "its command line points here"), "project": msg("在這個專案裡執行", "running in this project")}
-    res = [f"{p.app} (PID {p.pid}): {text[why]}" for p, why in ctx.usage.users_of(path, project)]
+    res = [f"{p.app} (PID {p.pid}): {text[why]}" for p, why in ctx.usage.users_of(path, project, limit=5)]
     if newest and time.time() - newest < hours * 3600:
         res.append(msg(f"{hours} 小時內有寫入", f"written within {hours} hours"))
     return res
@@ -94,6 +39,11 @@ def _item(ctx: Ctx, args, category: str, kind: str, name: str, path: str, projec
         check = [msg(f"裡面有 {len(repos)} 個 git 專案，先由使用者確認都已推送", f"it contains {len(repos)} git repositories; the user must check they are pushed")] + check
         risk = "B"
     # 只看檔案的時間：資料夾時間會因為列舉或刪除檔案而變動
+    if "trash" in method:  # 不能叫使用者用會被拒絕的子命令
+        try:
+            ctx.guard.check(path, TRASH, allow_git=True, nested=False)
+        except PccError as e:
+            method = msg("本工具不處理：", "not handled by this tool: ") + getattr(e, "why", str(e))
     used = _reasons(ctx, path, project, tally.newest, args.recent_hours)
     return {
         "Category": category, "Kind": kind, "Name": name, "Path": path, "Project": project or "", "Bytes": tally.bytes, "ReclaimableBytes": tally.reclaimable,
@@ -124,7 +74,7 @@ def _dev_items(ctx: Ctx, args, roots: list[str], deadline: float):
                 if n == ".git" or any(is_under(p, d) for d in done):
                     continue
                 low = fold(n)
-                if path == home and (low in MANAGED_TOP or (n.startswith(".") and n not in DOT_ALLOWED and n not in names)):
+                if path == home and (low in MANAGED_TOP or (n.startswith(".") and n not in DOT_PROJECTS and n not in names)):
                     skipped.append({"Param": "Roots", "Path": p, "Reason": msg("由工具或系統自己管理", "managed by a tool or the system"), "Code": "tool-managed"})
                     continue
                 if low in (".trash", ".cache", ".git", "pccleanup") or n.endswith((".app", ".photoslibrary")):

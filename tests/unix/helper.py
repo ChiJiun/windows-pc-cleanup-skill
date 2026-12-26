@@ -25,7 +25,8 @@ from pcclib import cli, common, i18n, mask  # noqa: E402
 IS_MAC, IS_LINUX = common.IS_MAC, common.IS_LINUX
 CLEARED = ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR", "PCC_LANG", "DOCKER_HOST", "DOCKER_CONTEXT", "GOENV", "CLAUDE_CODE_TMPDIR",
            "PIP_CACHE_DIR", "UV_CACHE_DIR", "npm_config_cache", "NPM_CONFIG_CACHE", "PNPM_HOME", "YARN_CACHE_FOLDER", "YARN_GLOBAL_FOLDER", "CARGO_HOME", "GOCACHE",
-           "GOMODCACHE", "GOPATH", "GRADLE_USER_HOME", "HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "HF_ASSETS_CACHE", "HOMEBREW_CACHE", "PLAYWRIGHT_BROWSERS_PATH")
+           "GOMODCACHE", "GOPATH", "GRADLE_USER_HOME", "HF_HOME", "HF_HUB_CACHE", "HF_XET_CACHE", "HF_ASSETS_CACHE", "HOMEBREW_CACHE", "PLAYWRIGHT_BROWSERS_PATH",
+           "XDG_STATE_HOME", "RCLONE_CACHE_DIR", "GNUPGHOME", "PASSWORD_STORE_DIR", "DOCKER_CONFIG", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RUSTUP_HOME")
 
 
 class Base(unittest.TestCase):
@@ -95,12 +96,14 @@ class Base(unittest.TestCase):
     def cmd(self, name: str, *argv: str) -> tuple[int, str, str]:
         return self.run_cli(name, "--session-dir", self.session(), *argv)
 
-    def actions(self) -> list[dict]:
+    def actions(self, pending: bool = False) -> list[dict]:
+        """actions.jsonl 的內容；預設不含 trash 搬移前先寫的 pending。"""
         p = os.path.join(self.session(), "actions.jsonl")
         if not os.path.exists(p):
             return []
         with open(p, encoding="utf-8") as f:
-            return [json.loads(x) for x in f]
+            rows = [json.loads(x) for x in f]
+        return [r for r in rows if pending or r["result"] != "pending"]
 
     def load(self, name: str) -> dict:
         with open(os.path.join(self.session(), name), encoding="utf-8") as f:

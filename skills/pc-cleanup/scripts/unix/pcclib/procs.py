@@ -194,8 +194,8 @@ class Usage:
                 elif line.startswith("n/"):
                     self.cwd[pid] = line[1:]
 
-    def users_of(self, path: str, project: str | None = None, limit: int = 5) -> list[tuple[Proc, str]]:
-        """回傳（程序, 原因代碼 cwd／exe／cmd／project）。"""
+    def users_of(self, path: str, project: str | None = None, kinds: tuple = ("cwd", "exe", "cmd", "project"), limit: int | None = None) -> list[tuple[Proc, str]]:
+        """回傳（程序, 原因代碼 cwd／exe／cmd／project）。只回傳 kinds 裡的原因；預設不設上限，limit 只用在顯示。"""
         res = []
         pre = path.rstrip("/") + "/"
         for p in self.procs:
@@ -211,9 +211,9 @@ class Usage:
                     why = "cmd"
                 elif project and (cwd == project or cwd.startswith(project.rstrip("/") + "/")):
                     why = "project"
-            if why:
+            if why in kinds:
                 res.append((p, why))
-                if len(res) >= limit:
+                if limit and len(res) >= limit:
                     break
         return res
 

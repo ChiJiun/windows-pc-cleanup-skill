@@ -15,19 +15,16 @@ from .i18n import msg
 from .procs import running
 
 
-def allowed(ctx: Ctx, path: str, real: str, action: str) -> tuple[str, str]:
+def allowed(ctx: Ctx, path: str, action: str) -> tuple[str, str]:
     """清理子命令會不會接受這個位置。不接受時回傳 manual 與原因（由使用者用 Method 的做法處理）。"""
     if action == MANUAL:
         return MANUAL, ""
     purpose = P_OLD if action == OLD_FILES else P_CLEAR
     try:
-        ctx.guard.lexical(path)
-        why = next(filter(None, (ctx.guard.rule_reason(p, purpose) for p in (path, real, *ctx.mounts.aliases(real)))), None) or ctx.guard.cache_reason(real, tag=True)
-        if not why and os.lstat(real).st_uid != os.geteuid():
-            why = msg("擁有者不是目前的使用者", "not owned by the current user")
-    except (PccError, OSError) as e:
-        why = str(e)
-    return (MANUAL, why) if why else (action, "")
+        ctx.guard.check(path, purpose, allow_git=True, nested=False)
+        return action, ""
+    except PccError as e:
+        return MANUAL, getattr(e, "why", str(e))
 
 
 def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
@@ -35,13 +32,18 @@ def _target(ctx: Ctx, e: Entry, cut: float) -> dict | None:
     if not real or not os.path.isdir(real):
         return None
     tally, st = measure(real, ctx.mounts, cut)
-    action, why = allowed(ctx, e.path, real, e.action)
-    method = e.method
+    action, why = allowed(ctx, e.path, e.action)
+    method, risk, reclaimable = e.method, e.risk, tally.reclaimable
     if why and ("clear-folder" in method or "clean-old-files" in method):  # 不能叫使用者用會被拒絕的子命令
         method = msg("本工具不處理：", "not handled by this tool: ") + why
+    odd = ctx.guard.misplaced(e.path) or ctx.guard.misplaced(real)
+    if odd:  # 裡面可能混著使用者自己的檔案：不能標成可以放心清的快取，官方的清除指令也不能直接用
+        action, risk, reclaimable, why = MANUAL, "B", 0, odd
+        method = msg(f"設定異常：這個快取的位置（環境變數或工具的設定）在{odd}。先請使用者改正設定，並分開裡面自己的檔案；改正前不要執行清除指令",
+                     f"unusual setting: this cache location (environment variable or tool setting) is in {odd}. The user should fix the setting and separate their own files first; do not run the clear command before that")
     return {
         "Id": e.id, "Name": e.name, "Path": e.path, "RealPath": real, "Drive": ctx.drive_of(real), "IsLink": real != e.path,
-        "Bytes": tally.bytes, "ReclaimableBytes": tally.reclaimable, "Files": tally.files, "OldBytes": tally.old_bytes, "Risk": e.risk, "Method": method,
+        "Bytes": tally.bytes, "ReclaimableBytes": reclaimable, "Files": tally.files, "OldBytes": tally.old_bytes, "Risk": risk, "Method": method,
         "Action": action, "ActionReason": why, "Procs": e.procs, "RunningApps": running(ctx.procs, e.procs),
         "UnreadableItems": st.errors, "SkippedMounts": st.mounts, "CloudOnlyItems": st.dataless, "LastWrite": iso(tally.newest),
     }

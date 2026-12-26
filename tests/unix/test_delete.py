@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -12,9 +13,9 @@ from urllib.parse import unquote_to_bytes
 
 from helper import IS_LINUX, IS_MAC, Base, as_root
 
-from pcclib import delete, trash
+from pcclib import delete, interrupt, trash
 from pcclib.common import PccError
-from pcclib.fsutil import MountTable
+from pcclib.fsutil import Mount, MountTable
 from pcclib.guard import CLEAR, Guard, Target
 from pcclib.procs import Proc
 
@@ -122,6 +123,83 @@ class ClearFolder(Base):
         self.assertEqual(code, 3, out)
         self.assertIn(str(p.pid), out)
         self.assertTrue(os.path.exists(self.path(".cache/pip/a")))
+
+    def test_many_command_lines_do_not_hide_a_real_user(self):
+        """5 個程序只是命令列提到這個路徑，第 6 個的工作目錄在裡面：仍然要中止。"""
+        self.file(".cache/pip/a")
+        d = self.path(".cache/pip")
+        fakes = [Proc(pid=900000 + i, ppid=1, uid=os.getuid(), name="editor", cmd=["editor", d] if IS_LINUX else f"editor {d}") for i in range(5)]
+        fakes.append(Proc(pid=900009, ppid=1, uid=os.getuid(), name="worker"))
+        real = delete.Usage
+
+        def usage(procs, runner):
+            u = real(procs, runner)
+            u.cwd = {900009: d}
+            return u
+
+        with mock.patch("pcclib.delete.list_procs", return_value=fakes), mock.patch("pcclib.delete.Usage", usage):
+            for name in ("clear-folder", "clean-old-files", "trash"):
+                code, out, _ = self.cmd(name, "--path", d, "--apply")
+                self.assertEqual(code, 3)
+                self.assertIn("worker (PID 900009)", out)
+                self.assertNotIn("editor", out)
+        self.assertTrue(os.path.exists(self.path(".cache/pip/a")))
+
+    def test_failures_after_deletion_do_not_lose_the_record(self):
+        """刪除途中資料夾被改名（量不到可用空間）、明細檔寫不進去：actions.jsonl 仍然要有紀錄。"""
+        self.file(".cache/pip/a")
+        self.file(".cache/pip/b")
+        real, once = os.unlink, []
+
+        def evil(p, *a, **kw):
+            if kw.get("dir_fd") is not None and not once:
+                once.append(1)
+                os.rename(self.path(".cache/pip"), self.path(".cache/pip2"))
+            return real(p, *a, **kw)
+
+        with mock.patch("os.unlink", evil):
+            self.assertEqual(self.cmd("clear-folder", "--path", self.path(".cache/pip"), "--apply")[0], 0)
+        a = self.actions()[-1]
+        self.assertEqual((a["result"], a["target"]), ("done", self.path(".cache/pip")))
+        self.assertGreater(a["bytesFreed"], 0)
+        self.assertIn("could not be measured", a["note"])
+        self.file(".cache/t/a", days_old=30)
+        with mock.patch("pcclib.delete.write_private", side_effect=OSError(28, "No space left on device")), mock.patch("pcclib.delete.time.time", return_value=time.time() + 90 * 86400):
+            self.assertEqual(self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")[0], 0)
+        a = self.actions()[-1]
+        self.assertEqual((a["result"], a["evidence"]), ("done", ""))
+        self.assertIn("No space left", a["note"])
+
+    def test_signals_stop_and_still_record(self):
+        """關掉終端機（SIGHUP）、kill、Ctrl+C：停下來，已刪除的寫進紀錄。"""
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+            signal.signal(s, signal.SIG_DFL)
+        interrupt.install()
+        real = os.unlink
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig):
+                for n in "abc":
+                    self.file(".cache/pip/" + n)
+
+                def evil(p, *a, sig=sig, **kw):
+                    real(p, *a, **kw)
+                    if kw.get("dir_fd") is not None:
+                        os.kill(os.getpid(), sig)
+
+                with mock.patch("os.unlink", evil):
+                    self.assertEqual(self.cmd("clear-folder", "--path", self.path(".cache/pip"), "--apply")[0], 1)
+                a = self.actions()[-1]
+                self.assertEqual(a["result"], "partial")
+                self.assertGreater(a["bytesFreed"], 0)
+                self.assertEqual(sorted(os.listdir(self.path(".cache/pip"))), ["b", "c"])
+
+    def test_ignored_hangup_stays_ignored(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with mock.patch("signal.signal") as m:
+            interrupt.install()
+        self.assertEqual([c.args[0] for c in m.call_args_list], [signal.SIGINT, signal.SIGTERM])
 
     def test_unknown_process_list_fails_closed(self):
         self.file(".cache/pip/a")
@@ -252,6 +330,14 @@ class Race(Base):
         self.assertTrue(os.path.exists(self.path(".cache/pip/sub/a")))
         self.assertEqual(len(r.failed), 1)
 
+    def test_mount_point_inside_is_not_entered(self):
+        """檢查之後才掛上來的磁碟。"""
+        t = self.target()
+        m = MountTable([*MountTable.load().mounts, Mount(self.path(".cache/pip/sub"), "ext4")])
+        r = delete.sweep(t, m, True)
+        self.assertTrue(os.path.exists(self.path(".cache/pip/sub/a")))
+        self.assertEqual([w for _, w in r.failed], ["mount point"])
+
     def test_interrupt_is_recorded(self):
         self.target()
         self.file(".cache/pip/0")
@@ -302,6 +388,30 @@ class CleanOldFiles(Base):
         with self.later(10):
             self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")
         self.assertEqual(os.listdir(self.path(".cache/t")), [])
+
+    def test_hard_links_same_result_as_dry_run(self):
+        """刪掉一個硬連結會更新另一個的 ctime；實際執行仍要和試跑一樣兩個都刪。"""
+        a = self.file(".cache/t/a", 8192)
+        os.link(a, self.path(".cache/t/b"))
+        size, real, now = os.stat(a).st_blocks * 512, os.stat, time.time()
+
+        class Newer:
+            def __init__(self, st):
+                self.st = st
+
+            def __getattr__(self, n):
+                return self.st.st_ctime + 20 * 86400 if n == "st_ctime" else getattr(self.st, n)
+
+        def stat_later(p, *x, **kw):  # 時鐘是調整出來的，被更新的 ctime 也要跟著往後
+            st = real(p, *x, **kw)
+            return Newer(st) if p == "b" and st.st_nlink == 1 else st
+
+        with mock.patch("pcclib.delete.time.time", return_value=now + 10 * 86400), mock.patch("os.stat", stat_later):
+            _, out, _ = self.cmd("clean-old-files", "--path", self.path(".cache/t"))
+            self.assertIn("2 files", out)
+            self.cmd("clean-old-files", "--path", self.path(".cache/t"), "--apply")
+        self.assertEqual(os.listdir(self.path(".cache/t")), [])
+        self.assertEqual(self.actions()[-1]["bytesFreed"], size)
 
     def test_personal_folder_is_refused(self):
         self.file("Downloads/a")
@@ -365,9 +475,10 @@ class Trash(Base):
 
     def test_symlink_itself_is_moved(self):
         keep = self.file("Documents/keep")
-        os.symlink(self.path("Documents"), self.path("link"))
-        self.assertEqual(self.cmd("trash", "--path", self.path("link"), "--apply")[0], 0)
-        self.assertFalse(os.path.lexists(self.path("link")))
+        os.mkdir(self.path("Downloads"))
+        os.symlink(self.path("Documents"), self.path("Downloads/link"))
+        self.assertEqual(self.cmd("trash", "--path", self.path("Downloads/link"), "--apply")[0], 0)
+        self.assertFalse(os.path.lexists(self.path("Downloads/link")))
         self.assertTrue(os.path.exists(keep))
 
     def test_cross_device_is_refused(self):
@@ -412,14 +523,100 @@ class Trash(Base):
         p = self.file("Downloads/a")
         real = trash.move_to_trash
 
-        def evil(target, mounts):
+        def evil(target, mounts, before):
             os.rename(p, p + ".old")
             self.file("Downloads/a", 1)
-            return real(target, mounts)
+            return real(target, mounts, before)
 
         with mock.patch("pcclib.trash.move_to_trash", evil):
             self.assertEqual(self.cmd("trash", "--path", p, "--apply")[0], 1)
         self.assertEqual(os.path.getsize(p), 1)
+
+    def test_cloud_and_app_data_stay_in_place(self):
+        """--apply 也不會動：同步資料夾、瀏覽器設定檔、程式設定，以及搬到別處的設定資料夾。"""
+        keep = [self.file(x) for x in ("Dropbox/work/report.txt", "OneDrive - Contoso/cache/x", "Nextcloud/a", "Google Drive/a", "Sync/a", "Documents/Dropbox/a", ".config/mozilla/firefox/ab.default/logins.json",
+                                       ".config/nvim/init.lua", ".local/share/app/db", "cfg/google-chrome/Default/Bookmarks", "data/keyrings/login.keyring", ".cache/rclone/vfs/r/a", "projects/src/main.c")]
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=self.path("cfg"), XDG_DATA_HOME=self.path("data")):
+            for p in keep:
+                for q in (p, os.path.dirname(p)):
+                    self.assertEqual(self.cmd("trash", "--path", q, "--apply")[0], 2, q)
+        for p in keep:
+            self.assertTrue(os.path.exists(p), p)
+        self.assertEqual({a["result"] for a in self.actions(True)}, {"skipped"})
+
+    def test_leftover_with_same_name_is_not_overwritten(self):
+        """垃圾桶裡已經有同名的項目（Linux：而且沒有 .trashinfo）：換一個名稱。"""
+        old = self.file((".Trash" if IS_MAC else ".local/share/Trash/files") + "/a", 77)
+        os.chmod(os.path.dirname(os.path.dirname(old)), 0o700)
+        self.assertEqual(self.cmd("trash", "--path", self.file("Downloads/a", 1), "--apply")[0], 0)
+        self.assertEqual(os.path.getsize(old), 77)
+        self.assertEqual(len(os.listdir(self.dir())), 2)
+        if IS_LINUX:
+            self.assertEqual(len(os.listdir(self.path(".local/share/Trash/info"))), 1)
+
+    def test_trash_owned_by_someone_else(self):
+        os.mkdir(self.path("t"))
+        os.close(trash._open_own_dir(self.path("t"), False, MountTable.load()))
+        with mock.patch("os.geteuid", return_value=os.geteuid() + 1), self.assertRaises(trash.TrashError) as cm:
+            trash._open_own_dir(self.path("t"), False, MountTable.load())
+        self.assertIn("not owned", str(cm.exception))
+
+    def test_replaced_during_move(self):
+        """核對之後、改名之前被換掉：能放回就放回；原位置又有同名項目時不蓋掉它，並照實說明。"""
+        for again in (False, True):
+            with self.subTest(again=again):
+                p, real, n = self.file("Downloads/a", 5000), os.rename, []
+
+                def evil(src, dst, again=again, p=p, real=real, n=n, **kw):
+                    n.append(1)
+                    if len(n) == 1:
+                        real(p, p + ".mine")
+                        self.file("Downloads/a", 11)
+                        real(src, dst, **kw)
+                        if again:
+                            self.file("Downloads/a", 22)
+                        return
+                    real(src, dst, **kw)
+
+                with mock.patch("pcclib.trash.os.rename", evil):
+                    code, out, _ = self.cmd("trash", "--path", p, "--apply")
+                self.assertEqual(code, 1)
+                self.assertEqual(os.path.getsize(p + ".mine"), 5000)
+                a = self.actions()[-1]
+                if again:
+                    self.assertEqual((os.path.getsize(p), a["result"]), (22, "partial"))
+                    self.assertIn("not put back", out)
+                    self.assertEqual([os.path.getsize(os.path.join(self.dir(), x)) for x in os.listdir(self.dir())], [11])
+                else:
+                    self.assertEqual((os.path.getsize(p), a["result"]), (11, "failed"))
+                    self.assertIn("has been put back", out)
+                    self.assertEqual(os.listdir(self.dir()), [])
+
+    def test_killed_during_move_can_be_traced(self):
+        """搬完、寫結果之前被強制結束：actions.jsonl 已經有原位置、垃圾桶裡的位置與還原指令。"""
+        p, real = self.file("Downloads/a"), trash._move
+
+        class Killed(BaseException):
+            pass
+
+        def die(*a):
+            real(*a)
+            raise Killed
+
+        with mock.patch("pcclib.trash._move", die), self.assertRaises(Killed):
+            self.cmd("trash", "--path", p, "--apply")
+        a, = self.actions(True)
+        where = os.path.join(self.dir(), "a")
+        self.assertEqual((a["result"], a["target"]), ("pending", p))
+        self.assertIn(where, a["note"])
+        self.assertIn(f"mv -n {where} {p}", a["undoHint"])
+        self.assertTrue(os.path.exists(where))
+
+    def test_not_moved_when_the_log_cannot_be_written(self):
+        p = self.file("Downloads/a")
+        with mock.patch("pcclib.trash.log_action", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.cmd("trash", "--path", p, "--apply")[0], 1)
+        self.assertTrue(os.path.exists(p))
 
     def test_mixed_paths(self):
         a, b = self.file("Downloads/a"), self.file(".ssh/id")
@@ -430,9 +627,10 @@ class Trash(Base):
         self.assertEqual([x["result"] for x in self.actions()], ["done", "skipped"])
 
     def test_special_files_are_refused(self):
-        os.mkfifo(self.path("pipe"))
-        self.assertEqual(self.cmd("trash", "--path", self.path("pipe"), "--apply")[0], 2)
-        self.assertTrue(os.path.lexists(self.path("pipe")))
+        os.mkdir(self.path("Downloads"))
+        os.mkfifo(self.path("Downloads/pipe"))
+        self.assertEqual(self.cmd("trash", "--path", self.path("Downloads/pipe"), "--apply")[0], 2)
+        self.assertTrue(os.path.lexists(self.path("Downloads/pipe")))
 
 
 if __name__ == "__main__":

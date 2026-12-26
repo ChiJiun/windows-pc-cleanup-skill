@@ -13,6 +13,7 @@ import stat
 import time
 from dataclasses import dataclass, field
 
+from . import interrupt
 from .common import PccError, fmt_size, is_root, log_action, out, printable, text_safe, write_private
 from .fsutil import DIR_FLAGS, MountTable, file_age_time, is_under
 from .guard import CLEAR, OLD, Guard, Target
@@ -91,9 +92,20 @@ def sweep(target: Target, mounts: MountTable, apply: bool, cut: float | None = N
     if (st.st_dev, st.st_ino) != target.ident:
         os.close(top)
         raise PccError(msg(f"檢查之後資料夾被換掉了，已停止：{target.path}", f"The folder was replaced after it was checked; stopped: {target.path}"))
+    ages: dict = {}  # 硬連結：（裝置, inode）-> 第一次看到的 ctime
+
+    def age_time(st: os.stat_result) -> float:
+        # 刪掉一個硬連結會更新其他連結的 ctime；用第一次看到的，試跑和實際執行的判斷才會一致
+        if st.st_nlink > 1 or (st.st_dev, st.st_ino) in ages:
+            return max(st.st_mtime, ages.setdefault((st.st_dev, st.st_ino), st.st_ctime))
+        return file_age_time(st)
+
     stack = [_Frame(top, target.path, sorted(os.listdir(top), reverse=True))]
     try:
         while stack:
+            if interrupt.hit():
+                res.interrupted = True
+                break
             f = stack[-1]
             if not f.names:
                 stack.pop()
@@ -133,7 +145,7 @@ def sweep(target: Target, mounts: MountTable, apply: bool, cut: float | None = N
                         raise
                     stack.append(_Frame(fd, path, names, name, cut is None or file_age_time(st) < cut))
                     continue
-                if cut is not None and (not stat.S_ISREG(st.st_mode) or file_age_time(st) >= cut):
+                if cut is not None and (not stat.S_ISREG(st.st_mode) or age_time(st) >= cut):
                     res.kept += 1  # 連結、socket 等不是舊檔清理的對象
                     continue
                 if apply:
@@ -146,7 +158,7 @@ def sweep(target: Target, mounts: MountTable, apply: bool, cut: float | None = N
             except OSError as e:
                 fail(path, _reason(e))
     except KeyboardInterrupt:
-        # 按 Ctrl+C 或收到 SIGTERM：停下來，但已經刪掉的仍要寫進紀錄
+        # 停下來，但已經刪掉的仍要寫進紀錄
         res.interrupted = True
     finally:
         for f in stack:
@@ -167,17 +179,21 @@ def busy(runner: Runner, names: list[str], path: str) -> list[str]:
     """正在使用的程式：指定的程式名稱，以及工作目錄或執行檔在這個位置裡的程序。"""
     procs, _ok = _procs(runner, names)
     found = running(procs, names)
-    found += [describe(p) for p, why in Usage(procs, runner).users_of(path) if why in ("cwd", "exe")]
-    return found
+    using = [describe(p) for p, _why in Usage(procs, runner).users_of(path, kinds=("cwd", "exe"))]
+    return found + using[:10] + ([msg(f"另外 {len(using) - 10} 個", f"{len(using) - 10} more")] if len(using) > 10 else [])
 
 
 def split_names(values: list[str] | None) -> list[str]:
     return [x.strip() for v in values or [] for x in v.split(",") if x.strip()]
 
 
-def free_bytes(path: str) -> int:
-    v = os.statvfs(path)
-    return v.f_bavail * v.f_frsize
+def free_bytes(path: str) -> int | None:
+    """可用空間；量不到時回傳 None（只影響備註，不能讓已經做的刪除沒有紀錄）。"""
+    try:
+        v = os.statvfs(path)
+        return v.f_bavail * v.f_frsize
+    except OSError:
+        return None
 
 
 def _detail_log(session: str, prefix: str, sw: Sweep) -> str:
@@ -241,17 +257,31 @@ def _run(args, session: str, purpose: str, label: str, action: str, command: str
     again = guard.check(args.path, purpose, args.allow_git_repos)
     if (again.path, again.ident) != (target.path, target.ident):
         raise PccError(msg("檢查之後位置變了，已停止。", "The location changed after it was checked; stopped."))
-    before = free_bytes(target.path)
-    done = sweep(again, mounts, True, cut, exclude, record=purpose == OLD)
-    delta = free_bytes(target.path) - before
-    evidence = _detail_log(session, "clean-old-files" if purpose == OLD else "clear-folder", done) if done.failed or done.deleted else ""
-    note = msg(f"刪除 {done.files} 個，略過 {len(done.failed)} 個（沒有權限、被換掉或在其他檔案系統；原因見明細）；同一段時間磁碟可用空間變化 {delta:+,} 位元組",
-               f"Deleted {done.files}, skipped {len(done.failed)} (no permission, replaced or on another file system; see the detail log); free space changed by {delta:+,} bytes meanwhile")
-    hint = msg("暫存檔，無法還原，也不需要還原", "Temporary files; cannot and need not be restored") if purpose == OLD else \
-        msg("快取會由程式自動重建，不需要還原", "The app rebuilds its cache automatically; no restore needed")
-    if done.interrupted:
-        note = msg("執行到一半被中斷；", "Interrupted before it finished; ") + note
-    log_action(session, category, action, target.path, command, done.bytes, "partial" if done.failed or done.interrupted else "done", "no", hint, evidence, note)
+    with interrupt.hold():  # 從第一個刪除到寫完紀錄之間，收到中斷只會停下來，不會跳過紀錄
+        before = free_bytes(target.path)
+        done = sweep(again, mounts, True, cut, exclude, record=purpose == OLD)
+        after = free_bytes(target.path)
+        evidence, extra = "", ""
+        if done.failed or done.deleted:
+            try:
+                evidence = _detail_log(session, "clean-old-files" if purpose == OLD else "clear-folder", done)
+            except OSError as e:
+                extra = msg(f"；明細檔寫不進去（{_reason(e)}）", f"; the detail log could not be written ({_reason(e)})")
+        note = msg(f"刪除 {done.files} 個，略過 {len(done.failed)} 個（沒有權限、被換掉或在其他檔案系統；原因見明細）",
+                   f"Deleted {done.files}, skipped {len(done.failed)} (no permission, replaced or on another file system; see the detail log)") + extra
+        if before is None or after is None:
+            note += msg("；磁碟可用空間的變化量不到", "; the change in free space could not be measured")
+        else:
+            note += msg(f"；同一段時間磁碟可用空間變化 {after - before:+,} 位元組", f"; free space changed by {after - before:+,} bytes meanwhile")
+        hint = msg("暫存檔，無法還原，也不需要還原", "Temporary files; cannot and need not be restored") if purpose == OLD else \
+            msg("快取會由程式自動重建，不需要還原", "The app rebuilds its cache automatically; no restore needed")
+        if done.interrupted:
+            note = msg("執行到一半被中斷；", "Interrupted before it finished; ") + note
+        try:
+            log_action(session, category, action, target.path, command, done.bytes, "partial" if done.failed or done.interrupted else "done", "no", hint, evidence, note)
+        except OSError as e:
+            raise PccError(msg(f"已刪除 {done.files} 個檔案（{fmt_size(done.bytes)}），但紀錄寫不進去：{_reason(e)}",
+                               f"Deleted {done.files} files ({fmt_size(done.bytes)}), but the log could not be written: {_reason(e)}"))
     out(msg(f"已刪除 {done.files} 個檔案，釋放 {fmt_size(done.bytes)}，略過 {len(done.failed)} 個。", f"Deleted {done.files} files, freed {fmt_size(done.bytes)}, skipped {len(done.failed)}."))
     if evidence:
         out(msg(f"明細：{os.path.join(session, evidence)}", f"Detail log: {os.path.join(session, evidence)}"))

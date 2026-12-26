@@ -230,12 +230,23 @@ def trash(args, session: str) -> int:
             record("pending", target.path, reversible="recycle-bin", undo_hint=_undo_hint(target.path, where),
                    note=msg(f"開始移動。如果後面沒有這個項目的結果，代表中途被中斷：請看它在原位置，還是在 {where}",
                             f"Move started. If no result follows for this item, it was interrupted: check the original location and {where}"))
+            if interrupt.hit():
+                raise TrashError(msg("收到中斷，沒有移動", "Interrupted; not moved"))
 
+        def kept(e: Exception) -> None:
+            out(msg(f"沒有移動，原檔保留：{e}", f"Not moved, the original is kept: {e}"))
+            record("failed", target.path, note=str(e))
+
+        try:  # 可能要檢查很久，所以不放在 hold 裡：收到中斷要立刻停
+            again = guard.check(raw, TRASH, args.allow_git_repos)
+            if (again.path, again.ident) != (target.path, target.ident):
+                raise TrashError(msg("檢查之後位置變了，沒有移動", "The location changed after it was checked; not moved"))
+        except (TrashError, PccError) as e:
+            kept(e)
+            code = max(code, EXIT_PARTIAL)
+            continue
         with interrupt.hold():
             try:
-                again = guard.check(raw, TRASH, args.allow_git_repos)
-                if (again.path, again.ident) != (target.path, target.ident):
-                    raise TrashError(msg("檢查之後位置變了，沒有移動", "The location changed after it was checked; not moved"))
                 where = move_to_trash(again, mounts, pending)
             except Stranded as e:
                 out(str(e))
@@ -243,8 +254,7 @@ def trash(args, session: str) -> int:
                 code = max(code, EXIT_PARTIAL)
                 continue
             except (TrashError, PccError) as e:
-                out(msg(f"沒有移動，原檔保留：{e}", f"Not moved, the original is kept: {e}"))
-                record("failed", target.path, note=str(e))
+                kept(e)
                 code = max(code, EXIT_PARTIAL)
                 continue
             # 垃圾桶和原本在同一個磁碟，清空前不會釋放空間，所以 bytesFreed 是 0

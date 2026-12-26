@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-from .allowlist import KNOWN, lookup
+from .allowlist import KNOWN, exact, lookup
 from .common import IS_MAC, env_path, norm
 from .ctx import Ctx
 from .fsutil import fold
@@ -78,8 +78,8 @@ def dev_tool_entries(ctx: Ctx, queries: bool) -> list[Entry]:
     cargo = env_path("CARGO_HOME") or os.path.join(home, ".cargo")
     gradle = env_path("GRADLE_USER_HOME") or os.path.join(home, ".gradle")
     hf = env_path("HF_HOME") or os.path.join(xdg_cache, "huggingface")
-    hf_note = msg("之後用到時要重新下載（模型可能很大；有些模型要重新登入或取得授權）。也可以用 hf cache 指令選擇要刪的模型",
-                  "downloaded again when needed (models can be large; some need sign-in or approval). The hf cache command can delete selected models")
+    hf_note = msg("之後用到時要重新下載（模型可能很大；有些模型要重新登入或取得授權）。也可以用 hf cache 指令選擇要刪的模型。不要單獨清 hub/blobs：它是各模型共用的，其他模型也會要重新下載",
+                  "downloaded again when needed (models can be large; some need sign-in or approval). The hf cache command can delete selected models. Do not clear hub/blobs alone: it is shared, so other models would be downloaded again too")
     e = [
         Entry("pip", msg("pip 快取", "pip cache"), pick("pip", env_path("PIP_CACHE_DIR"), os.path.join(cache, "pip")), "A", "pip cache purge"),
         Entry("uv", msg("uv 快取", "uv cache"), pick("uv", env_path("UV_CACHE_DIR"), os.path.join(xdg_cache, "uv")), "A",
@@ -183,7 +183,7 @@ def leftovers(ctx: Ctx, known: list[str]) -> list[Entry]:
             for q, rel in _deeper(ctx, p, n, std):
                 if any(k == q or k.startswith(q + "/") for k in known):
                     continue
-                k = lookup((*std, *fold(rel).split("/")))
+                k = lookup((*std, *exact(rel).split("/")))
                 label = msg(f"{rel} 的快取", f"{rel} cache") + (msg(f"（{app}）", f" ({app})") if app else "")
                 i = f"other:{os.path.relpath(r, home)}/{rel}"
                 if k and not k.env:
@@ -200,8 +200,8 @@ def leftovers(ctx: Ctx, known: list[str]) -> list[Entry]:
 
 def _deeper(ctx: Ctx, path: str, name: str, std: tuple) -> list[tuple[str, str]]:
     """名單裡的位置還要再往下一層時（google/Chrome、mozilla/firefox、huggingface/hub 等），把裡面的資料夾分開列。"""
-    here = (*std, fold(name))
-    vendor = here[-1] == "google" or any(len(p) > len(here) and p[:len(here)] == here for k in KNOWN for p in k.paths)
+    here = (*std, exact(name))
+    vendor = fold(name) == "google" or any(len(p) > len(here) and p[:len(here)] == here for k in KNOWN for p in k.paths)
     kids = _names(ctx.real(path)) if vendor else []
     return [(os.path.join(path, x), f"{name}/{x}") for x in kids] or [(path, name)]
 

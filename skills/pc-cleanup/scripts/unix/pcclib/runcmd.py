@@ -74,7 +74,7 @@ class Runner:
         return None
 
     def run(self, argv: list[str], timeout: float = 20, env: dict | None = None) -> CmdResult:
-        """執行一個唯讀的查詢。argv[0] 是程式名稱（依 PATH 找）或絕對路徑。逾時只結束這裡自己啟動的程序。"""
+        """執行一個唯讀的查詢。argv[0] 是程式名稱（依 PATH 找）或絕對路徑。逾時或中斷時只結束這裡自己啟動的程序。"""
         exe = argv[0] if argv[0].startswith("/") else self.find(argv[0])
         if not exe:
             why = "not-allowed" if any(x["Name"] == argv[0] for x in self.skipped) else "not-found"
@@ -88,7 +88,7 @@ class Runner:
             return CmdResult(None, reason="not-found" if isinstance(e, FileNotFoundError) else "error", err=str(e))
         try:
             o, e = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as x:  # 指令在自己的 session 裡，收不到 Ctrl+C
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
@@ -96,5 +96,7 @@ class Runner:
             p.wait()
             for s in (p.stdout, p.stderr):
                 s.close()
+            if isinstance(x, KeyboardInterrupt):
+                raise
             return CmdResult(None, reason="timeout")
         return CmdResult(p.returncode, os.fsdecode(o), os.fsdecode(e))

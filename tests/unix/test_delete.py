@@ -18,6 +18,7 @@ from pcclib.common import PccError
 from pcclib.fsutil import Mount, MountTable
 from pcclib.guard import CLEAR, Guard, Target
 from pcclib.procs import Proc
+from pcclib.runcmd import Runner
 
 
 class ClearFolder(Base):
@@ -358,6 +359,106 @@ class Race(Base):
         self.assertEqual(code, 1)
         self.assertEqual(self.actions()[0]["result"], "partial")
         self.assertGreater(self.actions()[0]["bytesFreed"], 0)
+
+
+class Interrupted(Base):
+    """真的動手之前收到中斷：什麼都不能刪、不能搬，結束代碼 130。訊號在指定的函式被呼叫時送出，不靠計時。"""
+
+    def setUp(self):
+        super().setUp()
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+            signal.signal(s, signal.SIG_DFL)
+        interrupt.install()
+
+    def check(self, where: str, nth: int, send, commands=("clear-folder", "clean-old-files", "trash"), modes=((), ("--apply",))) -> None:
+        """第 nth 次呼叫 where 時執行 send(訊號)，再照常做完那個函式。"""
+        module, _, name = where.rpartition(".")
+        owner = sys.modules.get(module) or getattr(sys.modules[module.rpartition(".")[0]], module.rpartition(".")[2])
+        real = getattr(owner, name)
+        for command in commands:
+            for mode in modes:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    with self.subTest(command, where=where, nth=nth, mode=mode, sig=sig):
+                        for n in "abc":
+                            self.file(".cache/pip/" + n)
+                        before, logged, calls = self.tree(self.path(".cache")), len(self.actions(True)), []
+
+                        def hook(*a, sig=sig, calls=calls, **kw):
+                            calls.append(1)
+                            if len(calls) == nth:
+                                send(sig)
+                            return real(*a, **kw)
+
+                        with mock.patch(where, hook), mock.patch("pcclib.delete.time.time", return_value=time.time() + 30 * 86400):
+                            code, out, err = self.cmd(command, "--path", self.path(".cache/pip"), *mode)
+                        self.assertGreaterEqual(len(calls), nth)
+                        self.assertEqual(code, 130, out + err)
+                        self.assertEqual(self.tree(self.path(".cache")), before)
+                        self.assertNotIn("Dry run", out)
+                        self.assertNotIn("done", [a["result"] for a in self.actions(True)[logged:]])
+
+    @staticmethod
+    def send(sig) -> None:
+        os.kill(os.getpid(), sig)
+
+    def test_while_estimating(self):
+        self.check("pcclib.delete.Sweep.account", 2, self.send, ("clear-folder", "clean-old-files"))
+        self.check("pcclib.trash.measure", 1, self.send, ("trash",))
+
+    def test_estimate_cut_short_is_not_shown(self):
+        self.file(".cache/pip/a")
+        with mock.patch("pcclib.delete.interrupt.hit", return_value=True):
+            code, out, _ = self.cmd("clear-folder", "--path", self.path(".cache/pip"))
+        self.assertEqual((code, out), (130, ""))
+
+    def test_while_checking(self):
+        self.check("pcclib.guard.find_nested", 1, self.send)
+        self.check("pcclib.guard.Guard._profile_reason", 1, self.send)
+        self.check("pcclib.delete.list_procs", 1, self.send)
+
+    def test_while_checking_again_before_the_real_thing(self):
+        self.check("pcclib.guard.find_nested", 2, self.send, modes=(("--apply",),))
+
+    def test_swallowed_exception_is_not_forgotten(self):
+        """例外剛好在 __del__ 裡丟出：Python 只印出來就繼續。之後仍然不能開始刪除或搬移。"""
+        class Quiet:
+            def __init__(self, sig):
+                self.sig = sig
+
+            def __del__(self):
+                os.kill(os.getpid(), self.sig)
+                for _ in range(100):  # 讓處理常式一定在這裡面執行
+                    pass
+
+        seen = []
+        with mock.patch("sys.unraisablehook", lambda x: seen.append(x.exc_type)):
+            self.check("pcclib.guard.find_nested", 1, Quiet)
+            self.check("pcclib.delete.list_procs", 1, Quiet)
+            self.check("pcclib.guard.find_nested", 2, Quiet, modes=(("--apply",),))
+        self.assertEqual(set(seen), {KeyboardInterrupt})
+
+    def test_just_before_the_move(self):
+        """已經開始準備搬（建立 .trashinfo、寫 pending）才收到：不搬、收掉 .trashinfo，pending 有對應的結果。"""
+        for where in ("pcclib.trash._open_own_dir", "pcclib.trash._absent"):
+            self.check(where, 1, self.send, ("trash",), (("--apply",),))
+        self.assertEqual({a["result"] for a in self.actions()}, {"failed"})
+        self.assertIn("Interrupted", self.actions()[-1]["note"])
+        base = trash.trash_dir()
+        self.assertEqual([f for _d, _s, files in os.walk(base) for f in files], [])
+
+    def test_while_waiting_for_a_command(self):
+        """等外部指令時收到中斷：不能當成指令失敗就繼續，也不能把指令留在背景。"""
+        real, started = subprocess.Popen.communicate, []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            def wait(p, *a, sig=sig, **kw):
+                started.append(p)
+                self.send(sig)
+                return real(p, *a, **kw)
+
+            with self.subTest(sig), mock.patch("subprocess.Popen.communicate", wait), self.assertRaises(KeyboardInterrupt):
+                Runner(MountTable.load()).run(["/bin/sh", "-c", "exec sleep 60"])
+        self.assertEqual([p.returncode for p in started], [-signal.SIGKILL] * 2)
 
 
 class CleanOldFiles(Base):

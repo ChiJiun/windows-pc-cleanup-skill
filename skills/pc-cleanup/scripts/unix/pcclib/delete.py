@@ -163,6 +163,8 @@ def sweep(target: Target, mounts: MountTable, apply: bool, cut: float | None = N
     finally:
         for f in stack:
             os.close(f.fd)
+    if res.interrupted and not apply:  # 算到一半的數字不能當成估計，更不能接著刪除
+        raise KeyboardInterrupt
     return res
 
 
@@ -250,6 +252,8 @@ def _run(args, session: str, purpose: str, label: str, action: str, command: str
         if args.apply:
             log_action(session, category, action, target.path, command, result="skipped", note=msg(f"程式執行中：{text}", f"App running: {text}"))
         return EXIT_RUNNING
+    if interrupt.hit():
+        raise KeyboardInterrupt
     if not args.apply:
         _dry_run_note()
         return EXIT_OK

@@ -14,7 +14,8 @@ Flatpak、snap 與 macOS 沙盒裡的位置會換算成標準位置（~/.cache/�
 檢查的對象依序是：使用者給的字串、解析連結後的實際位置、經由其他掛載點的別名；環境變數（XDG_CONFIG_HOME 等）或連結把資料夾
 搬到別處時，換算回標準位置再查一次；最後用裝置與 inode 編號比對受保護的資料夾，擋下大小寫、Unicode、firmlink 造成的別名。
 
-比對名稱時一律不分大小寫與 Unicode 組合方式，在大小寫有別的 Linux 上會多擋一些，這是刻意的。
+拒絕規則比對名稱時一律不分大小寫與 Unicode 組合方式，在大小寫有別的 Linux 上會多擋一些，這是刻意的。
+永久刪除的名單相反，不分大小寫會多放行：Linux 上要大小寫完全相同才算在名單裡（allowlist.exact），macOS 維持不分。
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
-from .allowlist import ALWAYS_REBUILT, NOT_REBUILDABLE, covers, lookup, rest_below
+from .allowlist import ALWAYS_REBUILT, NOT_REBUILDABLE, covers, exact, lookup, rest_below
 from .artifacts import match, rules
 from .common import IS_MAC, PccError, env_path, home_dir, norm, printable
 from .fsutil import MountTable, ResolveError, WalkStats, fold, is_under, resolve_local, walk
@@ -36,7 +37,7 @@ from .runcmd import Runner
 CLEAR, OLD, TRASH = "clear", "old", "trash"
 CHECK_SECONDS = 60   # 往裡面找不能動的東西最多花多久；沒找完就拒絕
 
-# ---- 名單（全部用 fold 後的小寫比對） ----
+# ---- 拒絕規則與 trash 的位置（全部用 fold 後的小寫比對） ----
 
 # 根目錄底下的系統資料夾：本身與底下都不能動（/lib、/lib64 等用開頭比對）
 SYSTEM_TOP = {"usr", "etc", "bin", "sbin", "boot", "opt", "var", "sys", "proc", "dev", "run", "root", "srv", "snap", "nix", "gnu", "init",
@@ -143,8 +144,8 @@ class Target:
     notes: list = field(default_factory=list)   # 不拒絕、但要告訴使用者的事
 
 
-def _parts(path: str) -> tuple[str, ...]:
-    p = tuple(fold(x) for x in path.split("/") if x)
+def _parts(path: str, key=fold) -> tuple[str, ...]:
+    p = tuple(key(x) for x in path.split("/") if x)
     # macOS：/System/Volumes/Data/Users 就是 /Users；/private/var 就是 /var
     if p[:3] == ("system", "volumes", "data"):
         p = p[3:]
@@ -173,13 +174,14 @@ def _standard(r: tuple) -> tuple:
         return base + r[4:] if base else r[3:]
     if r[0] == "snap" and len(r) > 3:
         return r[3:]
-    if r[:2] == ("library", "containers") and r[3:4] == ("data",):
+    # 名單在 Linux 用原本的大小寫比對，所以兩種寫法都要認得
+    if r[:2] in (("library", "containers"), ("Library", "Containers")) and r[3:4] in (("data",), ("Data",)):
         return r[4:]
-    return r[3:] if r[:2] == ("library", "group containers") else ()
+    return r[3:] if r[:2] in (("library", "group containers"), ("Library", "Group Containers")) else ()
 
 
 def _cache_area(r: tuple) -> bool:
-    """r（標準位置）是不是在放快取的地方。只代表 trash 可以處理，不代表可以重建；能不能永久刪除看 allowlist.lookup。"""
+    """r（標準位置）是不是在放快取的地方。只代表 trash 可以處理，不代表可以重建；能不能永久刪除看 Guard.is_known。"""
     if r[:1] == (".cache",):
         return len(r) > 1
     if r[:2] in (("library", "caches"), ("library", "logs")):
@@ -188,7 +190,7 @@ def _cache_area(r: tuple) -> bool:
         return _app_cache(r[1:])
     if r[:2] == ("library", "application support"):
         return _app_cache(r[2:])
-    return lookup(r) is not None
+    return False
 
 
 def _app_cache(r: tuple) -> bool:
@@ -238,6 +240,8 @@ class Guard:
                 if f.strip("/") and f not in self.homes:
                     self.homes.append(f)
         self.home_parts = [_parts(h) for h in self.homes]
+        self.exact_homes = [_parts(h, exact) for h in self.homes]
+        self.exact_aliases: list[tuple[tuple, tuple]] = []   # 可以當成白名單的 aliases，比對鍵是 exact
         self.extra_personal = [p for h in self.homes for p in _user_dirs(h)]
         self.sessions = [_parts(s) for s in ([session, os.path.realpath(session)] if session else [])]
         self.aliases = self._find_aliases()
@@ -252,21 +256,26 @@ class Guard:
         """
         found = [(env_path(k), canon) for k, canon in ENV_ALIASES]
         for h in self.homes:
-            found += [(os.path.join(h, *rel.split("/")), tuple(fold(rel).split("/"))) for rel in LINKED]
+            found += [(os.path.join(h, *rel.split("/")), tuple(rel.split("/"))) for rel in LINKED]
         res = []
-        for path, canon in found:
+        for path, name in found:
             if not path:
                 continue
+            canon = tuple(map(fold, name))
             forms = [path]
             try:
                 forms.append(resolve_local(path, self.mounts))
             except (ResolveError, KeyError):
                 pass
-            for p in map(_parts, forms):
+            for form in forms:
+                p = _parts(form)
                 own = any(p == hp + canon for hp in self.home_parts)
                 if not p or own or any(hp[:len(p)] == p for hp in self.home_parts) or any(p == a[0] and canon == a[1] for a in res):
                     continue
-                res.append((p, canon, "cache" in p[-1] or p[-1] == "deriveddata"))
+                trusted = "cache" in p[-1] or p[-1] == "deriveddata"
+                res.append((p, canon, trusted))
+                if trusted:
+                    self.exact_aliases.append((_parts(form, exact), tuple(map(exact, name))))
         return res
 
     def _forms(self, p: tuple) -> list[tuple[tuple, bool]]:
@@ -427,16 +436,23 @@ class Guard:
     # ---- 2. 白名單 ----
 
     @staticmethod
-    def _any_name(p: tuple) -> bool:
-        return any(x in ALWAYS_REBUILT for x in p)
+    def _any_name(path: str) -> bool:
+        return any(x in ALWAYS_REBUILT for x in _parts(path, exact))
 
     def _is_temp(self, p: tuple) -> bool:
         return not any(_under(p, hp) for hp in self.home_parts) and (p[0] == "tmp" or p[:2] in (("var", "tmp"), ("var", "folders")))
 
+    def _listed(self, path: str) -> bool:
+        """在 allowlist.KNOWN 裡。換算方式和 _forms 相同，但名稱用 exact 比對。"""
+        p = _parts(path, exact)
+        homes = [hp for hp in self.exact_homes if _under(p, hp)]
+        res = [p[len(max(homes, key=len)):]] if homes else []
+        res += [canon + p[len(base):] for base, canon in self.exact_aliases if _under(p, base)]
+        return any(lookup(r) or lookup(_standard(r)) for r in res if r)
+
     def is_known(self, path: str) -> bool:
         """在可以永久刪除的名單裡，或是系統暫存。"""
-        p = _parts(path)
-        return self._any_name(p) or self._is_temp(p) or any(trusted and lookup(r) is not None for r, trusted in self._forms(p))
+        return self._any_name(path) or self._is_temp(_parts(path)) or self._listed(path)
 
     def is_cache(self, path: str) -> bool:
         """在放快取或暫存的地方（不一定認得、不一定能重建）。"""
@@ -451,7 +467,7 @@ class Guard:
                            "not in the list of known caches, so it may not be rebuildable and is not deleted permanently. The user should check which app it belongs to; if it is not needed, use trash")
             return msg("不在已知的快取或暫存位置，不能永久刪除；專案的產物或個人檔案改用 trash，其他請使用者自己處理",
                        "not in a known cache or temp location, so it cannot be deleted permanently; use trash for project artifacts or personal files, and let the user handle anything else")
-        if not self._any_name(_parts(path)):
+        if not self._any_name(path):
             q = os.path.dirname(path)
             while True:
                 if is_git_repo(q):
@@ -601,7 +617,8 @@ class Guard:
         if self._is_temp(p):
             stop = 1 if p[0] == "tmp" else 2 if p[1] == "tmp" else 5   # 暫存資料夾本身：裡面的散檔和這個項目無關
         else:
-            areas = [r for r, _t in self._forms(p) if _cache_area(r)]
+            listed = self._listed(path)
+            areas = [r for r, _t in self._forms(p) if listed or _cache_area(r)]
             # 設定資料夾裡的固定快取名稱（例如 Default/Code Cache）旁邊本來就是設定檔
             if not areas or any(r[0] == ".config" or r[:2] == ("library", "application support") for r in areas):
                 return None

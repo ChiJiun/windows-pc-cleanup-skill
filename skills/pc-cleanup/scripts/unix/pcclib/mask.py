@@ -55,6 +55,8 @@ _PROG_SSHPASS = _prog("sshpass")
 _PROG_SQLCMD = _prog("sqlcmd|osql|bcp")
 _PROG_REDIS = _prog("redis-cli")
 _PROG_CURL = _prog("curl")
+_CURL_E = re.compile(r"""(?<![\w-])(-[0-46aBfgGiIjJklLnNOpqRsSvVZ#]{0,12}E\s*|--(?:proxy-)?cert(?:\s+|=))"""   # 憑證:密碼；檔名裡的冒號寫成 \:
+                     r"""(?:("(?:\\.|[^"\\:])+:)[^"]*|('(?:\\.|[^'\\:])+:)[^']*|((?:\\.|[^\s"'\\:])+:)[^\s"']+)""")
 _CURL_B = re.compile(r"(?<![\w-])(-[0-46aBfgGiIjJklLnNOpqRsSvVZ#]{0,12}b\s*)(?:" + _VAL + ")")
 _PROG_LDAP = _prog(r"ldap[a-z]+")
 _LDAP_W = re.compile(r"(?<![\w-])(-w\s*)(?:" + _VAL + ")")
@@ -62,6 +64,10 @@ _PROG_SMB = _prog(r"smb[a-z]+|rpcclient|net|winexe")
 _SMB_U = re.compile(r"""(?<![\w-])(?P<pre>-U\s*|--user(?:\s+|=))(?:"(?P<d>[^"%]+)%[^"]*|'(?P<s>[^'%]+)%[^']*|(?P<u>[^\s"'%]+)%[^\s"']+)""")
 _PROG_OPENSSL = _prog("openssl")
 _OPENSSL_K = re.compile(r"(?<![\w-])(-(?:[kK]|pass|passin|passout)\s+)(?:" + _VAL + ")")
+_PROG_ZIP = _prog(r"zip|unzip|mosquitto_(?:pub|sub|rr)")
+_ZIP_P = re.compile(r"(?<![\w-])(-[A-Za-z0-9]{0,12}P\s*)(?:" + _VAL + ")")   # 可以和其他旗標寫在一起：zip -rP 密碼
+_PROG_RDP = _prog(r"[\w-]*freerdp[\w-]*")
+_RDP_P = re.compile(r"""(?:(?<=")(/(?:p|gp|pth):)[^"]*|(?<=')(/(?:p|gp|pth):)[^']*|(?<!\S)(/(?:p|gp|pth):)(?:""" + _VAL + "))")
 
 
 def _user_pass(m: re.Match) -> str:
@@ -137,12 +143,17 @@ def mask_secrets(s: str, loose: bool = False) -> str:
     if _PROG_CURL.search(full):
         s = _CURL_U.sub(_user_pass, s)
         s = _CURL_B.sub(r"\1***", s)
+        s = _CURL_E.sub(lambda m: m.group(1) + (m.group(2) or m.group(3) or m.group(4)) + "***", s)
     if _PROG_LDAP.search(full):
         s = _LDAP_W.sub(r"\1***", s)
     if _PROG_SMB.search(full):
         s = _SMB_U.sub(lambda m: m.group("pre") + ('"' + m.group("d") if m.group("d") else "'" + m.group("s") if m.group("s") else m.group("u")) + "%***", s)
     if _PROG_OPENSSL.search(full):
         s = _OPENSSL_K.sub(r"\1***", s)
+    if _PROG_ZIP.search(full):
+        s = _ZIP_P.sub(r"\1***", s)
+    if _PROG_RDP.search(full):
+        s = _RDP_P.sub(lambda m: (m.group(1) or m.group(2) or m.group(3)) + "***", s)
     return s
 
 

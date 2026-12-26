@@ -38,6 +38,11 @@ MASK = [
     ("openssl enc -aes-256-cbc -k hunter2pw -in a", "hunter2pw"), ("openssl enc -aes-256-cbc -K 00112233aabb -iv 0 -in a", "00112233aabb"), ("openssl rsa -passin pass:hunter2pw -in k", "hunter2pw"),
     ("npm publish --otp 123456", "123456"), ("npm publish --otp=123456", "123456"), ("curl https://b.s3.amazonaws.com/k?X-Amz-Date=1&X-Amz-Signature=abcdef0123&x=1", "abcdef0123"),
     ("curl https://d.cloudfront.net/k?Signature=abcdef0123&x=1", "abcdef0123"), ("git clone https://bob:p@ss9word@host/x", "ss9word"), ("psql postgres://bob:a@b@cSECRET@db:5432/x", "cSECRET"),
+    ("zip -r -P hunter2pw a.zip d", "hunter2pw"), ("zip -rP hunter2pw a.zip d", "hunter2pw"), ("/usr/bin/unzip -Phunter2pw a.zip", "hunter2pw"), ('unzip -P "hunter 2pw" a.zip', "hunter 2pw"),
+    ("mosquitto_pub -h h -u bob -P hunter2pw -t a -m b", "hunter2pw"), ("mosquitto_sub -P 12345 -t a", "12345"), ("xfreerdp /u:bob /p:hunter2pw /v:h", "hunter2pw"), ("xfreerdp3 /v:h '/p:hunter 2pw'", "hunter 2pw"),
+    ('/usr/bin/sdl-freerdp /p:"hunter 2pw" /v:h', "hunter 2pw"), ("wlfreerdp /gp:hunter2pw /pth:0123abcd /v:h", "hunter2pw"), ("wlfreerdp /gp:hunter2pw /pth:0123abcd /v:h", "0123abcd"),
+    ("curl -E c.pem:hunter2pw https://x", "hunter2pw"), ("curl -sE c.pem:hunter2pw https://x", "hunter2pw"), ("curl --cert /a/c.pem:hunter2pw https://x", "hunter2pw"), ("curl --proxy-cert=c.pem:hunter2pw https://x", "hunter2pw"),
+    ("curl -E 'a\\:b.pem:hunter 2pw' https://x", "hunter 2pw"),
     ("sshpass -p 123456 ssh h", "123456"), ("/usr/bin/sshpass -p 8080 ssh -p 22 h", "8080"), ("sshpass -p123456 ssh h", "123456"),
 ]
 KEEP = [
@@ -45,6 +50,7 @@ KEEP = [
     "gcc -pthread -pipe -p8080 a.c", "tool -p8080", "mysql -u root db", "mysql -P3306 -h host db", "docker run -u 1000:1000 img", "git push -u origin main", "tool -u https://host:8080/x", "curl -u bob https://x",
     "tool -ufoo:bar", 'git commit -m "first pass at parser"', "tool --bypass cache", "compass run x", "cd /dev/pass store", "tool --passes 3", 'ffmpeg -i a.mp4 -pass 1 -af "highpass=f=200, lowpass=f=3000" out.mp4', "x264 --pass 2 in.y4m",
     "curl -o b https://x/-b", "grep -w word file", "git log -k x", "docker run -w /app img", "tool -b value", "ssh -b 10.0.0.1 h", "openssl s_client -connect h:443 -key k.pem", "smbclient -U bob //srv/share", "curl https://medium.com/@bob/x",
+    "zip -r a.zip Photos -x b", "unzip -o a.zip -d /x/P", "mosquitto_pub -p 1883 -t a/P -m b", "xfreerdp /u:bob /v:h:3389 /port:3389", "tool /p:value", "curl -E c.pem --key k.pem https://x", "curl --cert-type P12 https://x:8080/a", "ssh -E log:file h",
     "tool --path /x --pattern abc", "tool task-0123456789-0123456789-abc", "tool design=abc", "python -m pip install passlib", "git format-patch -1", "tool sk-short", "tool ghp_short",
     "7z a a.7z -mx9 path/file", "rar a -r a.rar path", "redis-cli -h host ping", "tool -a value", "curl -sSu bob https://x", "curl -sSLo out.txt https://x:8080/a", "tar -xvu a:b", "tool --author bob", 'grep -P "a+b" file', "tool -P 5432",
 ]
@@ -91,7 +97,7 @@ class MaskSecrets(Base):
     def test_argv_boundaries_mask_values_with_spaces(self):
         """/proc/<pid>/cmdline 保留參數邊界：值裡有空白、引號時整段都要遮。"""
         for argv in (["tool", "--password", "aa SECRETX bb"], ["tool", "--password=aa SECRETX bb"], ["tool", "--password", 'aa" SECRETX bb'], ["tool", "PASSWORD=it's SECRETX x"],
-                     ["mysql", "-p", "aa SECRETX"], ["curl", "-u", "bob:aa SECRETX"], ["smbclient", "//s/x", "-U", "bob%aa SECRETX"], ["curl", "-b", "a=b; c=SECRETX"], ["ldapsearch", "-w", "aa SECRETX"], ["openssl", "enc", "-k", "aa SECRETX"], ["curl", "-H", "Authorization: Bearer SECRETX"], ["curl", "-H", "Cookie: a=b; c=SECRETX"], ["tool", "--token", "line1\nSECRETX"]):
+                     ["mysql", "-p", "aa SECRETX"], ["curl", "-u", "bob:aa SECRETX"], ["smbclient", "//s/x", "-U", "bob%aa SECRETX"], ["curl", "-b", "a=b; c=SECRETX"], ["ldapsearch", "-w", "aa SECRETX"], ["openssl", "enc", "-k", "aa SECRETX"], ["zip", "-P", "aa SECRETX", "a.zip"], ["xfreerdp", "/p:aa SECRETX"], ["curl", "-E", "my c.pem:aa SECRETX"], ["curl", "-H", "Authorization: Bearer SECRETX"], ["curl", "-H", "Cookie: a=b; c=SECRETX"], ["tool", "--token", "line1\nSECRETX"]):
             with self.subTest(argv):
                 self.assertNotIn("SECRETX", mask.protect_command(argv))
         self.assertEqual(mask.protect_command(["tool", "--name", "a b", "--x=1"]), 'tool --name "a b" --x=1')

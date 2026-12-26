@@ -1,6 +1,7 @@
 """中斷訊號（Ctrl+C、kill、關掉終端機）。
 
-平常收到就丟出 KeyboardInterrupt。hold() 裡面只記下來：刪除或搬移途中由迴圈自己檢查並停下，確保「已經做了的」一定算進去、寫進紀錄。
+平常收到就記下來並丟出 KeyboardInterrupt。hold() 裡面只記下來：刪除或搬移途中由迴圈自己檢查並停下，確保「已經做了的」一定算進去、寫進紀錄。
+刪除與搬移都在 hold() 裡，進去之前收到過中斷就不能開始：例外可能被吞掉（例如剛好在 __del__ 裡丟出，Python 只會印出來），記號不會。
 """
 from __future__ import annotations
 
@@ -12,9 +13,9 @@ _held, _hit = 0, False
 
 def _handler(_sig, _frame) -> None:
     global _hit
+    _hit = True
     if not _held:
         raise KeyboardInterrupt
-    _hit = True
 
 
 def install() -> None:
@@ -35,6 +36,8 @@ def hold():
     global _held
     _held += 1
     try:
+        if _hit:
+            raise KeyboardInterrupt
         yield
     finally:
         _held -= 1

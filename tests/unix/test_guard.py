@@ -220,6 +220,26 @@ class Rules(Base):
         # 「é」的兩種寫法是同一個名稱
         self.assertEqual(g._parts("/x/caf\u00e9"), g._parts("/x/cafe\u0301"))
 
+    def test_listed_names_must_match_exactly_on_linux(self):
+        """Linux 上大小寫不同就是別的資料夾，不能算在永久刪除的名單裡；macOS 的磁碟通常不分大小寫，維持不分。"""
+        for rel in (".cache/PIP", ".cache/Pip/x", ".CACHE/pip", ".config/claude/Cache", ".config/claude/cache", ".config/Claude/cache", ".config/Slack/cache", ".config/google-chrome/default/Cache", ".config/discord/partitions/a/Cache",
+                    ".cache/HuggingFace/hub", ".Yarn/berry/cache", "projects/app/__PYCACHE__", "projects/.Mypy_cache", ".var/app/org.x.App/cache/PIP", "snap/app/common/.cache/Pip"):
+            for purpose in (g.CLEAR, g.OLD):
+                with self.subTest(rel, purpose=purpose):
+                    self.assertEqual(self.reason(self.path(rel), purpose) is None, IS_MAC)
+        # 大小寫不同的 __PYCACHE__ 也不能跳過「在 git 專案裡」的檢查
+        os.makedirs(self.path(".cache/pip/.git"))
+        self.assertIsNotNone(self.reason(self.path(".cache/pip/__PYCACHE__")))
+        # 環境變數指到的位置一樣要完全相同
+        with mock.patch.dict(os.environ, XDG_CACHE_HOME=self.path("xcache")):
+            x = g.Guard(MountTable.load())
+        self.assertTrue(x.is_known(self.path("xcache/pip")))
+        self.assertEqual(x.is_known(self.path("xcache/PIP")), IS_MAC)
+        self.assertEqual(x.is_known(self.path("XCACHE/pip")), IS_MAC)
+        # 拒絕規則仍然不分大小寫
+        for rel in (".cache/RCLONE", ".CACHE/uv", ".cache/JETBRAINS"):
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.TRASH), rel)
+
     def test_macos_aliases_of_the_same_place(self):
         for pre in ("/System/Volumes/Data", ""):
             self.assertIsNotNone(self.g.rule_reason(pre + self.home, g.TRASH))

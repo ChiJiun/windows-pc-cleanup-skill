@@ -1,0 +1,95 @@
+name: Unix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # setup-python 沒有給 Ubuntu 26.04（目前的 ubuntu-latest）用的 3.9，所以 3.9 用 24.04
+        include:
+          - { os: ubuntu-latest, python: '3.14' }
+          - { os: ubuntu-24.04, python: '3.9' }
+          - { os: macos-latest, python: '3.14' }
+          - { os: macos-latest, python: '3.9' }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 單元測試（假的家目錄，只碰暫存資料夾）
+        run: |
+          python --version
+          python -W error::ResourceWarning -m unittest discover -s tests/unix -t tests/unix -v
+      - name: 每一支唯讀掃描都在 runner 上跑一次
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          pcc() { python skills/pc-cleanup/scripts/unix/pc_cleanup.py "$@"; }
+          for lang in en zh-TW; do
+            s="$(pcc new-session --root "$root" --lang "$lang")"
+            for c in scan-overview scan-cleanup-targets scan-system-items scan-startup scan-memory health-check; do
+              echo "::group::$c ($lang)"; pcc "$c" --session-dir "$s"; echo "::endgroup::"
+            done
+            echo "::group::scan-dev-artifacts ($lang)"; pcc scan-dev-artifacts --session-dir "$s" --max-seconds 60; echo "::endgroup::"
+            echo "::group::scan-large-items ($lang)"; pcc scan-large-items --session-dir "$s" --max-seconds 60; echo "::endgroup::"
+            pcc measure-free
+            pcc build-report --session-dir "$s"
+            for f in "$s"/*.json; do python -m json.tool "$f" > /dev/null; echo "OK $(basename "$f")"; done
+          done
+      - name: 平台指令的輸出格式和解析方式相符
+        run: python tests/unix/check_platform.py
+      - name: 在暫存資料夾裡實際清理一次（--apply）
+        run: |
+          set -euo pipefail
+          work="$(cd "$(mktemp -d)" && pwd -P)"
+          export HOME="$work/home"
+          mkdir -p "$HOME/.cache/pip/sub" "$HOME/Downloads"
+          head -c 1000000 /dev/zero > "$HOME/.cache/pip/sub/a"
+          echo keep > "$HOME/Downloads/keep.txt"
+          echo old > "$HOME/Downloads/old.txt"
+          ln -s "$HOME/Downloads" "$HOME/.cache/pip/link"
+          pcc() { python skills/pc-cleanup/scripts/unix/pc_cleanup.py "$@"; }
+          s="$(pcc new-session --lang zh-TW)"
+          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/pip"
+          test -f "$HOME/.cache/pip/sub/a"
+          pcc clear-folder --session-dir "$s" --path "$HOME/.cache/pip" --apply
+          test -z "$(ls -A "$HOME/.cache/pip")"
+          test -f "$HOME/Downloads/keep.txt"
+          pcc trash --session-dir "$s" --path "$HOME/Downloads/old.txt" --apply
+          test ! -e "$HOME/Downloads/old.txt"
+          code=0; pcc clear-folder --session-dir "$s" --path "$HOME/Downloads" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/Downloads/keep.txt"
+          mkdir -p "$HOME/Dropbox/work" "$HOME/.config/mozilla/firefox/ab.default"
+          echo keep > "$HOME/Dropbox/work/report.txt"
+          code=0; pcc trash --session-dir "$s" --path "$HOME/Dropbox/work/report.txt" --path "$HOME/.config/mozilla/firefox/ab.default" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/Dropbox/work/report.txt"
+          test -d "$HOME/.config/mozilla/firefox/ab.default"
+          # 名單外的快取不能永久刪除，只能丟垃圾桶；瀏覽器設定檔連垃圾桶都不行
+          mkdir -p "$HOME/.cache/some-app" "$HOME/.cache/my-bot/profile"
+          echo x > "$HOME/.cache/some-app/a"
+          echo keep > "$HOME/.cache/my-bot/profile/Local State"
+          code=0; pcc clear-folder --session-dir "$s" --path "$HOME/.cache/some-app" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/.cache/some-app/a"
+          pcc trash --session-dir "$s" --path "$HOME/.cache/some-app" --apply
+          test ! -e "$HOME/.cache/some-app"
+          code=0; pcc trash --session-dir "$s" --path "$HOME/.cache/my-bot" --apply || code=$?
+          test "$code" = 2
+          test -f "$HOME/.cache/my-bot/profile/Local State"
+          pcc build-report --session-dir "$s"
+          cat "$s/actions.jsonl"

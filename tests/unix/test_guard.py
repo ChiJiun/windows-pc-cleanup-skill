@@ -380,6 +380,11 @@ class RealFiles(Base):
         self.file(".cache/uv/a")
         os.symlink(self.path(".cache/uv"), self.path(".cache/yarn"))
         self.assertIn("uv cache clean", self.refused(self.path(".cache/yarn")))
+        # 單一檔案：上層是連結，實際在不能重建的位置
+        self.file(".cache/rclone/vfs/a")
+        os.makedirs(self.path("Downloads"))
+        os.symlink(self.path(".cache/rclone/vfs"), self.path("Downloads/r"))
+        self.assertIn("uploaded", self.refused(self.path("Downloads/r/a"), g.TRASH))
 
     @unittest.skipUnless(IS_LINUX, "Linux 才有 bind mount")
     def test_rules_apply_to_mount_aliases(self):

@@ -1,0 +1,237 @@
+"""清理前的安全檢查：每一條拒絕規則。"""
+from __future__ import annotations
+
+import os
+import unittest
+from unittest import mock
+
+from helper import IS_LINUX, IS_MAC, Base
+
+from pcclib import guard as g
+from pcclib.common import PccError
+from pcclib.fsutil import Mount, MountTable, parse_mountinfo
+
+SYSTEM = ["/", "/usr", "/usr/local", "/usr/local/share/cache", "/etc", "/etc/cache", "/bin", "/sbin", "/lib", "/lib64", "/libx32", "/var", "/var/cache", "/var/cache/apt/archives", "/var/log",
+          "/opt", "/opt/x/cache", "/boot", "/root", "/run", "/srv", "/proc", "/sys", "/dev", "/snap", "/nix/store", "/System", "/System/Library/Caches", "/Library", "/Library/Caches", "/Applications", "/Applications/X.app",
+          "/private", "/private/var", "/private/etc", "/private/var/db", "/private/var/folders", "/private/var/folders/ab", "/home", "/Users", "/mnt", "/media", "/Volumes", "/tmp", "/var/tmp", "/private/tmp",
+          "/System/Volumes/Data", "/System/Volumes/Data/usr", "/System/Volumes/Data/Library/Caches", "/USR", "/ETC/x"]
+PERSONAL = ["Documents", "Desktop", "Downloads", "Pictures", "Movies", "Music", "Videos", "Public", "Dropbox", "Dropbox (Personal)", "OneDrive", "OneDrive - Contoso", "Google Drive", "iCloud Drive", "文件", "下載"]
+SECRET = [".ssh", ".ssh/cache", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".password-store", ".config/gcloud", ".config/gh", ".local/share/keyrings", ".claude", ".codex", ".cache/keyring-ab12",
+          "Library/Keychains", "Library/Keychains/x", "Library/Mail", "Library/Messages", "Library/Cookies", "Library/Preferences", "Library/Application Support/MobileSync/Backup"]
+WHOLE = [".config", ".local", ".local/share", ".cache", ".var", ".var/app", ".mozilla", "snap", "Library", "Library/Caches", "Library/Application Support", "Library/Containers", "Library/Developer", "Library/LaunchAgents", "Library/Fonts"]
+BROWSER = [".config/google-chrome", ".config/google-chrome/Default", ".config/chromium", ".config/BraveSoftware/Brave-Browser", ".mozilla/firefox/ab.default", "Library/Application Support/Google/Chrome",
+           "Library/Application Support/Google/Chrome/Default", "Library/Application Support/Firefox/Profiles", "snap/firefox/common", ".var/app/org.mozilla.firefox", ".var/app/org.mozilla.firefox/data"]
+MANAGED = [".cache/uv", ".npm", ".npm/_cacache", ".cargo/registry/cache", ".rustup", ".gradle/caches", ".m2/repository", "go/pkg/mod", ".local/share/pnpm/store", "Library/pnpm/store",
+           "Library/Developer/CoreSimulator/Caches", "Library/Developer/Xcode/Archives", ".local/share/flatpak", "Library/Containers/com.docker.docker"]
+NOT_CACHE = ["projects", "projects/app", "projects/app/src/cache", "projects/app/node_modules", "projects/app/target", ".config/myapp", ".local/share/myapp", "Library/Application Support/MyApp"]
+OK_CLEAR = [".cache/pip", ".cache/google-chrome", ".cache/mozilla/firefox/ab.default/cache2", ".cache/huggingface/hub", ".config/google-chrome/Default/Code Cache", ".config/Code/CachedData", ".var/app/org.mozilla.firefox/cache",
+            "snap/firefox/common/.cache", "Library/Caches/Homebrew", "Library/Caches/Google/Chrome", "Library/Application Support/Code/CachedData", "Library/Developer/Xcode/DerivedData",
+            "Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Caches"]
+
+
+class Rules(Base):
+    """只看字串的規則：不需要真的有那個資料夾，兩個平台都驗證全部的規則。"""
+
+    def setUp(self):
+        super().setUp()
+        self.g = g.Guard(MountTable.load())
+
+    def reason(self, path, purpose=g.CLEAR):
+        return self.g.rule_reason(self.g.lexical(path), purpose) or (self.g.cache_reason(path) if purpose != g.TRASH else None)
+
+    def test_system_folders(self):
+        for p in SYSTEM:
+            for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                with self.subTest(p, purpose=purpose):
+                    self.assertIsNotNone(self.g.rule_reason(self.g.lexical(p), purpose))
+
+    def test_home_and_parents(self):
+        p = self.home
+        while p != "/":
+            for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                self.assertIsNotNone(self.g.rule_reason(p, purpose), p)
+            p = os.path.dirname(p)
+        self.assertIsNotNone(self.g.rule_reason("/home/someone-else", g.TRASH))
+        self.assertIsNotNone(self.g.rule_reason("/Users/someone-else", g.TRASH))
+
+    def test_personal_secret_and_whole_folders(self):
+        for rel in PERSONAL + SECRET + WHOLE:
+            for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                with self.subTest(rel, purpose=purpose):
+                    self.assertIsNotNone(self.g.rule_reason(self.path(rel), purpose))
+
+    def test_inside_personal_folders_only_trash_is_allowed(self):
+        for rel in ("Documents/a", "Downloads/x/cache", "Desktop/.cache", "OneDrive - Contoso/cache"):
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.CLEAR), rel)
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.OLD), rel)
+            self.assertIsNone(self.g.rule_reason(self.path(rel), g.TRASH), rel)
+
+    def test_cloud_sync_folders_are_never_touched(self):
+        for rel in ("Library/Mobile Documents/com~apple~CloudDocs/x", "Library/CloudStorage/Dropbox/x"):
+            for purpose in (g.CLEAR, g.OLD, g.TRASH):
+                self.assertIsNotNone(self.g.rule_reason(self.path(rel), purpose), rel)
+
+    def test_browser_profiles(self):
+        for rel in BROWSER:
+            for purpose in (g.CLEAR, g.TRASH):
+                with self.subTest(rel, purpose=purpose):
+                    self.assertIsNotNone(self.g.rule_reason(self.path(rel), purpose))
+
+    def test_tool_managed_and_non_cache(self):
+        for rel in MANAGED + NOT_CACHE:
+            with self.subTest(rel):
+                self.assertIsNotNone(self.reason(self.path(rel)))
+                self.assertIsNotNone(self.reason(self.path(rel), g.OLD))
+
+    def test_real_caches_are_allowed(self):
+        for rel in OK_CLEAR:
+            with self.subTest(rel):
+                self.assertIsNone(self.reason(self.path(rel)))
+
+    def test_case_and_unicode_variants(self):
+        for rel in ("DOCUMENTS", "documents/x", ".SSH", "LIBRARY/Keychains", ".Config", "library/caches"):
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.CLEAR), rel)
+        self.assertIsNotNone(self.g.rule_reason(self.home.upper(), g.TRASH))
+        # 「é」的兩種寫法是同一個名稱
+        self.assertEqual(g._parts("/x/caf\u00e9"), g._parts("/x/cafe\u0301"))
+
+    def test_macos_aliases_of_the_same_place(self):
+        for pre in ("/System/Volumes/Data", ""):
+            self.assertIsNotNone(self.g.rule_reason(pre + self.home, g.TRASH))
+            self.assertIsNotNone(self.g.rule_reason(pre + self.path("Documents"), g.CLEAR))
+        self.assertIsNotNone(self.g.rule_reason("/private/var/db/x", g.OLD))
+
+    def test_huggingface_token(self):
+        for rel in (".cache/huggingface", ".cache/huggingface/token"):
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.TRASH), rel)
+
+    def test_trash_itself_and_session(self):
+        for rel in (".Trash", ".Trash/x", ".local/share/Trash", ".local/share/Trash/files", "PCCleanup", "PCCleanup/20260101-000000"):
+            self.assertIsNotNone(self.g.rule_reason(self.path(rel), g.TRASH), rel)
+        other = g.Guard(MountTable.load(), self.path(".cache/s"))
+        self.assertIsNotNone(other.rule_reason(self.path(".cache/s"), g.CLEAR))
+        self.assertIsNotNone(other.rule_reason(self.path(".cache/s/x"), g.CLEAR))
+
+    def test_claude_temp_only_at_session_level(self):
+        for p in ("/tmp/claude-1000", "/tmp/claude-1000/proj", "/private/tmp/claude-501/proj"):
+            self.assertIsNotNone(self.g.rule_reason(p, g.CLEAR), p)
+        self.assertIsNone(self.g.rule_reason("/tmp/claude-1000/proj/session", g.CLEAR))
+
+    def test_path_form(self):
+        for bad in ("", "relative/x", "~/x", "/a/../b", "/tmp/x/..", "/a\0b"):
+            with self.subTest(bad), self.assertRaises(PccError):
+                self.g.lexical(bad)
+        self.assertEqual(self.g.lexical("//usr//./lib/"), "/usr/lib")
+
+    def test_localized_user_dirs(self):
+        self.file(".config/user-dirs.dirs", 0)
+        with open(self.path(".config/user-dirs.dirs"), "w") as f:
+            f.write('XDG_DOWNLOAD_DIR="$HOME/Téléchargements"\nXDG_MUSIC_DIR="/data/cache/songs"\nXDG_PUBLICSHARE_DIR="$HOME"\n')
+        x = g.Guard(MountTable.load())
+        self.assertIsNotNone(x.rule_reason(self.path("Téléchargements"), g.TRASH))
+        self.assertIsNotNone(x.rule_reason("/data/cache/songs/x", g.CLEAR))
+        self.assertIsNone(x.rule_reason(self.path(".cache/pip"), g.CLEAR))  # 設定成家目錄本身的項目要忽略
+
+
+class RealFiles(Base):
+    """需要真的檔案才能判斷的規則。"""
+
+    def check(self, path, purpose=g.CLEAR, **kw):
+        return g.Guard(MountTable.load()).check(path, purpose, **kw)
+
+    def refused(self, path, purpose=g.CLEAR, **kw):
+        with self.assertRaises(PccError) as cm:
+            self.check(path, purpose, **kw)
+        return str(cm.exception)
+
+    def test_ok(self):
+        self.file(".cache/pip/a")
+        t = self.check(self.path(".cache/pip/"))
+        self.assertEqual(t.path, self.path(".cache/pip"))
+
+    def test_symlink_to_protected_folder(self):
+        self.file("Documents/a.txt")
+        self.file(".cache/x/a")
+        os.symlink(self.path("Documents"), self.path(".cache/link"))
+        os.symlink(self.path("Documents"), self.path(".cache/x/deep"))
+        os.symlink("/usr", self.path(".cache/usr"))
+        os.symlink(self.home, self.path(".cache/me"))
+        for rel in (".cache/link", ".cache/x/deep", ".cache/usr", ".cache/me", ".cache/me/Documents"):
+            self.refused(self.path(rel))
+        # 垃圾桶：上層的連結也要解析
+        self.refused(self.path(".cache/me/Documents"), g.TRASH)
+        self.refused(self.path(".cache/usr/bin"), g.TRASH)
+
+    def test_moved_personal_folder(self):
+        """~/Downloads 是連到別處的連結時，那個實際位置也受保護。"""
+        real = os.path.join(self.tmp, "cache-disk")
+        os.mkdir(real)
+        os.symlink(real, self.path("Downloads"))
+        self.assertIn("same location", self.refused(real))
+        os.mkdir(os.path.join(real, "sub"))
+        self.assertIn("inside a protected", self.refused(os.path.join(real, "sub")))
+
+    def test_not_a_folder_or_missing(self):
+        self.file(".cache/file")
+        self.assertIn("Not a folder", self.refused(self.path(".cache/file")))
+        self.assertIn("Not found", self.refused(self.path(".cache/none")))
+
+    def test_other_owner(self):
+        self.file(".cache/pip/a")
+        x = g.Guard(MountTable.load())
+        x.uid += 1
+        with self.assertRaises(PccError) as cm:
+            x.check(self.path(".cache/pip"), g.CLEAR)
+        self.assertIn("not owned", str(cm.exception))
+
+    def test_git_repositories(self):
+        self.file(".cache/repo/.git/config")
+        self.file(".cache/wt/a")
+        self.file(".cache/wt/.git", 10)  # worktree：.git 是檔案
+        self.file(".cache/bare/HEAD")
+        os.makedirs(self.path(".cache/bare/objects"))
+        os.makedirs(self.path(".cache/bare/refs"))
+        for rel in (".cache/repo", ".cache/wt", ".cache/bare"):
+            for purpose in (g.CLEAR, g.TRASH):
+                self.assertIn("git", self.refused(self.path(rel), purpose, allow_git=True))
+        os.makedirs(self.path(".cache/repo/.git/cache"))
+        self.assertIn(".git", self.refused(self.path(".cache/repo/.git/cache"), g.TRASH))
+        self.file(".cache/many/x/.git/config")
+        self.assertIn("--allow-git-repos", self.refused(self.path(".cache/many")))
+        self.assertEqual(self.check(self.path(".cache/many"), allow_git=True).git_repos, [self.path(".cache/many/x")])
+
+    def test_mount_points(self):
+        self.file(".cache/m/inner/a")
+        real = MountTable.load()
+        for point in (self.path(".cache/m"), self.path(".cache/m/inner")):
+            t = MountTable([*real.mounts, Mount(point, real.find("/").fstype, options=real.find("/").options)])
+            with self.assertRaises(PccError) as cm:
+                g.Guard(t).check(self.path(".cache/m"), g.CLEAR)
+            self.assertIn("mount point", str(cm.exception))
+
+    def test_network_file_system_is_not_touched(self):
+        self.file(".cache/m/inner/a")
+        t = MountTable([*MountTable.load().mounts, Mount(self.path(".cache/m"), "nfs4", options="rw")])
+        with mock.patch("os.lstat", side_effect=lambda p, _f=os.lstat: self.fail(p) if p.startswith(self.path(".cache/m")) else _f(p)), self.assertRaises(PccError) as cm:
+            g.Guard(t).check(self.path(".cache/m/inner"), g.CLEAR)
+        self.assertIn("local file system", str(cm.exception))
+
+    @unittest.skipUnless(IS_LINUX, "Linux 才有 mountinfo")
+    def test_bind_mount_alias_of_system_folder(self):
+        """/mnt/x 其實是 /etc 的 bind mount：換算回原本的位置後要拒絕。"""
+        t = MountTable(parse_mountinfo("1 0 8:1 / / rw - ext4 /dev/a rw\n2 1 8:1 /home/u/Documents /data rw - ext4 /dev/a rw\n"))
+        self.assertIn("/home/u/Documents/cache", t.aliases("/data/cache"))
+
+    @unittest.skipUnless(IS_MAC, "只在不分大小寫的 macOS 磁碟上有意義")
+    def test_case_insensitive_disk(self):
+        os.mkdir(self.path("Documents"))
+        for name in ("DOCUMENTS", "documents"):
+            self.refused(self.path(name), g.TRASH)
+
+    def test_home_from_account_is_protected_even_if_HOME_is_changed(self):
+        with mock.patch.dict(os.environ, HOME=self.tmp):
+            self.assertIsNotNone(g.Guard(MountTable.load()).rule_reason(self.home, g.TRASH))
+
+
+if __name__ == "__main__":
+    unittest.main()
